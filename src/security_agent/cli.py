@@ -62,6 +62,27 @@ def _build_parser() -> argparse.ArgumentParser:
     inventory_commands.add_parser("show", help="Show the current Inventory snapshot.")
     inventory_commands.add_parser("history", help="Show Inventory snapshot history.")
 
+    sources_parser = commands.add_parser(
+        "sources", help="View and enable or disable registered vulnerability sources."
+    )
+    sources_commands = sources_parser.add_subparsers(
+        dest="sources_command", required=True
+    )
+    sources_commands.add_parser("list", help="List registered sources.")
+    source_show = sources_commands.add_parser("show", help="Show one source.")
+    source_show.add_argument("source_code")
+    source_enable = sources_commands.add_parser("enable", help="Enable a source.")
+    source_enable.add_argument("source_code")
+    source_disable = sources_commands.add_parser("disable", help="Disable a source.")
+    source_disable.add_argument("source_code")
+    source_status = sources_commands.add_parser("status", help="Show sync status.")
+    source_status.add_argument("source_code", nargs="?")
+    source_history = sources_commands.add_parser(
+        "history", help="Show source run history."
+    )
+    source_history.add_argument("source_code", nargs="?")
+    source_history.add_argument("--limit", type=int, default=20)
+
     db_parser = commands.add_parser("db", help="Manage the local Inventory database.")
     db_commands = db_parser.add_subparsers(dest="db_command", required=True)
     upgrade_parser = db_commands.add_parser(
@@ -250,6 +271,131 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
         raise
 
 
+def _run_sources_command(args: argparse.Namespace) -> int:
+    try:
+        settings = Settings.from_env()
+        if not settings.database_path.is_file():
+            print(
+                "Source Registry database is not initialized. Run the explicit db upgrade command first.",
+                file=sys.stderr,
+            )
+            return 2
+        from security_agent.db import create_sqlite_engine
+        from security_agent.sources import store
+
+        engine = create_sqlite_engine(settings.database_path)
+        try:
+            if args.sources_command == "list":
+                sources = store.list_sources(engine)
+                for source in sources:
+                    print(
+                        "{} — {} — {} — {} — {}".format(
+                            source["code"],
+                            source["name"],
+                            source["source_type"],
+                            source["provider"],
+                            "enabled" if source["enabled"] else "disabled",
+                        )
+                    )
+            elif args.sources_command == "show":
+                source = store.get_source(engine, args.source_code)
+                print("Type: {}".format(source["source_type"]))
+                print("Provider: {}".format(source["provider"]))
+                print("Reference URL: {}".format(source["reference_url"] or "unknown"))
+                print("Enabled: {}".format("yes" if source["enabled"] else "no"))
+                _render_source_status(source)
+            elif args.sources_command in {"enable", "disable"}:
+                enabled = args.sources_command == "enable"
+                changed = store.set_source_enabled(engine, args.source_code, enabled)
+                print(
+                    "Source {} {}.".format(
+                        args.source_code,
+                        "enabled" if enabled else "disabled",
+                    )
+                )
+                if not changed:
+                    print("No change.")
+            elif args.sources_command == "status":
+                statuses = store.get_status(engine, args.source_code)
+                for status in statuses:
+                    _render_source_status(status)
+            elif args.sources_command == "history":
+                history = store.get_history(
+                    engine, args.source_code, limit=args.limit
+                )
+                if not history:
+                    print("No source runs have been recorded.")
+                for run in history:
+                    print(
+                        "{} run {} — {} — started {} — finished {} — received {}, "
+                        "processed {}, created {}, updated {} — error {}".format(
+                            run["source_code"],
+                            run["id"],
+                            run["status"],
+                            run["started_at"],
+                            run["finished_at"] or "in progress",
+                            run["records_received"],
+                            run["records_processed"],
+                            run["records_created"],
+                            run["records_updated"],
+                            run["error_code"] or "none",
+                        )
+                    )
+        finally:
+            engine.dispose()
+        return 0
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+    except ValueError as error:
+        print("Invalid Sources input: {}".format(error), file=sys.stderr)
+        return 2
+    except OSError:
+        print("Unable to access the configured local Sources database.", file=sys.stderr)
+        return 2
+    except ImportError:
+        print(
+            "Sources dependencies are unavailable. Install the project dependencies first.",
+            file=sys.stderr,
+        )
+        return 2
+    except RuntimeError:
+        print(
+            "Source Registry database is missing required state. Check that migrations were applied.",
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "Source Registry database operation failed. Check that migrations were explicitly applied.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
+
+
+def _render_source_status(status: dict) -> None:
+    if "code" in status:
+        print(
+            "Source: {} — {} — {}".format(
+                status["code"],
+                status.get("name", status["code"]),
+                "enabled" if status.get("enabled") else "disabled",
+            )
+        )
+    print("Status: {}".format(status["status"]))
+    print("Last attempt: {}".format(status["last_attempt_at"] or "never"))
+    print("Last success: {}".format(status["last_success_at"] or "never"))
+    print("Cursor: {}".format("set" if status["cursor_set"] else "not set"))
+    print("Last error code: {}".format(status["last_error_code"] or "none"))
+    print("Consecutive failures: {}".format(status["consecutive_failures"]))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -270,6 +416,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "inventory":
         return _run_inventory_command(args)
+
+    if args.command == "sources":
+        return _run_sources_command(args)
 
     if args.command == "db" and args.db_command == "upgrade":
         return _run_database_upgrade(args.database, args.yes)
