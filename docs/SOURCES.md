@@ -8,6 +8,14 @@ Registry Core хранит метаданные источника и состо
 
 `source_type` описывает семантическую роль: `vulnerability_database`, `exploitation_catalog` или `vendor_advisory`. Транспортный формат и параметры получения данных относятся к будущим Collectors. Registry хранит только контролируемый `error_code`, не произвольный текст ошибки.
 
+### Source Record Storage
+
+`SourceRecord` задаёт идентичность по `(source_id, external_record_id)`. `SourceRecordRevision` хранит последовательные редакции JSON одной исходной записи, provenance запуска, source timestamps, ссылку, время получения, схему канонизации и SHA-256. Уникальность `(source_record_id, revision_number)` сохраняет последовательность, а одинаковая запись сравнивается с последней редакцией. Возврат к старому содержимому создаёт новую редакцию.
+
+Канонизация `json-canonical-v1` использует UTF-8, рекурсивную сортировку ключей, compact separators, `ensure_ascii=False`, сохраняет порядок массивов и отклоняет duplicate keys, NaN и Infinity. Хэшируется JSON одной записи, не полный HTTP response. Максимальный размер записи — 1 MiB. `source_published_at` и `source_updated_at` нормализуются из timezone-aware ISO 8601 в UTC; неразбираемые значения или значения без timezone становятся `NULL`, исходное представление остаётся в payload. Изменение нормализованной даты или `source_url` создаёт редакцию; `observed_at` и `source_run_id` сами по себе её не создают. `SourceRecord.source_id` и `external_record_id` защищены от изменения SQLite trigger.
+
+Составные foreign keys в SQLite требуют совпадения Source у `SourceRecord` и `SourceRun`. Редакции append-only и защищены триггерами UPDATE/DELETE. Store API принимает уже открытую SQLAlchemy `Connection` внутри транзакции, чтобы вызывающий Sync Engine мог сохранить редакцию и checkpoint атомарно. HTML payload и его канонизация здесь не определяются; retention и удаление не реализуются.
+
 CLI предоставляет `sources list`, `show`, `enable`, `disable`, `status` и `history`. Команды не запускают синхронизацию и не создают, не изменяют и не удаляют записи Inventory. Доступны только состояния `never_run`, `running`, `succeeded` и `failed`; правила запуска и переходов будут определены вместе с Sync Engine.
 
 ## Реестр источников

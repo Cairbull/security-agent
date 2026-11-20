@@ -1,6 +1,16 @@
 """SQLAlchemy models for the vulnerability source registry."""
 
-from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from security_agent.inventory.models import Base, utc_timestamp
@@ -80,6 +90,7 @@ class SourceRun(Base):
             name="ck_source_run_counts_nonnegative",
         ),
         Index("ix_source_run_source_started", "source_id", "started_at"),
+        Index("uq_source_run_id_source", "id", "source_id", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -94,3 +105,84 @@ class SourceRun(Base):
     records_created: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     records_updated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_code: Mapped[str | None] = mapped_column(String(64))
+
+
+class SourceRecord(Base):
+    __tablename__ = "source_record"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_id", "external_record_id", name="uq_source_record_source_external_id"
+        ),
+        UniqueConstraint("id", "source_id", name="uq_source_record_id_source"),
+        CheckConstraint(
+            "length(trim(external_record_id)) > 0",
+            name="ck_source_record_external_id_nonempty",
+        ),
+        ForeignKeyConstraint(["source_id"], ["source.id"], ondelete="RESTRICT"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    external_record_id: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=utc_timestamp
+    )
+
+
+class SourceRecordRevision(Base):
+    __tablename__ = "source_record_revision"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_record_id", "revision_number", name="uq_source_record_revision_number"
+        ),
+        CheckConstraint("revision_number > 0", name="ck_source_record_revision_positive"),
+        CheckConstraint(
+            "length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'",
+            name="ck_source_record_revision_sha256_hex",
+        ),
+        CheckConstraint(
+            "length(trim(hash_scheme)) > 0", name="ck_source_record_revision_hash_scheme"
+        ),
+        CheckConstraint(
+            "length(CAST(payload_json AS BLOB)) <= 1048576",
+            name="ck_source_record_revision_payload_size",
+        ),
+        CheckConstraint(
+            "length(trim(payload_json)) > 0", name="ck_source_record_revision_payload_nonempty"
+        ),
+        ForeignKeyConstraint(
+            ["source_record_id", "source_id"],
+            ["source_record.id", "source_record.source_id"],
+            ondelete="RESTRICT",
+            name="fk_source_record_revision_record_source",
+        ),
+        ForeignKeyConstraint(
+            ["source_run_id", "source_id"],
+            ["source_run.id", "source_run.source_id"],
+            ondelete="RESTRICT",
+            name="fk_source_record_revision_run_source",
+        ),
+        Index(
+            "ix_source_record_revision_run_source", "source_run_id", "source_id"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_record_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_run_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    hash_scheme: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="json-canonical-v1",
+        server_default="json-canonical-v1",
+    )
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    source_published_at: Mapped[str | None] = mapped_column(String(64))
+    source_updated_at: Mapped[str | None] = mapped_column(String(64))
+    source_url: Mapped[str | None] = mapped_column(Text)
+    observed_at: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=utc_timestamp
+    )
