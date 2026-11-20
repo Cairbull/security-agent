@@ -2,13 +2,18 @@ import pytest
 
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import event, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.dml import Insert
 
-from security_agent.inventory.models import InventoryComponent, InventorySnapshot
+from security_agent.inventory.models import (
+    InventoryComponent,
+    InventorySnapshot,
+    InventorySnapshotSeal,
+)
 from security_agent.inventory.store import (
+    InventoryDraftExistsError,
     InventoryValidationError,
     get_current_inventory,
     get_inventory_history,
@@ -254,6 +259,266 @@ def test_previous_snapshots_and_components_cannot_be_updated_or_deleted(
                 )
             )
         assert "inventory snapshots are immutable" in str(exc_info.value.orig)
+
+
+def test_seals_are_immutable_and_replace_is_rejected(inventory_engine):
+    set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="test-linux",
+        distribution_version="release-x",
+    )
+    with inventory_engine.connect() as connection:
+        snapshot_id = connection.execute(select(InventorySnapshot.id)).scalar_one()
+
+    with inventory_engine.begin() as connection:
+        for statement in (
+            text("INSERT INTO inventory_snapshot_seal (snapshot_id, sealed_at) "
+                 "VALUES (:id, 'replacement')"),
+            text("INSERT OR REPLACE INTO inventory_snapshot_seal (snapshot_id, sealed_at) "
+                 "VALUES (:id, 'replacement')"),
+            text("UPDATE inventory_snapshot_seal SET sealed_at = 'replacement' "
+                 "WHERE snapshot_id = :id"),
+            text("DELETE FROM inventory_snapshot_seal WHERE snapshot_id = :id"),
+        ):
+            with pytest.raises(IntegrityError):
+                connection.execute(statement, {"id": snapshot_id})
+
+
+def test_component_insert_requires_unsealed_snapshot_and_replace_is_blocked(
+    inventory_engine,
+):
+    set_os(
+        inventory_engine,
+        presence="unknown",
+    )
+    set_nginx(inventory_engine, presence="unknown")
+    with inventory_engine.begin() as connection:
+        sealed_snapshot_id = connection.execute(
+            select(InventorySnapshot.id)
+            .order_by(InventorySnapshot.revision.desc())
+            .limit(1)
+        ).scalar_one()
+        component_id = connection.execute(
+            select(InventoryComponent.id).where(
+                InventoryComponent.snapshot_id == sealed_snapshot_id
+            ).where(InventoryComponent.component_type == "operating_system")
+        ).scalar_one()
+        asset_id = connection.execute(
+            text("SELECT asset_id FROM inventory_snapshot WHERE id = :id"),
+            {"id": sealed_snapshot_id},
+        ).scalar_one()
+        draft_snapshot_id = connection.execute(
+            text(
+                "INSERT INTO inventory_snapshot (asset_id, revision, created_at) "
+                "VALUES (:asset_id, 3, 'draft') RETURNING id"
+            ),
+            {"asset_id": asset_id},
+        ).scalar_one()
+
+        allowed = {
+            "snapshot_id": draft_snapshot_id,
+            "component_type": "operating_system",
+            "presence_state": "unknown",
+            "source_type": "manual_cli",
+        }
+        connection.execute(
+            text("INSERT INTO inventory_component "
+                 "(snapshot_id, component_type, presence_state, source_type) "
+                 "VALUES (:snapshot_id, :component_type, :presence_state, :source_type)"),
+            allowed,
+        )
+
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                text("INSERT INTO inventory_component "
+                     "(snapshot_id, component_type, presence_state, source_type) "
+                     "VALUES (:snapshot_id, 'nginx', 'unknown', 'manual_cli')"),
+                {"snapshot_id": sealed_snapshot_id},
+            )
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                text("INSERT OR REPLACE INTO inventory_component "
+                     "(id, snapshot_id, component_type, presence_state, source_type) "
+                     "VALUES (:id, :snapshot_id, 'nginx', 'unknown', 'manual_cli')"),
+                {"id": component_id, "snapshot_id": draft_snapshot_id},
+            )
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                text("INSERT OR REPLACE INTO inventory_component "
+                     "(snapshot_id, component_type, presence_state, source_type) "
+                     "VALUES (:snapshot_id, 'operating_system', 'unknown', 'manual_cli')"),
+                {"snapshot_id": sealed_snapshot_id},
+            )
+
+
+def test_snapshot_replace_is_blocked_by_seal_foreign_key(inventory_engine):
+    set_os(inventory_engine, presence="unknown")
+    with inventory_engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        snapshot = connection.execute(
+            select(
+                InventorySnapshot.id,
+                InventorySnapshot.asset_id,
+                InventorySnapshot.revision,
+            )
+        ).one()
+
+    with inventory_engine.begin() as connection:
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                text("INSERT OR REPLACE INTO inventory_snapshot "
+                     "(id, asset_id, revision, created_at) "
+                     "VALUES (:id, :asset_id, :revision, 'replacement')"),
+                dict(snapshot._mapping),
+            )
+
+
+def test_reads_exclude_drafts_and_writes_abort_without_using_them(inventory_engine):
+    set_os(inventory_engine, presence="unknown")
+    with inventory_engine.begin() as connection:
+        asset_id = connection.execute(
+            text("SELECT id FROM inventory_asset WHERE asset_key = 'default'")
+        ).scalar_one()
+        connection.execute(
+            text("INSERT INTO inventory_snapshot (asset_id, revision, created_at) "
+                 "VALUES (:asset_id, 2, 'draft')"),
+            {"asset_id": asset_id},
+        )
+        connection.execute(
+            text("INSERT INTO inventory_snapshot (asset_id, revision, created_at) "
+                 "VALUES (:asset_id, 3, 'sealed')"),
+            {"asset_id": asset_id},
+        )
+        sealed_id = connection.execute(
+            text("SELECT id FROM inventory_snapshot WHERE revision = 3")
+        ).scalar_one()
+        connection.execute(
+            insert(InventorySnapshotSeal.__table__).values(
+                snapshot_id=sealed_id, sealed_at="sealed"
+            )
+        )
+
+    assert get_current_inventory(inventory_engine)["revision"] == 3
+    assert [item["revision"] for item in get_inventory_history(inventory_engine)] == [3, 1]
+
+    with pytest.raises(InventoryDraftExistsError) as exc_info:
+        set_nginx(inventory_engine, presence="unknown")
+    assert exc_info.value.asset_identifier == "default"
+    assert exc_info.value.draft_revision == 2
+    assert [item["revision"] for item in get_inventory_history(inventory_engine)] == [3, 1]
+    with inventory_engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT revision FROM inventory_snapshot WHERE revision = 2")
+        ).scalar_one() == 2
+        assert connection.execute(
+            text("SELECT count(*) FROM inventory_snapshot_seal WHERE snapshot_id = "
+                 "(SELECT id FROM inventory_snapshot WHERE revision = 2)")
+        ).scalar_one() == 0
+
+
+def test_multiple_drafts_report_minimum_and_draft_components_are_not_copied(
+    inventory_engine,
+):
+    set_os(inventory_engine, presence="unknown")
+    with inventory_engine.begin() as connection:
+        asset_id = connection.execute(
+            text("SELECT id FROM inventory_asset WHERE asset_key = 'default'")
+        ).scalar_one()
+        for revision in (3, 2):
+            snapshot_id = connection.execute(
+                text("INSERT INTO inventory_snapshot (asset_id, revision, created_at) "
+                     "VALUES (:asset_id, :revision, 'draft') RETURNING id"),
+                {"asset_id": asset_id, "revision": revision},
+            ).scalar_one()
+            connection.execute(
+                text("INSERT INTO inventory_component "
+                     "(snapshot_id, component_type, presence_state, source_type) "
+                     "VALUES (:snapshot_id, 'nginx', 'unknown', 'draft')"),
+                {"snapshot_id": snapshot_id},
+            )
+
+    with pytest.raises(InventoryDraftExistsError) as exc_info:
+        set_nginx(inventory_engine, presence="unknown")
+    assert exc_info.value.draft_revision == 2
+    history = get_inventory_history(inventory_engine)
+    assert [item["revision"] for item in history] == [1]
+    assert {item["component_type"] for item in history[0]["components"]} == {
+        "operating_system"
+    }
+    with inventory_engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT count(*) FROM inventory_snapshot WHERE revision IN (2, 3)")
+        ).scalar_one() == 2
+        assert connection.execute(
+            text("SELECT count(*) FROM inventory_component WHERE source_type = 'draft'")
+        ).scalar_one() == 2
+        assert connection.execute(
+            text("SELECT count(*) FROM inventory_snapshot_seal "
+                 "WHERE snapshot_id IN (SELECT id FROM inventory_snapshot "
+                 "WHERE revision IN (2, 3))")
+        ).scalar_one() == 0
+
+
+def test_seal_insert_failure_rolls_back_the_entire_revision(inventory_engine, monkeypatch):
+    from sqlalchemy.engine import Connection
+    from sqlalchemy.sql.dml import Insert
+
+    original_execute = Connection.execute
+
+    def fail_seal_insert(connection, statement, *args, **kwargs):
+        if isinstance(statement, Insert) and statement.table.name == "inventory_snapshot_seal":
+            raise RuntimeError("injected seal insert failure")
+        return original_execute(connection, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", fail_seal_insert)
+
+    with pytest.raises(RuntimeError, match="injected seal insert failure"):
+        set_os(inventory_engine, presence="unknown")
+
+    with inventory_engine.connect() as connection:
+        assert connection.execute(select(InventorySnapshot.id)).all() == []
+        assert connection.execute(select(InventoryComponent.id)).all() == []
+        assert connection.execute(select(InventorySnapshotSeal.snapshot_id)).all() == []
+
+
+def test_snapshot_components_and_seal_share_connection_and_transaction(inventory_engine):
+    statements = []
+
+    def record_inventory_write(connection, cursor, statement, parameters, context, executemany):
+        normalized = statement.lstrip().lower()
+        if normalized.startswith(
+            (
+                "begin immediate",
+                "insert into inventory_snapshot ",
+                "insert into inventory_component ",
+                "insert into inventory_snapshot_seal ",
+            )
+        ):
+            statements.append((id(connection), normalized.split()[0:4]))
+
+    event.listen(inventory_engine, "before_cursor_execute", record_inventory_write)
+    try:
+        set_os(inventory_engine, presence="unknown")
+        set_nginx(inventory_engine, presence="unknown")
+        statements.clear()
+        set_os(
+            inventory_engine,
+            presence="present",
+            distribution_name="test-linux",
+            distribution_version="release-x",
+        )
+    finally:
+        event.remove(inventory_engine, "before_cursor_execute", record_inventory_write)
+
+    assert len({connection_id for connection_id, _ in statements}) == 1
+    assert [parts[:3] for _, parts in statements] == [
+        ["begin", "immediate"],
+        ["insert", "into", "inventory_snapshot"],
+        ["insert", "into", "inventory_component"],
+        ["insert", "into", "inventory_component"],
+        ["insert", "into", "inventory_snapshot_seal"],
+    ]
 
 
 def test_sqlite_foreign_keys_are_enabled(inventory_engine):

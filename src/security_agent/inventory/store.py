@@ -2,19 +2,33 @@
 
 from typing import Any, Dict, Optional
 
-from sqlalchemy import insert, select
+from sqlalchemy import exists, insert, select
 from sqlalchemy.engine import Engine
 
 from security_agent.inventory.models import (
     InventoryAsset,
     InventoryComponent,
     InventorySnapshot,
+    InventorySnapshotSeal,
     utc_timestamp,
 )
 
 
 class InventoryValidationError(ValueError):
     """Raised when a component entry does not match its presence state."""
+
+
+class InventoryDraftExistsError(RuntimeError):
+    """Raised when an unpublished draft prevents a new Inventory revision."""
+
+    def __init__(self, asset_identifier: str, draft_revision: int) -> None:
+        self.asset_identifier = asset_identifier
+        self.draft_revision = draft_revision
+        super().__init__(
+            "Inventory asset {!r} has an unpublished draft at revision {}.".format(
+                asset_identifier, draft_revision
+            )
+        )
 
 
 _COMPONENT_FIELDS = (
@@ -175,6 +189,7 @@ def set_nginx(
 def _write_component(engine: Engine, replacement: Dict[str, Any]) -> int:
     asset_table = InventoryAsset.__table__
     snapshot_table = InventorySnapshot.__table__
+    seal_table = InventorySnapshotSeal.__table__
     component_table = InventoryComponent.__table__
 
     with engine.connect() as connection:
@@ -186,9 +201,31 @@ def _write_component(engine: Engine, replacement: Dict[str, Any]) -> int:
             if asset_id is None:
                 raise RuntimeError("Default Inventory Asset is missing; run the migration first.")
 
+            draft_revisions = connection.execute(
+                select(snapshot_table.c.revision)
+                .where(snapshot_table.c.asset_id == asset_id)
+                .where(
+                    ~exists(
+                        select(1).where(
+                            seal_table.c.snapshot_id == snapshot_table.c.id
+                        )
+                    )
+                )
+                .order_by(snapshot_table.c.revision)
+            ).scalars().all()
+            if draft_revisions:
+                raise InventoryDraftExistsError("default", min(draft_revisions))
+
             current_snapshot = connection.execute(
                 select(snapshot_table.c.id, snapshot_table.c.revision)
                 .where(snapshot_table.c.asset_id == asset_id)
+                .where(
+                    exists(
+                        select(1).where(
+                            seal_table.c.snapshot_id == snapshot_table.c.id
+                        )
+                    )
+                )
                 .order_by(snapshot_table.c.revision.desc())
                 .limit(1)
             ).mappings().first()
@@ -216,11 +253,12 @@ def _write_component(engine: Engine, replacement: Dict[str, Any]) -> int:
             next_components = dict(current_components)
             next_components[replacement["component_type"]] = replacement
             revision = current_revision + 1
+            created_at = utc_timestamp()
             snapshot_result = connection.execute(
                 insert(snapshot_table).values(
                     asset_id=asset_id,
                     revision=revision,
-                    created_at=utc_timestamp(),
+                    created_at=created_at,
                 )
             )
             snapshot_id = snapshot_result.inserted_primary_key[0]
@@ -231,6 +269,12 @@ def _write_component(engine: Engine, replacement: Dict[str, Any]) -> int:
                         **component,
                     )
                 )
+            connection.execute(
+                insert(seal_table).values(
+                    snapshot_id=snapshot_id,
+                    sealed_at=created_at,
+                )
+            )
             connection.commit()
             return revision
         except Exception:
@@ -241,6 +285,7 @@ def _write_component(engine: Engine, replacement: Dict[str, Any]) -> int:
 def get_current_inventory(engine: Engine) -> Optional[Dict[str, Any]]:
     asset_table = InventoryAsset.__table__
     snapshot_table = InventorySnapshot.__table__
+    seal_table = InventorySnapshotSeal.__table__
     component_table = InventoryComponent.__table__
 
     with engine.connect() as connection:
@@ -255,6 +300,11 @@ def get_current_inventory(engine: Engine) -> Optional[Dict[str, Any]]:
         snapshot = connection.execute(
             select(snapshot_table)
             .where(snapshot_table.c.asset_id == asset["id"])
+            .where(
+                exists(
+                    select(1).where(seal_table.c.snapshot_id == snapshot_table.c.id)
+                )
+            )
             .order_by(snapshot_table.c.revision.desc())
             .limit(1)
         ).mappings().first()
@@ -283,6 +333,7 @@ def get_current_inventory(engine: Engine) -> Optional[Dict[str, Any]]:
 def get_inventory_history(engine: Engine) -> list[Dict[str, Any]]:
     asset_table = InventoryAsset.__table__
     snapshot_table = InventorySnapshot.__table__
+    seal_table = InventorySnapshotSeal.__table__
     component_table = InventoryComponent.__table__
 
     with engine.connect() as connection:
@@ -295,6 +346,11 @@ def get_inventory_history(engine: Engine) -> list[Dict[str, Any]]:
         snapshots = connection.execute(
             select(snapshot_table)
             .where(snapshot_table.c.asset_id == asset_id)
+            .where(
+                exists(
+                    select(1).where(seal_table.c.snapshot_id == snapshot_table.c.id)
+                )
+            )
             .order_by(snapshot_table.c.revision.desc())
         ).mappings().all()
         history = []

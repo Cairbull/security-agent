@@ -61,6 +61,9 @@ class InventorySnapshot(Base):
     components: Mapped[list["InventoryComponent"]] = relationship(
         back_populates="snapshot"
     )
+    seal: Mapped["InventorySnapshotSeal | None"] = relationship(
+        back_populates="snapshot", uselist=False
+    )
 
     @property
     def is_complete(self) -> bool:
@@ -69,6 +72,17 @@ class InventorySnapshot(Base):
             "operating_system",
             "nginx",
         }
+
+
+class InventorySnapshotSeal(Base):
+    __tablename__ = "inventory_snapshot_seal"
+
+    snapshot_id: Mapped[int] = mapped_column(
+        ForeignKey("inventory_snapshot.id", ondelete="RESTRICT"), primary_key=True
+    )
+    sealed_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    snapshot: Mapped[InventorySnapshot] = relationship(back_populates="seal")
 
 
 class InventoryComponent(Base):
