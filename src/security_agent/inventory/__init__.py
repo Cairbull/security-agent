@@ -1,0 +1,1 @@
+"""Manual inventory management."""

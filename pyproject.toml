@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Personal vulnerability monitoring and infrastructure assessment tool"
 requires-python = ">=3.11"
 dependencies = [
+    "alembic>=1.13,<2.0",
     "SQLAlchemy>=2.0,<3.0",
 ]
 
@@ -21,6 +22,9 @@ security-agent = "security_agent.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+security_agent = ["migrations/script.py.mako"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
