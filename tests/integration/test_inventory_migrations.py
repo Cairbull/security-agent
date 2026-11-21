@@ -133,6 +133,6 @@ def test_0004_backfills_seals_verbatim_and_can_retry_after_backfill_failure(tmp_
             }
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "0004_inventory_snapshot_seal"
+            ).scalar_one() == "0005_source_sync_lease"
     finally:
         engine.dispose()

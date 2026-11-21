@@ -55,6 +55,17 @@ class SourceSyncState(Base):
         CheckConstraint(
             "consecutive_failures >= 0", name="ck_source_sync_state_failures_nonnegative"
         ),
+        CheckConstraint(
+            "(active_run_id IS NULL AND lease_expires_at IS NULL) OR "
+            "(active_run_id IS NOT NULL AND lease_expires_at IS NOT NULL)",
+            name="ck_source_sync_state_active_run_lease_pair",
+        ),
+        ForeignKeyConstraint(
+            ["active_run_id", "source_id"],
+            ["source_run.id", "source_run.source_id"],
+            ondelete="RESTRICT",
+            name="fk_source_sync_state_active_run_source",
+        ),
     )
 
     source_id: Mapped[int] = mapped_column(
@@ -64,6 +75,8 @@ class SourceSyncState(Base):
     last_attempt_at: Mapped[str | None] = mapped_column(String(32))
     last_success_at: Mapped[str | None] = mapped_column(String(32))
     cursor: Mapped[str | None] = mapped_column(Text)
+    active_run_id: Mapped[int | None] = mapped_column(Integer)
+    lease_expires_at: Mapped[str | None] = mapped_column(String(32))
     last_error_code: Mapped[str | None] = mapped_column(String(64))
     consecutive_failures: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0

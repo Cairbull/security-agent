@@ -44,7 +44,10 @@ def test_source_registry_has_foreign_keys_and_run_index(inventory_engine):
     assert inspector.get_pk_constraint("source_sync_state")["constrained_columns"] == [
         "source_id"
     ]
-    assert inspector.get_foreign_keys("source_sync_state")[0]["referred_table"] == "source"
+    assert {
+        foreign_key["referred_table"]
+        for foreign_key in inspector.get_foreign_keys("source_sync_state")
+    } == {"source", "source_run"}
     assert inspector.get_foreign_keys("source_run")[0]["referred_table"] == "source"
     assert "ix_source_run_source_started" in {
         index["name"] for index in inspector.get_indexes("source_run")
