@@ -8,6 +8,22 @@ def test_settings_use_safe_defaults():
 
     assert settings.database_path.as_posix() == "data/security-agent.sqlite3"
     assert settings.log_level == "INFO"
+    assert settings.sync_policy.schedule.incremental_interval == 3600
+    assert settings.sync_policy.schedule.reconciliation_interval == 259200
+    assert settings.sync_policy.window.initial_overlap_days == 7
+    assert settings.sync_policy.window.max_window_days == 120
+    assert settings.sync_policy.window.incremental_overlap_days == 7
+    assert settings.sync_policy.window.reconciliation_lookback_days == 30
+    assert settings.sync_policy.window.reconciliation_overlap_days == 3
+    assert settings.sync_policy.execution.max_pages_per_run == 100
+    assert settings.sync_policy.execution.max_run_duration_seconds == 300
+    assert settings.sync_policy.execution.lease_duration_seconds == 300
+    assert settings.sync_policy.network.request_timeout_seconds == 30
+    assert settings.sync_policy.network.max_attempts == 3
+    assert settings.sync_policy.network.retry_delays_seconds == (10, 30)
+    assert settings.sync_policy.network.max_backoff_seconds == 60
+    assert settings.sync_policy.error.parsing_retry_delay_seconds == 900
+    assert settings.sync_policy.error.parsing_failures_before_review == 2
 
 
 def test_settings_read_environment_values():
@@ -20,6 +36,62 @@ def test_settings_read_environment_values():
 
     assert settings.database_path.as_posix() == "var/agent.sqlite3"
     assert settings.log_level == "DEBUG"
+
+
+def test_settings_parse_sync_policy_environment_values():
+    settings = Settings.from_env(
+        {
+            "SECURITY_AGENT_SYNC_INCREMENTAL_INTERVAL_SECONDS": "7200",
+            "SECURITY_AGENT_SYNC_RECONCILIATION_INTERVAL_SECONDS": "172800",
+            "SECURITY_AGENT_SYNC_INITIAL_OVERLAP_DAYS": "5",
+            "SECURITY_AGENT_SYNC_MAX_WINDOW_DAYS": "90",
+            "SECURITY_AGENT_SYNC_INCREMENTAL_OVERLAP_DAYS": "4",
+            "SECURITY_AGENT_SYNC_RECONCILIATION_LOOKBACK_DAYS": "21",
+            "SECURITY_AGENT_SYNC_RECONCILIATION_OVERLAP_DAYS": "2",
+            "SECURITY_AGENT_SYNC_MAX_PAGES_PER_RUN": "50",
+            "SECURITY_AGENT_SYNC_MAX_RUN_DURATION_SECONDS": "240",
+            "SECURITY_AGENT_SYNC_LEASE_DURATION_SECONDS": "180",
+            "SECURITY_AGENT_SYNC_REQUEST_TIMEOUT_SECONDS": "20",
+            "SECURITY_AGENT_SYNC_MAX_ATTEMPTS": "2",
+            "SECURITY_AGENT_SYNC_RETRY_DELAYS_SECONDS": " 8 ",
+            "SECURITY_AGENT_SYNC_MAX_BACKOFF_SECONDS": "45",
+            "SECURITY_AGENT_SYNC_PARSING_RETRY_DELAY_SECONDS": "600",
+            "SECURITY_AGENT_SYNC_PARSING_FAILURES_BEFORE_REVIEW": "3",
+        }
+    )
+
+    policy = settings.sync_policy
+    assert policy.schedule.incremental_interval == 7200
+    assert policy.schedule.reconciliation_interval == 172800
+    assert policy.window.initial_overlap_days == 5
+    assert policy.window.max_window_days == 90
+    assert policy.window.incremental_overlap_days == 4
+    assert policy.window.reconciliation_lookback_days == 21
+    assert policy.window.reconciliation_overlap_days == 2
+    assert policy.execution.max_pages_per_run == 50
+    assert policy.execution.max_run_duration_seconds == 240
+    assert policy.execution.lease_duration_seconds == 180
+    assert policy.network.request_timeout_seconds == 20
+    assert policy.network.max_attempts == 2
+    assert policy.network.retry_delays_seconds == (8,)
+    assert policy.network.max_backoff_seconds == 45
+    assert policy.error.parsing_retry_delay_seconds == 600
+    assert policy.error.parsing_failures_before_review == 3
+
+
+def test_settings_reject_invalid_sync_policy_value_with_variable_name():
+    with pytest.raises(ConfigurationError, match="SECURITY_AGENT_SYNC_MAX_PAGES_PER_RUN"):
+        Settings.from_env({"SECURITY_AGENT_SYNC_MAX_PAGES_PER_RUN": "many"})
+
+
+def test_settings_reject_inconsistent_retry_configuration():
+    with pytest.raises(ConfigurationError, match="max_attempts - 1"):
+        Settings.from_env(
+            {
+                "SECURITY_AGENT_SYNC_MAX_ATTEMPTS": "2",
+                "SECURITY_AGENT_SYNC_RETRY_DELAYS_SECONDS": "10,30",
+            }
+        )
 
 
 def test_invalid_log_level_does_not_echo_value():

@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from security_agent.collectors.context import SyncContext
+
 
 @dataclass(frozen=True)
 class RawSourceRecord:
@@ -58,6 +60,10 @@ class Collector(Protocol):
 
     source_code: str
 
-    def fetch_page(self, cursor: str | None = None) -> CollectorPage:
-        """Fetch one page using the source-defined cursor semantics."""
+    def fetch_page(
+        self,
+        cursor: str | None = None,
+        context: SyncContext | None = None,
+    ) -> CollectorPage:
+        """Fetch one page; scheduled runs provide the immutable sync context."""
         ...

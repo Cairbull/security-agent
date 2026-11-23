@@ -60,6 +60,9 @@ class SourceSyncState(Base):
             "(active_run_id IS NOT NULL AND lease_expires_at IS NOT NULL)",
             name="ck_source_sync_state_active_run_lease_pair",
         ),
+        CheckConstraint(
+            "needs_review IN (0, 1)", name="ck_source_sync_state_needs_review_boolean"
+        ),
         ForeignKeyConstraint(
             ["active_run_id", "source_id"],
             ["source_run.id", "source_run.source_id"],
@@ -74,6 +77,23 @@ class SourceSyncState(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="never_run")
     last_attempt_at: Mapped[str | None] = mapped_column(String(32))
     last_success_at: Mapped[str | None] = mapped_column(String(32))
+    data_watermark: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    active_sync_session: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_initial_completed_at: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    last_incremental_completed_at: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    last_reconciliation_completed_at: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    needs_review: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    last_reconciliation_upper_bound: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
     cursor: Mapped[str | None] = mapped_column(Text)
     active_run_id: Mapped[int | None] = mapped_column(Integer)
     lease_expires_at: Mapped[str | None] = mapped_column(String(32))
@@ -84,6 +104,60 @@ class SourceSyncState(Base):
     updated_at: Mapped[str] = mapped_column(
         String(32), nullable=False, default=utc_timestamp
     )
+
+
+class SystemState(Base):
+    __tablename__ = "system_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_system_state_singleton_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    system_started_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class SyncPageError(Base):
+    __tablename__ = "sync_page_errors"
+    __table_args__ = (
+        CheckConstraint(
+            "length(trim(page_error_key)) > 0",
+            name="ck_sync_page_errors_page_error_key_nonempty",
+        ),
+        CheckConstraint(
+            "length(page_error_key) = 64 AND "
+            "page_error_key NOT GLOB '*[^0-9a-f]*'",
+            name="ck_sync_page_errors_page_error_key_sha256_hex",
+        ),
+        CheckConstraint(
+            "length(trim(session_id)) > 0",
+            name="ck_sync_page_errors_session_id_nonempty",
+        ),
+        CheckConstraint(
+            "phase IN ('initial_history', 'initial_catchup', 'incremental', 'reconciliation')",
+            name="ck_sync_page_errors_phase",
+        ),
+        CheckConstraint("window_index >= 0", name="ck_sync_page_errors_window_index"),
+        CheckConstraint("failure_count >= 1", name="ck_sync_page_errors_failure_count"),
+        ForeignKeyConstraint(
+            ["source_id"],
+            ["source_sync_state.source_id"],
+            ondelete="RESTRICT",
+            name="fk_sync_page_errors_source_sync_state",
+        ),
+        UniqueConstraint("source_id", name="uq_sync_page_errors_source"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    page_error_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    phase: Mapped[str] = mapped_column(String(32), nullable=False)
+    window_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    next_retry_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    updated_at: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
 class SourceRun(Base):

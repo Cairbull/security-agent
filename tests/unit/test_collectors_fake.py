@@ -1,7 +1,9 @@
 from dataclasses import FrozenInstanceError
+from datetime import datetime, timezone
 
 import pytest
 
+from security_agent.collectors.context import SyncContext
 from security_agent.collectors.contracts import CollectorPage, RawSourceRecord
 from security_agent.collectors.errors import (
     CollectorCursorError,
@@ -32,6 +34,34 @@ def test_fake_collector_supports_initial_cursor_and_two_page_pagination():
 
     assert collector.fetch_page().records[0].external_record_id == "record-1"
     assert collector.fetch_page(first_page.next_cursor) is second_page
+
+
+def test_fake_collector_records_cursor_context_and_call_order():
+    first_page = _page("record-1", next_cursor="page-2", has_more=True)
+    second_page = _page("record-2")
+    collector = FakeCollector("nvd", {None: first_page, "page-2": second_page})
+    context = SyncContext(
+        mode="initial",
+        phase="initial_history",
+        session_id="session-1",
+        window_index=0,
+        window_start=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        window_end=datetime(2026, 2, 1, tzinfo=timezone.utc),
+        historical_start=datetime(1999, 1, 1, tzinfo=timezone.utc),
+        initial_session_started_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+    assert collector.fetch_page(None, context) is first_page
+    assert collector.fetch_page("page-2", context) is second_page
+    assert collector.calls == [(None, context), ("page-2", context)]
+
+
+def test_fake_collector_records_context_absence_for_legacy_call():
+    collector = FakeCollector("nvd", {None: _page()})
+
+    collector.fetch_page(None)
+
+    assert collector.calls == [(None, None)]
 
 
 def test_fake_collector_returns_empty_page():

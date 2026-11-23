@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from security_agent.collectors.context import SyncContext
 from security_agent.collectors.contracts import CollectorPage
 from security_agent.collectors.errors import CollectorCursorError, CollectorError
 
@@ -55,8 +56,16 @@ class FakeCollector:
 
         self.source_code = source_code
         self._pages = configured_pages
+        self.calls: list[tuple[str | None, SyncContext | None]] = []
 
-    def fetch_page(self, cursor: str | None = None) -> CollectorPage:
+    def fetch_page(
+        self,
+        cursor: str | None = None,
+        context: SyncContext | None = None,
+    ) -> CollectorPage:
+        if context is not None and not isinstance(context, SyncContext):
+            raise TypeError("context must be a SyncContext or None.")
+        self.calls.append((cursor, context))
         if cursor not in self._pages:
             raise CollectorCursorError("No fake collector page is configured for cursor.")
 

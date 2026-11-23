@@ -277,6 +277,12 @@ def test_0005_downgrade_and_reapplication_preserve_existing_data(tmp_path):
                 ),
                 {"source_id": source_id},
             )
+            # Migration 0007 protects its system clock row; explicitly prepare
+            # that schema-owned state before testing a downgrade below 0007.
+            connection.execute(text("DROP TRIGGER system_state_no_insert_duplicate"))
+            connection.execute(text("DROP TRIGGER system_state_no_update"))
+            connection.execute(text("DROP TRIGGER system_state_no_delete"))
+            connection.execute(text("DELETE FROM system_state WHERE id = 1"))
         engine.dispose()
 
         _downgrade_to_revision(database_path, "0004_inventory_snapshot_seal")

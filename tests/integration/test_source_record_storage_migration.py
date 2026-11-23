@@ -67,7 +67,7 @@ def test_0003_upgrades_existing_0002_database_without_losing_registry_or_invento
             ).one() == (1, "failed", "keep-me")
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "0005_source_sync_lease"
+            ).scalar_one() == "0007_scheduler_state"
     finally:
         engine.dispose()
 
