@@ -192,6 +192,7 @@ class SourceRun(Base):
     records_created: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     records_updated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_code: Mapped[str | None] = mapped_column(String(64))
+    diagnostic_context: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class SourceRecord(Base):
@@ -231,7 +232,7 @@ class SourceRecordRevision(Base):
             "length(trim(hash_scheme)) > 0", name="ck_source_record_revision_hash_scheme"
         ),
         CheckConstraint(
-            "length(CAST(payload_json AS BLOB)) <= 1048576",
+            "length(CAST(payload_json AS BLOB)) <= 2097152",
             name="ck_source_record_revision_payload_size",
         ),
         CheckConstraint(

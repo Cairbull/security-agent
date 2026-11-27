@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from security_agent.sync import (
@@ -13,6 +15,7 @@ from security_agent.sync import (
     SyncStateConsistencyError,
 )
 from security_agent.sync.errors import SYNC_EXECUTION_ERROR_CODES
+from security_agent.sync.errors import RecordValidationDiagnostic
 
 
 SYNC_ERROR_TYPES = (
@@ -63,6 +66,53 @@ def test_sync_execution_error_string_does_not_depend_on_arbitrary_exception_text
 
     assert "DATABASE_ERROR" in str(error)
     assert "password" not in str(error)
+
+
+def test_record_validation_diagnostic_round_trips_only_allowlisted_fields():
+    diagnostic = RecordValidationDiagnostic(
+        external_record_id="CVE-2026-1234",
+        category="payload_size_limit_exceeded",
+        payload_size_bytes=1_048_577,
+        phase="initial_history",
+        window_index=4,
+    )
+
+    serialized = diagnostic.to_json()
+    assert RecordValidationDiagnostic.from_json(serialized) == diagnostic
+    assert set(json.loads(serialized)) == {
+        "external_record_id",
+        "category",
+        "payload_size_bytes",
+        "phase",
+        "window_index",
+    }
+    assert RecordValidationDiagnostic.from_json(
+        serialized[:-1] + ',"payload":"secret"}'
+    ) is None
+
+
+def test_sync_execution_error_carries_diagnostic_without_changing_error_code():
+    diagnostic = RecordValidationDiagnostic(
+        external_record_id="CVE-2026-1234",
+        category="payload_json_invalid",
+        phase="initial_history",
+        window_index=0,
+    )
+    error = SyncExecutionError(
+        "nvd", 135, "SOURCE_RECORD_INVALID", diagnostic_context=diagnostic
+    )
+
+    assert error.error_code == "SOURCE_RECORD_INVALID"
+    assert error.diagnostic_context == diagnostic
+    assert "secret" not in str(error)
+
+
+def test_record_validation_diagnostic_rejects_nonexistent_validation_category():
+    with pytest.raises(ValueError, match="existing validation branch"):
+        RecordValidationDiagnostic(
+            external_record_id="CVE-2026-1234",
+            category="hypothetical_validation_failure",
+        )
 
 
 @pytest.mark.parametrize("error_code", sorted(SYNC_EXECUTION_ERROR_CODES))

@@ -15,11 +15,15 @@ from security_agent.sources.models import SourceRecord, SourceRecordRevision, So
 
 
 CANONICALIZATION_SCHEME = "json-canonical-v1"
-MAX_RECORD_BYTES = 1024 * 1024
+MAX_RECORD_BYTES = 2 * 1024 * 1024
 
 
 class SourceRecordValidationError(ValueError):
     """Raised when a source record is invalid or outside configured limits."""
+
+    def __init__(self, message: str, *, category: str | None = None) -> None:
+        self.category = category
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -50,7 +54,8 @@ def save_record_revision(
     """
     if not connection.in_transaction():
         raise SourceRecordValidationError(
-            "save_record_revision requires an active transaction."
+            "save_record_revision requires an active transaction.",
+            category="transaction_required",
         )
 
     external_record_id = _required_text(external_record_id, "external_record_id")
@@ -70,7 +75,8 @@ def save_record_revision(
     ).scalar_one_or_none()
     if valid_run is None:
         raise SourceRecordValidationError(
-            "SourceRun must be running and belong to the supplied Source."
+            "SourceRun must be running and belong to the supplied Source.",
+            category="source_run_invalid",
         )
 
     record_table = SourceRecord.__table__
@@ -153,20 +159,34 @@ def _canonicalize_payload(payload: str | bytes) -> tuple[str, bytes]:
         try:
             payload_text = payload.decode("utf-8", errors="strict")
         except UnicodeDecodeError as error:
-            raise SourceRecordValidationError("payload_json must be valid UTF-8.") from error
+            raise SourceRecordValidationError(
+                "payload_json must be valid UTF-8.",
+                category="payload_utf8_decoding_failed",
+            ) from error
     elif isinstance(payload, str):
         payload_text = payload
         try:
             raw_bytes = payload.encode("utf-8", errors="strict")
         except UnicodeEncodeError as error:
-            raise SourceRecordValidationError("payload_json must be valid UTF-8.") from error
+            raise SourceRecordValidationError(
+                "payload_json must be valid UTF-8.",
+                category="payload_utf8_encoding_failed",
+            ) from error
     else:
-        raise SourceRecordValidationError("payload_json must be str or bytes.")
+        raise SourceRecordValidationError(
+            "payload_json must be str or bytes.",
+            category="payload_json_type_invalid",
+        )
 
     if len(raw_bytes) > MAX_RECORD_BYTES:
-        raise SourceRecordValidationError("payload_json exceeds the 1 MiB record limit.")
+        raise SourceRecordValidationError(
+            "payload_json exceeds the 2 MiB record limit.",
+            category="payload_size_limit_exceeded",
+        )
     if not payload_text.strip():
-        raise SourceRecordValidationError("payload_json must not be empty.")
+        raise SourceRecordValidationError(
+            "payload_json must not be empty.", category="payload_empty"
+        )
 
     try:
         value = json.loads(
@@ -178,10 +198,15 @@ def _canonicalize_payload(payload: str | bytes) -> tuple[str, bytes]:
     except SourceRecordValidationError:
         raise
     except (json.JSONDecodeError, RecursionError, ValueError) as error:
-        raise SourceRecordValidationError("payload_json is not valid JSON.") from error
+        raise SourceRecordValidationError(
+            "payload_json is not valid JSON.", category="payload_json_invalid"
+        ) from error
 
     if not isinstance(value, dict):
-        raise SourceRecordValidationError("A source record payload must be a JSON object.")
+        raise SourceRecordValidationError(
+            "A source record payload must be a JSON object.",
+            category="payload_json_not_object",
+        )
 
     try:
         canonical = json.dumps(
@@ -192,7 +217,10 @@ def _canonicalize_payload(payload: str | bytes) -> tuple[str, bytes]:
             allow_nan=False,
         ).encode("utf-8", errors="strict")
     except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as error:
-        raise SourceRecordValidationError("payload_json cannot be canonicalized.") from error
+        raise SourceRecordValidationError(
+            "payload_json cannot be canonicalized.",
+            category="payload_canonicalization_failed",
+        ) from error
     return payload_text, canonical
 
 
@@ -200,27 +228,37 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise SourceRecordValidationError("payload_json contains duplicate object keys.")
+            raise SourceRecordValidationError(
+                "payload_json contains duplicate object keys.",
+                category="payload_json_duplicate_keys",
+            )
         result[key] = value
     return result
 
 
 def _reject_non_finite_constant(value: str) -> None:
     raise SourceRecordValidationError(
-        "payload_json contains a non-finite number: {}.".format(value)
+        "payload_json contains a non-finite number: {}.".format(value),
+        category="payload_json_non_finite_number",
     )
 
 
 def _parse_finite_float(value: str) -> float:
     parsed = float(value)
     if not math.isfinite(parsed):
-        raise SourceRecordValidationError("payload_json contains a non-finite number.")
+        raise SourceRecordValidationError(
+            "payload_json contains a non-finite number.",
+            category="payload_json_non_finite_number",
+        )
     return parsed
 
 
 def _required_text(value: str, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise SourceRecordValidationError("{} must not be empty.".format(field_name))
+        raise SourceRecordValidationError(
+            "{} must not be empty.".format(field_name),
+            category="external_record_id_invalid",
+        )
     return value
 
 
@@ -246,12 +284,14 @@ def _normalize_observed_at(value: str | None) -> str:
         return utc_timestamp()
     if not isinstance(value, str) or not value.strip():
         raise SourceRecordValidationError(
-            "observed_at must be null or a timezone-aware ISO 8601 timestamp."
+            "observed_at must be null or a timezone-aware ISO 8601 timestamp.",
+            category="observed_at_type_invalid",
         )
     normalized = _normalize_source_timestamp(value)
     if normalized is None:
         raise SourceRecordValidationError(
-            "observed_at must be a valid timezone-aware ISO 8601 timestamp."
+            "observed_at must be a valid timezone-aware ISO 8601 timestamp.",
+            category="observed_at_timestamp_invalid",
         )
     return normalized
 
@@ -260,5 +300,8 @@ def _optional_text(value: str | None, field_name: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise SourceRecordValidationError("{} must be null or non-empty text.".format(field_name))
+        raise SourceRecordValidationError(
+            "{} must be null or non-empty text.".format(field_name),
+            category="source_url_invalid",
+        )
     return value

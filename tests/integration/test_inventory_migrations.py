@@ -33,6 +33,9 @@ def test_migration_creates_inventory_schema_and_default_asset(inventory_database
             "inventory_snapshot_seal",
             "alembic_version",
         }.issubset(set(inspector.get_table_names()))
+        assert "diagnostic_context" in {
+            column["name"] for column in inspector.get_columns("source_run")
+        }
         assert inspector.get_pk_constraint("inventory_snapshot_seal")["constrained_columns"] == [
             "snapshot_id"
         ]
@@ -133,6 +136,6 @@ def test_0004_backfills_seals_verbatim_and_can_retry_after_backfill_failure(tmp_
             }
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "0007_scheduler_state"
+            ).scalar_one() == "0009_source_record_payload_limit"
     finally:
         engine.dispose()

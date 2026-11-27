@@ -82,13 +82,27 @@ def test_json_canonical_v1_hash_is_stable_for_key_order_and_whitespace(inventory
     assert stored == (hashlib.sha256(canonical).hexdigest(), CANONICALIZATION_SCHEME)
 
 
-def test_payload_at_exact_one_mib_limit_is_accepted(inventory_engine):
-    source_id, run_id = _start_run(inventory_engine)
+def _valid_json_payload_of_size(size_bytes):
     prefix = '{"value":"'
     suffix = '"}'
-    content = "x" * (MAX_RECORD_BYTES - len(prefix.encode()) - len(suffix.encode()))
-    payload = prefix + content + suffix
-    assert len(payload.encode("utf-8")) == MAX_RECORD_BYTES
+    payload = prefix + "x" * (size_bytes - len(prefix.encode()) - len(suffix.encode())) + suffix
+    assert len(payload.encode("utf-8")) == size_bytes
+    return payload
+
+
+def test_payload_at_exact_two_mib_limit_is_accepted(inventory_engine):
+    source_id, run_id = _start_run(inventory_engine)
+    assert MAX_RECORD_BYTES == 2 * 1024 * 1024
+    payload = _valid_json_payload_of_size(MAX_RECORD_BYTES)
+
+    result = _save(inventory_engine, source_id, run_id, payload_json=payload)
+
+    assert result.revision_created is True
+
+
+def test_payload_of_1265961_bytes_is_accepted(inventory_engine):
+    source_id, run_id = _start_run(inventory_engine)
+    payload = _valid_json_payload_of_size(1_265_961)
 
     result = _save(inventory_engine, source_id, run_id, payload_json=payload)
 
@@ -191,11 +205,21 @@ def test_observed_at_none_uses_current_utc_time(inventory_engine):
     assert abs((datetime.now(timezone.utc) - parsed).total_seconds()) < 5
 
 
-@pytest.mark.parametrize("observed_at", ["2026-01-01T00:00:00", "not-a-date", ""])
-def test_observed_at_rejects_naive_empty_or_invalid_values(inventory_engine, observed_at):
+@pytest.mark.parametrize(
+    ("observed_at", "category"),
+    [
+        ("2026-01-01T00:00:00", "observed_at_timestamp_invalid"),
+        ("not-a-date", "observed_at_timestamp_invalid"),
+        ("", "observed_at_type_invalid"),
+    ],
+)
+def test_observed_at_rejects_naive_empty_or_invalid_values(
+    inventory_engine, observed_at, category
+):
     source_id, run_id = _start_run(inventory_engine)
-    with pytest.raises(SourceRecordValidationError, match="observed_at"):
+    with pytest.raises(SourceRecordValidationError, match="observed_at") as exc_info:
         _save(inventory_engine, source_id, run_id, observed_at=observed_at)
+    assert exc_info.value.category == category
 
     with inventory_engine.connect() as connection:
         assert connection.execute(select(SourceRecord.id)).all() == []
@@ -203,22 +227,28 @@ def test_observed_at_rejects_naive_empty_or_invalid_values(inventory_engine, obs
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "category"),
     [
-        '{"id":1,"id":2}',
-        '{"value":NaN}',
-        '{"value":Infinity}',
-        '{"value":-Infinity}',
-        "not json",
-        "[]",
-        b"\xff",
-        "{" + " " * MAX_RECORD_BYTES + "}",
+        ('{"id":1,"id":2}', "payload_json_duplicate_keys"),
+        ('{"value":NaN}', "payload_json_non_finite_number"),
+        ('{"value":Infinity}', "payload_json_non_finite_number"),
+        ('{"value":-Infinity}', "payload_json_non_finite_number"),
+        ("not json", "payload_json_invalid"),
+        ("[]", "payload_json_not_object"),
+        (b"\xff", "payload_utf8_decoding_failed"),
+        ("{" + " " * MAX_RECORD_BYTES + "}", "payload_size_limit_exceeded"),
+        ("", "payload_empty"),
+        (123, "payload_json_type_invalid"),
+        ('{"value":"\\ud800"}', "payload_canonicalization_failed"),
+        ("{" + "x" * 20 + "\ud800" + "}", "payload_utf8_encoding_failed"),
     ],
 )
-def test_invalid_or_oversized_payload_is_rejected_before_write(inventory_engine, payload):
+def test_invalid_or_oversized_payload_is_rejected_before_write(
+    inventory_engine, payload, category
+):
     source_id, run_id = _start_run(inventory_engine)
     with inventory_engine.begin() as connection:
-        with pytest.raises(SourceRecordValidationError):
+        with pytest.raises(SourceRecordValidationError) as exc_info:
             save_record_revision(
                 connection,
                 source_id=source_id,
@@ -226,6 +256,7 @@ def test_invalid_or_oversized_payload_is_rejected_before_write(inventory_engine,
                 external_record_id="record-bad",
                 payload_json=payload,
             )
+    assert exc_info.value.category == category
     with inventory_engine.connect() as connection:
         assert connection.execute(select(SourceRecord.id)).all() == []
         assert connection.execute(select(SourceRecordRevision.id)).all() == []
@@ -234,7 +265,7 @@ def test_invalid_or_oversized_payload_is_rejected_before_write(inventory_engine,
 def test_record_store_requires_active_transaction(inventory_engine):
     source_id, run_id = _start_run(inventory_engine)
     with inventory_engine.connect() as connection:
-        with pytest.raises(SourceRecordValidationError, match="active transaction"):
+        with pytest.raises(SourceRecordValidationError, match="active transaction") as exc_info:
             save_record_revision(
                 connection,
                 source_id=source_id,
@@ -242,13 +273,14 @@ def test_record_store_requires_active_transaction(inventory_engine):
                 external_record_id="record-1",
                 payload_json="{}",
             )
+    assert exc_info.value.category == "transaction_required"
 
 
 def test_store_rejects_source_run_from_another_source(inventory_engine):
     nvd_source_id, nvd_run_id = _start_run(inventory_engine, "nvd")
     cisa_source_id, _ = _start_run(inventory_engine, "cisa_kev")
     with inventory_engine.begin() as connection:
-        with pytest.raises(SourceRecordValidationError, match="belong"):
+        with pytest.raises(SourceRecordValidationError, match="belong") as exc_info:
             save_record_revision(
                 connection,
                 source_id=cisa_source_id,
@@ -256,7 +288,25 @@ def test_store_rejects_source_run_from_another_source(inventory_engine):
                 external_record_id="record-1",
                 payload_json="{}",
             )
+    assert exc_info.value.category == "source_run_invalid"
     assert nvd_source_id != cisa_source_id
+
+
+@pytest.mark.parametrize(
+    "overrides,category",
+    [
+        ({"external_record_id": "  "}, "external_record_id_invalid"),
+        ({"source_url": "  "}, "source_url_invalid"),
+    ],
+)
+def test_record_metadata_validation_exposes_specific_category(
+    inventory_engine, overrides, category
+):
+    source_id, run_id = _start_run(inventory_engine)
+    with pytest.raises(SourceRecordValidationError) as exc_info:
+        _save(inventory_engine, source_id, run_id, **overrides)
+
+    assert exc_info.value.category == category
 
 
 def test_database_composite_foreign_key_rejects_mismatched_source(inventory_engine):
