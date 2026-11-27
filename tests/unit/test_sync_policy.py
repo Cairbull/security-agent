@@ -27,6 +27,8 @@ def test_policy_dataclasses_have_approved_defaults():
     [
         lambda: SchedulePolicy(incremental_interval=0),
         lambda: SchedulePolicy(reconciliation_interval=-1),
+        lambda: SchedulePolicy(cisa_kev_full_snapshot_interval_seconds=0),
+        lambda: SchedulePolicy(nginx_security_full_snapshot_interval_seconds=0),
         lambda: SchedulePolicy(incremental_interval=True),
         lambda: WindowPolicy(max_window_days=0),
         lambda: WindowPolicy(max_window_days=121),

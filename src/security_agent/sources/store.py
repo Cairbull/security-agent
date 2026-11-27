@@ -117,6 +117,7 @@ def get_history(
             run.c.records_created,
             run.c.records_updated,
             run.c.error_code,
+            run.c.diagnostic_context,
         )
         .join(source, source.c.id == run.c.source_id)
         .order_by(run.c.started_at.desc(), run.c.id.desc())
@@ -140,6 +141,7 @@ def get_history(
             "records_created": row["records_created"],
             "records_updated": row["records_updated"],
             "error_code": row["error_code"],
+            "diagnostic_context": row["diagnostic_context"],
         }
         for row in rows
     ]

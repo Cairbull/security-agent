@@ -10,6 +10,8 @@ def test_settings_use_safe_defaults():
     assert settings.log_level == "INFO"
     assert settings.sync_policy.schedule.incremental_interval == 3600
     assert settings.sync_policy.schedule.reconciliation_interval == 259200
+    assert settings.sync_policy.schedule.cisa_kev_full_snapshot_interval_seconds == 86400
+    assert settings.sync_policy.schedule.nginx_security_full_snapshot_interval_seconds == 86400
     assert settings.sync_policy.window.initial_overlap_days == 7
     assert settings.sync_policy.window.max_window_days == 120
     assert settings.sync_policy.window.incremental_overlap_days == 7
@@ -38,11 +40,36 @@ def test_settings_read_environment_values():
     assert settings.log_level == "DEBUG"
 
 
+def test_settings_read_nvd_api_key_from_mapping():
+    settings = Settings.from_env({"NVD_API_KEY": "  test-key  "})
+
+    assert settings.nvd_api_key == "test-key"
+
+
+def test_settings_read_nvd_api_key_from_process_environment(monkeypatch):
+    monkeypatch.setenv("NVD_API_KEY", "environment-key")
+
+    settings = Settings.from_env()
+
+    assert settings.nvd_api_key == "environment-key"
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_settings_leave_nvd_api_key_unset_for_empty_values(value):
+    environment = {} if value is None else {"NVD_API_KEY": value}
+
+    settings = Settings.from_env(environment)
+
+    assert settings.nvd_api_key is None
+
+
 def test_settings_parse_sync_policy_environment_values():
     settings = Settings.from_env(
         {
             "SECURITY_AGENT_SYNC_INCREMENTAL_INTERVAL_SECONDS": "7200",
             "SECURITY_AGENT_SYNC_RECONCILIATION_INTERVAL_SECONDS": "172800",
+            "SECURITY_AGENT_CISA_KEV_SYNC_INTERVAL_SECONDS": "43200",
+            "SECURITY_AGENT_NGINX_SECURITY_SYNC_INTERVAL_SECONDS": "21600",
             "SECURITY_AGENT_SYNC_INITIAL_OVERLAP_DAYS": "5",
             "SECURITY_AGENT_SYNC_MAX_WINDOW_DAYS": "90",
             "SECURITY_AGENT_SYNC_INCREMENTAL_OVERLAP_DAYS": "4",
@@ -63,6 +90,8 @@ def test_settings_parse_sync_policy_environment_values():
     policy = settings.sync_policy
     assert policy.schedule.incremental_interval == 7200
     assert policy.schedule.reconciliation_interval == 172800
+    assert policy.schedule.cisa_kev_full_snapshot_interval_seconds == 43200
+    assert policy.schedule.nginx_security_full_snapshot_interval_seconds == 21600
     assert policy.window.initial_overlap_days == 5
     assert policy.window.max_window_days == 90
     assert policy.window.incremental_overlap_days == 4

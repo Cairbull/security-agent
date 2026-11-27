@@ -24,11 +24,21 @@ def _require_non_negative_int(value: int, name: str) -> None:
 class SchedulePolicy:
     incremental_interval: int = 3600
     reconciliation_interval: int = 259200
+    cisa_kev_full_snapshot_interval_seconds: int = 86400
+    nginx_security_full_snapshot_interval_seconds: int = 86400
 
     def __post_init__(self) -> None:
         _require_positive_int(self.incremental_interval, "incremental_interval")
         _require_positive_int(
             self.reconciliation_interval, "reconciliation_interval"
+        )
+        _require_positive_int(
+            self.cisa_kev_full_snapshot_interval_seconds,
+            "cisa_kev_full_snapshot_interval_seconds",
+        )
+        _require_positive_int(
+            self.nginx_security_full_snapshot_interval_seconds,
+            "nginx_security_full_snapshot_interval_seconds",
         )
 
 

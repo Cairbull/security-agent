@@ -73,9 +73,11 @@ def _collector(handler, *, policy=None, results_per_page=DEFAULT_RESULTS_PER_PAG
 
 def test_initial_history_uses_publication_dates_and_preserves_inclusive_bounds():
     seen = {}
+    query_strings = []
 
     def handler(request):
         seen.update(dict(request.url.params))
+        query_strings.append(request.url.query.decode())
         return httpx.Response(200, json=_payload([_cve()]))
 
     collector, client = _collector(handler)
@@ -89,8 +91,11 @@ def test_initial_history_uses_publication_dates_and_preserves_inclusive_bounds()
         "pubEndDate": "2026-01-02T00:00:00.987Z",
         "resultsPerPage": "2000",
         "startIndex": "0",
-        "noRejected": "true",
+        "noRejected": "",
     }
+    assert "noRejected" in query_strings[0].split("&")
+    assert "noRejected=" not in query_strings[0]
+    assert "noRejected=true" not in query_strings[0]
     assert page.records[0].external_record_id == "CVE-2026-1234"
     assert page.records[0].source_url == "https://example.test/advisory"
     assert page.records[0].source_published_at == "2026-01-01T12:00:00.000"
@@ -101,9 +106,11 @@ def test_initial_history_uses_publication_dates_and_preserves_inclusive_bounds()
 @pytest.mark.parametrize("phase", ["initial_catchup", "incremental", "reconciliation"])
 def test_non_history_phases_use_last_modified_dates(phase):
     params_seen = {}
+    query_strings = []
 
     def handler(request):
         params_seen.update(dict(request.url.params))
+        query_strings.append(request.url.query.decode())
         return httpx.Response(200, json=_payload())
 
     collector, client = _collector(handler)
@@ -113,6 +120,11 @@ def test_non_history_phases_use_last_modified_dates(phase):
         client.close()
     assert params_seen["lastModStartDate"] == "2026-01-01T00:00:00.123Z"
     assert params_seen["lastModEndDate"] == "2026-01-02T00:00:00.987Z"
+    assert params_seen["resultsPerPage"] == "2000"
+    assert params_seen["startIndex"] == "0"
+    assert "noRejected" in query_strings[0].split("&")
+    assert "noRejected=" not in query_strings[0]
+    assert "noRejected=true" not in query_strings[0]
     assert "pubStartDate" not in params_seen
 
 
@@ -357,6 +369,133 @@ def test_http_status_classification(status, error_type):
             collector.fetch_page(context=_context())
     finally:
         client.close()
+
+
+def test_http_response_error_includes_json_message():
+    collector, client = _collector(
+        lambda request: httpx.Response(
+            404,
+            json={"message": "The requested date range is invalid."},
+        )
+    )
+    try:
+        with pytest.raises(
+            CollectorResponseError,
+            match="NVD returned HTTP 404: The requested date range is invalid",
+        ):
+            collector.fetch_page(context=_context())
+    finally:
+        client.close()
+
+
+def test_http_response_error_falls_back_to_text_when_json_has_no_message():
+    collector, client = _collector(
+        lambda request: httpx.Response(404, json={"error": "not found"})
+    )
+    try:
+        with pytest.raises(CollectorResponseError) as exc_info:
+            collector.fetch_page(context=_context())
+    finally:
+        client.close()
+
+    assert '{"error":"not found"}' in str(exc_info.value)
+
+
+def test_http_response_error_falls_back_to_text_when_json_is_invalid():
+    collector, client = _collector(
+        lambda request: httpx.Response(404, text="upstream diagnostic")
+    )
+    try:
+        with pytest.raises(CollectorResponseError) as exc_info:
+            collector.fetch_page(context=_context())
+    finally:
+        client.close()
+
+    assert "upstream diagnostic" in str(exc_info.value)
+
+
+def test_http_response_error_handles_empty_body():
+    collector, client = _collector(lambda request: httpx.Response(404))
+    try:
+        with pytest.raises(CollectorResponseError) as exc_info:
+            collector.fetch_page(context=_context())
+    finally:
+        client.close()
+
+    assert str(exc_info.value) == "NVD returned HTTP 404."
+
+
+def test_http_response_error_limits_diagnostic_length():
+    collector, client = _collector(
+        lambda request: httpx.Response(404, json={"message": "x" * 1000})
+    )
+    try:
+        with pytest.raises(CollectorResponseError) as exc_info:
+            collector.fetch_page(context=_context())
+    finally:
+        client.close()
+
+    assert len(str(exc_info.value)) <= 530
+
+
+def test_http_response_error_redacts_api_key_and_request_url_details():
+    api_key = "secret-api-key-value"
+    body = {
+        "message": "Denied key {} for https://nvd.example.test/path?token=private&x=1".format(
+            api_key
+        )
+    }
+    client = httpx.Client(
+        headers={"apiKey": api_key},
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(404, json=body)
+        ),
+    )
+    collector = NvdCollector(client=client)
+    try:
+        with pytest.raises(CollectorResponseError) as exc_info:
+            collector.fetch_page(context=_context())
+    finally:
+        client.close()
+
+    diagnostic = str(exc_info.value)
+    assert api_key not in diagnostic
+    assert "[REDACTED]" in diagnostic
+    assert "[URL REDACTED]" in diagnostic
+    assert "private" not in diagnostic
+    assert "nvd.example.test" not in diagnostic
+
+
+@pytest.mark.parametrize(
+    ("secret", "response_kwargs"),
+    [
+        ("json-api-key-secret", {"json": {"apiKey": "json-api-key-secret"}}),
+        (
+            "Bearer json-auth-secret",
+            {"json": {"authorization": "Bearer json-auth-secret"}},
+        ),
+        ("plain-api-key-secret", {"text": "apiKey: plain-api-key-secret"}),
+        (
+            "Bearer plain-auth-secret",
+            {"text": "authorization: Bearer plain-auth-secret"},
+        ),
+    ],
+)
+def test_http_response_error_redacts_quoted_json_and_plain_sensitive_values(
+    secret, response_kwargs
+):
+    collector, client = _collector(
+        lambda request: httpx.Response(404, **response_kwargs)
+    )
+    try:
+        with pytest.raises(CollectorResponseError) as exc_info:
+            collector.fetch_page(context=_context())
+    finally:
+        client.close()
+
+    diagnostic = str(exc_info.value)
+    assert secret not in diagnostic
+    assert "[REDACTED]" in diagnostic
 
 
 @pytest.mark.parametrize(

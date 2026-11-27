@@ -3,6 +3,8 @@
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
+import logging
+import re
 from typing import Callable
 
 from sqlalchemy import select, update
@@ -31,6 +33,7 @@ from security_agent.sync.errors import (
     SyncExecutionError,
     SyncLeaseLostError,
     SyncNeedsReviewError,
+    RecordValidationDiagnostic,
     SyncStaleDecisionError,
     SyncStateConsistencyError,
 )
@@ -77,6 +80,8 @@ _COLLECTOR_ERROR_CODES = (
     (CollectorParsingError, "COLLECTOR_PARSING_ERROR"),
     (CollectorCursorError, "COLLECTOR_CURSOR_ERROR"),
 )
+_NVD_CVE_ID_PATTERN = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}\Z")
+logger = logging.getLogger(__name__)
 
 
 def _persist_page(
@@ -95,7 +100,15 @@ def _persist_page(
     """Persist one validated page, its checkpoint, counters, and lease atomically."""
     _validate_persistence_arguments(source_id, source_run_id, source_code)
     _validate_collector_page(page, source_code, source_run_id)
-    serialized_records = _serialize_records(page.records, source_code, source_run_id)
+    serialized_records = _serialize_records(
+        page.records,
+        source_code,
+        source_run_id,
+        phase=expected_session.phase if expected_session is not None else None,
+        window_index=(
+            expected_session.window_index if expected_session is not None else None
+        ),
+    )
     next_cursor = page.next_cursor if page.has_more else None
 
     run = SourceRun.__table__
@@ -219,16 +232,31 @@ def _persist_page(
                 )
 
             for record, payload_json in zip(page.records, serialized_records):
-                result: SaveRevisionResult = save_record_revision(
-                    connection,
-                    source_id=source_id,
-                    source_run_id=source_run_id,
-                    external_record_id=record.external_record_id,
-                    payload_json=payload_json,
-                    source_published_at=record.source_published_at,
-                    source_updated_at=record.source_updated_at,
-                    source_url=record.source_url,
-                )
+                try:
+                    result: SaveRevisionResult = save_record_revision(
+                        connection,
+                        source_id=source_id,
+                        source_run_id=source_run_id,
+                        external_record_id=record.external_record_id,
+                        payload_json=payload_json,
+                        source_published_at=record.source_published_at,
+                        source_updated_at=record.source_updated_at,
+                        source_url=record.source_url,
+                    )
+                except SourceRecordValidationError as error:
+                    diagnostic = _record_validation_diagnostic(
+                        source_code,
+                        record,
+                        error.category,
+                        len(payload_json),
+                        expected_session,
+                    )
+                    raise SyncExecutionError(
+                        source_code,
+                        source_run_id,
+                        "SOURCE_RECORD_INVALID",
+                        diagnostic_context=diagnostic,
+                    ) from error
                 records_processed += 1
                 if result.identity_created:
                     records_created += 1
@@ -252,13 +280,41 @@ def _persist_page(
 
             now = datetime.now(timezone.utc)
             now_text = _format_utc_timestamp(now)
-            terminal_session = (
+            snapshot_terminal = (
                 expected_session is not None
+                and expected_session.mode == "full_snapshot"
+                and expected_session.phase == "full_snapshot"
+                and not page.has_more
+            )
+            phase_terminal = (
+                expected_session is not None
+                and not page.has_more
+                and (
+                    snapshot_terminal
+                    or expected_session.window_end
+                    == _phase_upper_bound(expected_session)
+                )
+            )
+            terminal_initial = (
+                phase_terminal
                 and expected_session.mode == "initial"
                 and expected_session.phase == "initial_catchup"
-                and expected_session.catchup_upper_bound is not None
-                and expected_session.window_end == expected_session.catchup_upper_bound
-                and not page.has_more
+            )
+            terminal_incremental = (
+                phase_terminal
+                and expected_session.mode == "incremental"
+                and expected_session.phase == "incremental"
+            )
+            terminal_reconciliation = (
+                phase_terminal
+                and expected_session.mode == "reconciliation"
+                and expected_session.phase == "reconciliation"
+            )
+            terminal_session = (
+                terminal_initial
+                or terminal_incremental
+                or terminal_reconciliation
+                or snapshot_terminal
             )
             finalized_at_text = None
             if terminal_session and source_enabled:
@@ -301,26 +357,44 @@ def _persist_page(
                     raise SyncLeaseLostError(
                         "SourceRun changed before terminal finalization."
                     )
+                completed_state_values = {
+                    "status": "succeeded",
+                    "last_success_at": finalized_at_text,
+                    "active_sync_session": None,
+                    "cursor": None,
+                    "consecutive_failures": 0,
+                    "last_error_code": None,
+                    "active_run_id": None,
+                    "lease_expires_at": None,
+                    "updated_at": finalized_at_text,
+                }
+                if terminal_initial:
+                    completed_state_values.update(
+                        data_watermark=_format_utc_timestamp(
+                            expected_session.catchup_upper_bound
+                        ),
+                        last_initial_completed_at=finalized_at_text,
+                    )
+                elif terminal_incremental:
+                    completed_state_values.update(
+                        data_watermark=_format_utc_timestamp(
+                            expected_session.target_watermark
+                        ),
+                        last_incremental_completed_at=finalized_at_text,
+                    )
+                elif terminal_reconciliation:
+                    completed_state_values.update(
+                        last_reconciliation_completed_at=finalized_at_text,
+                        last_reconciliation_upper_bound=_format_utc_timestamp(
+                            expected_session.reconciliation_upper_bound
+                        ),
+                    )
                 completed_state = connection.execute(
                     update(state)
                     .where(state.c.source_id == source_id)
                     .where(state.c.status == "running")
                     .where(state.c.active_run_id == source_run_id)
-                    .values(
-                        status="succeeded",
-                        data_watermark=_format_utc_timestamp(
-                            expected_session.catchup_upper_bound
-                        ),
-                        last_initial_completed_at=finalized_at_text,
-                        last_success_at=finalized_at_text,
-                        active_sync_session=None,
-                        cursor=None,
-                        consecutive_failures=0,
-                        last_error_code=None,
-                        active_run_id=None,
-                        lease_expires_at=None,
-                        updated_at=finalized_at_text,
-                    )
+                    .values(**completed_state_values)
                 )
                 if completed_state.rowcount != 1:
                     raise SyncLeaseLostError(
@@ -372,7 +446,7 @@ def _persist_page(
                     persisted_cursor = None
                     window_advanced = True
                 else:
-                    # Non-terminal session types remain resumable until their lifecycle handoff.
+                    # Preserve the final request cursor until its mode is finalized.
                     persisted_cursor = requested_cursor
             if terminal_finalized:
                 updated_state = None
@@ -441,7 +515,16 @@ def _persist_page(
                     )
     except SourceRecordValidationError as error:
         raise SyncExecutionError(
-            source_code, source_run_id, "SOURCE_RECORD_INVALID"
+            source_code,
+            source_run_id,
+            "SOURCE_RECORD_INVALID",
+            diagnostic_context=_record_validation_diagnostic(
+                source_code,
+                None,
+                error.category,
+                None,
+                expected_session,
+            ),
         ) from error
     except SQLAlchemyError as error:
         raise SyncExecutionError(source_code, source_run_id, "DATABASE_ERROR") from error
@@ -533,12 +616,29 @@ def _validate_collector_page(
 
 
 def _serialize_records(
-    records: tuple[RawSourceRecord, ...], source_code: str, source_run_id: int
+    records: tuple[RawSourceRecord, ...],
+    source_code: str,
+    source_run_id: int,
+    *,
+    phase: str | None = None,
+    window_index: int | None = None,
 ) -> list[bytes]:
     serialized: list[bytes] = []
     for record in records:
         if not isinstance(record.payload, dict):
-            raise SyncExecutionError(source_code, source_run_id, "SOURCE_RECORD_INVALID")
+            raise SyncExecutionError(
+                source_code,
+                source_run_id,
+                "SOURCE_RECORD_INVALID",
+                diagnostic_context=_record_validation_diagnostic(
+                    source_code,
+                    record,
+                    "payload_not_dict",
+                    None,
+                    phase=phase,
+                    window_index=window_index,
+                ),
+            )
         try:
             payload_json = json.dumps(
                 record.payload,
@@ -546,16 +646,68 @@ def _serialize_records(
                 allow_nan=False,
                 separators=(",", ":"),
             ).encode("utf-8", errors="strict")
-        except (TypeError, ValueError, OverflowError, RecursionError) as error:
-            raise SyncExecutionError(
-                source_code, source_run_id, "SOURCE_RECORD_INVALID"
-            ) from error
         except UnicodeEncodeError as error:
             raise SyncExecutionError(
-                source_code, source_run_id, "SOURCE_RECORD_INVALID"
+                source_code,
+                source_run_id,
+                "SOURCE_RECORD_INVALID",
+                diagnostic_context=_record_validation_diagnostic(
+                    source_code,
+                    record,
+                    "payload_utf8_encoding_failed",
+                    None,
+                    phase=phase,
+                    window_index=window_index,
+                ),
+            ) from error
+        except (TypeError, ValueError, OverflowError, RecursionError) as error:
+            raise SyncExecutionError(
+                source_code,
+                source_run_id,
+                "SOURCE_RECORD_INVALID",
+                diagnostic_context=_record_validation_diagnostic(
+                    source_code,
+                    record,
+                    "payload_json_serialization_failed",
+                    None,
+                    phase=phase,
+                    window_index=window_index,
+                ),
             ) from error
         serialized.append(payload_json)
     return serialized
+
+
+def _record_validation_diagnostic(
+    source_code: str,
+    record: RawSourceRecord | None,
+    category: str | None,
+    payload_size_bytes: int | None,
+    session: ActiveSyncSession | None = None,
+    *,
+    phase: str | None = None,
+    window_index: int | None = None,
+) -> RecordValidationDiagnostic | None:
+    if category is None:
+        return None
+    if session is not None:
+        phase = session.phase
+        window_index = session.window_index
+    external_record_id = None
+    if (
+        source_code in {"nvd", "cisa_kev", "nginx_security"}
+        and record is not None
+        and isinstance(record.external_record_id, str)
+        and _NVD_CVE_ID_PATTERN.fullmatch(record.external_record_id)
+    ):
+        external_record_id = record.external_record_id
+    return RecordValidationDiagnostic(
+        external_record_id=external_record_id,
+        category=category,
+        payload_size_bytes=payload_size_bytes,
+        phase=phase,
+        window_index=window_index,
+    )
 
 
 _RETRYABLE_COLLECTOR_ERRORS = (
@@ -669,9 +821,11 @@ def run_source_sync(
         "records_created": 0,
         "records_updated": 0,
     }
+    terminal_lifecycle_page = False
 
     try:
         for page_number in range(1, max_pages + 1):
+            terminal_lifecycle_page = False
             if decision is not None:
                 page = _fetch_page_with_retries(
                     collector,
@@ -706,6 +860,12 @@ def run_source_sync(
                 )
                 page = collector.fetch_page(cursor)
             _validate_collector_page(page, source_code, acquired.source_run_id)
+            terminal_lifecycle_page = (
+                current_session is not None
+                and current_session.mode in {"incremental", "reconciliation"}
+                and not page.has_more
+                and current_session.window_end == _phase_upper_bound(current_session)
+            )
             if page.has_more and page.next_cursor in requested_cursors:
                 raise SyncExecutionError(
                     source_code, acquired.source_run_id, "CURSOR_CYCLE"
@@ -824,6 +984,8 @@ def run_source_sync(
     except (SyncLeaseLostError, SyncNeedsReviewError):
         raise
     except SyncStaleDecisionError:
+        if terminal_lifecycle_page:
+            raise
         _finalize_noop(
             engine,
             source_id=acquired.source_id,
@@ -831,7 +993,7 @@ def run_source_sync(
         )
         raise
     except SyncExecutionError as error:
-        if error.error_code == "SOURCE_DISABLED":
+        if error.error_code == "SOURCE_DISABLED" or terminal_lifecycle_page:
             raise
         _raise_after_failure_finalization(
             engine,
@@ -841,6 +1003,8 @@ def run_source_sync(
             original_error=error,
         )
     except Exception as error:
+        if terminal_lifecycle_page:
+            raise
         _raise_after_failure_finalization(
             engine,
             source_id=acquired.source_id,
@@ -928,7 +1092,13 @@ def _check_source_enabled(
                 source_run_id=source_run_id,
             )
             return False, None
-        if source_row.code == "nvd" and state_row.needs_review:
+        if state_row.needs_review and (
+            source_row.code == "nvd"
+            or (
+                source_row.code in {"cisa_kev", "nginx_security"}
+                and require_session
+            )
+        ):
             review_blocked = True
         context = None
         if require_session:
@@ -1139,6 +1309,7 @@ def _finalize_failure(
     source_id: int,
     source_run_id: int,
     error_code: str,
+    diagnostic_context: RecordValidationDiagnostic | None = None,
 ) -> None:
     if error_code not in SYNC_EXECUTION_ERROR_CODES:
         raise SyncConfigurationError("error_code is not a registered synchronization code.")
@@ -1147,6 +1318,12 @@ def _finalize_failure(
 
     run = SourceRun.__table__
     state = SourceSyncState.__table__
+    diagnostic_json = None
+    if diagnostic_context is not None:
+        try:
+            diagnostic_json = diagnostic_context.to_json()
+        except Exception:
+            diagnostic_json = None
     with _begin_immediate(engine) as connection:
         _verify_lease(
             connection,
@@ -1171,6 +1348,25 @@ def _finalize_failure(
         )
         if updated_run.rowcount != 1:
             raise SyncLeaseLostError("SourceRun changed before failure finalization.")
+        if diagnostic_json is not None:
+            try:
+                with connection.begin_nested():
+                    connection.execute(
+                        update(run)
+                        .where(run.c.id == source_run_id)
+                        .where(run.c.source_id == source_id)
+                        .where(run.c.status == "failed")
+                        .values(diagnostic_context=diagnostic_json)
+                    )
+            except Exception as error:
+                # Diagnostics are best-effort; the failed status remains in the outer transaction.
+                logger.warning(
+                    "Could not persist diagnostic context "
+                    "(error_code=%s, source_run_id=%s, error_type=%s)",
+                    error_code,
+                    source_run_id,
+                    type(error).__name__,
+                )
         updated_state = connection.execute(
             update(state)
             .where(state.c.source_id == source_id)
@@ -1208,6 +1404,7 @@ def _raise_after_failure_finalization(
             source_id=source_id,
             source_run_id=source_run_id,
             error_code=primary_error.error_code,
+            diagnostic_context=primary_error.diagnostic_context,
         )
     except Exception as finalization_error:
         primary_error.finalization_error = finalization_error

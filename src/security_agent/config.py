@@ -27,6 +27,7 @@ class Settings:
     database_path: Path
     log_level: str
     sync_policy: SyncPolicy = field(default_factory=SyncPolicy)
+    nvd_api_key: str | None = None
 
     @classmethod
     def from_env(
@@ -50,11 +51,18 @@ class Settings:
             )
 
         sync_policy = _sync_policy_from_env(values)
+        raw_nvd_api_key = values.get("NVD_API_KEY")
+        nvd_api_key = (
+            raw_nvd_api_key.strip()
+            if isinstance(raw_nvd_api_key, str) and raw_nvd_api_key.strip()
+            else None
+        )
 
         return cls(
             database_path=Path(raw_database_path).expanduser(),
             log_level=log_level,
             sync_policy=sync_policy,
+            nvd_api_key=nvd_api_key,
         )
 
 
@@ -73,6 +81,16 @@ def _sync_policy_from_env(values: Mapping[str, str]) -> SyncPolicy:
                     values,
                     "SECURITY_AGENT_SYNC_RECONCILIATION_INTERVAL_SECONDS",
                     defaults.schedule.reconciliation_interval,
+                ),
+                cisa_kev_full_snapshot_interval_seconds=_env_int(
+                    values,
+                    "SECURITY_AGENT_CISA_KEV_SYNC_INTERVAL_SECONDS",
+                    defaults.schedule.cisa_kev_full_snapshot_interval_seconds,
+                ),
+                nginx_security_full_snapshot_interval_seconds=_env_int(
+                    values,
+                    "SECURITY_AGENT_NGINX_SECURITY_SYNC_INTERVAL_SECONDS",
+                    defaults.schedule.nginx_security_full_snapshot_interval_seconds,
                 ),
             ),
             window=WindowPolicy(

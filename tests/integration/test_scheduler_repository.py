@@ -47,6 +47,156 @@ def _source_ids(engine):
         return connection.execute(select(Source.id).order_by(Source.id)).scalars().all()
 
 
+def _nvd_state(repository):
+    state = repository.get_state("nvd")
+    assert state is not None
+    return state
+
+
+def test_repository_get_state_returns_registered_source(inventory_database):
+    engine = create_sqlite_engine(inventory_database)
+    try:
+        state = _nvd_state(SqliteSchedulerRepository(engine))
+
+        assert state.source_code == "nvd"
+        with engine.connect() as connection:
+            assert state.source_id == _nvd_source_id(connection)
+        assert state.active_sync_session is None
+        assert state.page_error is None
+    finally:
+        engine.dispose()
+
+
+def test_repository_get_state_returns_none_for_unregistered_source(inventory_database):
+    engine = create_sqlite_engine(inventory_database)
+    try:
+        assert SqliteSchedulerRepository(engine).get_state("missing-source") is None
+    finally:
+        engine.dispose()
+
+
+def test_repository_get_state_fails_when_registered_source_state_is_missing(
+    inventory_database,
+):
+    engine = create_sqlite_engine(inventory_database)
+    try:
+        with engine.begin() as connection:
+            source_id = _nvd_source_id(connection)
+            connection.execute(
+                text("DELETE FROM source_sync_state WHERE source_id = :source_id"),
+                {"source_id": source_id},
+            )
+
+        with pytest.raises(
+            SyncStateConsistencyError,
+            match="SourceSyncState is missing.*code='nvd'",
+        ):
+            SqliteSchedulerRepository(engine).get_state("nvd")
+    finally:
+        engine.dispose()
+
+
+def test_repository_get_state_maps_active_session(inventory_database):
+    engine = create_sqlite_engine(inventory_database)
+    try:
+        session = _active_session()
+        with engine.begin() as connection:
+            source_id = _nvd_source_id(connection)
+            connection.execute(
+                text(
+                    "UPDATE source_sync_state SET active_sync_session = :session "
+                    "WHERE source_id = :source_id"
+                ),
+                {
+                    "session": serialize_active_sync_session(session),
+                    "source_id": source_id,
+                },
+            )
+
+        assert _nvd_state(SqliteSchedulerRepository(engine)).active_sync_session == session
+    finally:
+        engine.dispose()
+
+
+def test_repository_get_state_maps_page_error(inventory_database):
+    engine = create_sqlite_engine(inventory_database)
+    try:
+        session = _active_session()
+        with engine.begin() as connection:
+            source_id = _nvd_source_id(connection)
+            connection.execute(
+                text(
+                    "UPDATE source_sync_state SET active_sync_session = :session "
+                    "WHERE source_id = :source_id"
+                ),
+                {
+                    "session": serialize_active_sync_session(session),
+                    "source_id": source_id,
+                },
+            )
+            connection.execute(
+                SyncPageError.__table__.insert().values(
+                    **_page_error_values(source_id)
+                )
+            )
+
+        state = _nvd_state(SqliteSchedulerRepository(engine))
+        assert state.page_error == PageErrorState(
+            "a" * 64,
+            1,
+            datetime(2026, 1, 10, 0, 15, tzinfo=timezone.utc),
+        )
+    finally:
+        engine.dispose()
+
+
+def test_repository_get_state_filters_query_and_does_not_mutate_database(
+    inventory_database,
+):
+    engine = create_sqlite_engine(inventory_database)
+    statements = []
+
+    def capture_statement(_connection, _cursor, statement, _parameters, _context, _many):
+        statements.append(statement)
+
+    try:
+        with engine.connect() as connection:
+            before = connection.execute(
+                text(
+                    "SELECT source.id, source.enabled, source_sync_state.needs_review, "
+                    "source_sync_state.cursor FROM source JOIN source_sync_state "
+                    "ON source.id = source_sync_state.source_id ORDER BY source.id"
+                )
+            ).all()
+
+        event.listen(engine, "before_cursor_execute", capture_statement)
+        state = SqliteSchedulerRepository(engine).get_state("nvd")
+        event.remove(engine, "before_cursor_execute", capture_statement)
+
+        assert state is not None and state.source_code == "nvd"
+        assert len(statements) == 1
+        statement = statements[0].upper()
+        assert statement.lstrip().startswith("SELECT")
+        assert "JOIN" in statement
+        assert "SOURCE.CODE" in statement
+        assert "WHERE" in statement
+        assert "CURSOR" not in statement
+
+        with engine.connect() as connection:
+            after = connection.execute(
+                text(
+                    "SELECT source.id, source.enabled, source_sync_state.needs_review, "
+                    "source_sync_state.cursor FROM source JOIN source_sync_state "
+                    "ON source.id = source_sync_state.source_id ORDER BY source.id"
+                )
+            ).all()
+        assert after == before
+    finally:
+        if event.contains(engine, "before_cursor_execute", capture_statement):
+            event.remove(engine, "before_cursor_execute", capture_statement)
+        engine.dispose()
+
+
 def _page_error_values(source_id, **overrides):
     values = {
         "source_id": source_id,

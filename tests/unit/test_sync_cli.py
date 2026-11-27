@@ -1,0 +1,681 @@
+import pytest
+
+from security_agent import cli
+from security_agent.application import (
+    CisaKevSourceNotRegisteredError,
+    CisaKevSyncResult,
+    NvdSourceNotRegisteredError,
+    NvdSyncResult,
+)
+from security_agent.config import ConfigurationError, Settings
+from security_agent.sync.errors import SyncExecutionError
+from security_agent.sync.models import SyncResult
+from security_agent.sync.scheduler_models import ScheduleAction, ScheduleDecision
+
+
+def _decision(
+    action=ScheduleAction.START_INITIAL,
+    *,
+    reason="initial_sync_not_completed",
+    session_id=None,
+    page_error_key=None,
+):
+    return ScheduleDecision(
+        source_id=1,
+        action=action,
+        reason=reason,
+        session_id=session_id,
+        page_error_key=page_error_key,
+    )
+
+
+def _cisa_decision(
+    action=ScheduleAction.START_INITIAL,
+    *,
+    reason="initial_full_snapshot_not_completed",
+    session_id=None,
+):
+    return ScheduleDecision(
+        source_id=2, action=action, reason=reason, session_id=session_id
+    )
+
+
+def _sync_result(**overrides):
+    values = {
+        "source_code": "nvd",
+        "source_run_id": 42,
+        "status": "succeeded",
+        "records_received": 8,
+        "records_processed": 8,
+        "records_created": 5,
+        "records_updated": 3,
+        "next_cursor": None,
+        "more_pages": False,
+        "session_pending": False,
+    }
+    values.update(overrides)
+    return SyncResult(**values)
+
+
+def _replace_settings_from_env(monkeypatch, settings):
+    calls = []
+
+    def from_env(cls):
+        calls.append(True)
+        return settings
+
+    monkeypatch.setattr(cli.Settings, "from_env", classmethod(from_env))
+    return calls
+
+
+def test_sync_nvd_is_registered_and_nested_subcommand_is_required(capsys):
+    parsed = cli._build_parser().parse_args(["sync", "nvd"])
+    assert parsed.command == "sync"
+    assert parsed.sync_command == "nvd"
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["sync"])
+
+    assert exc_info.value.code == 2
+    assert "nvd" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sync", "unknown"],
+        ["sync", "nvd", "--bad"],
+        ["sync", "nvd", "--until-complete", "--max-runs", "0"],
+    ],
+)
+def test_sync_nvd_rejects_invalid_arguments(argv, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(argv)
+
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().err
+
+
+def test_sync_nvd_success_loads_settings_once_and_hides_secrets(
+    monkeypatch, capsys
+):
+    api_key = "api-key-secret"
+    cursor = "cursor-secret"
+    page_error_key = "page-error-key-secret"
+    settings = Settings.from_env({"NVD_API_KEY": api_key})
+    settings_calls = _replace_settings_from_env(monkeypatch, settings)
+    log_levels = []
+    monkeypatch.setattr(cli, "configure_logging", log_levels.append)
+    run_calls = []
+    decision = _decision(
+        ScheduleAction.RETRY_PAGE,
+        reason="page_retry_due",
+        session_id="session-123",
+        page_error_key=page_error_key,
+    )
+    outcome = NvdSyncResult(
+        decision=decision,
+        sync_result=_sync_result(
+            next_cursor=cursor, more_pages=True, session_pending=True
+        ),
+    )
+
+    def run_nvd_sync(actual_settings):
+        run_calls.append(actual_settings)
+        return outcome
+
+    monkeypatch.setattr(cli, "run_nvd_sync", run_nvd_sync)
+
+    result = cli.main(["sync", "nvd"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert settings_calls == [True]
+    assert log_levels == [settings.log_level]
+    assert run_calls == [settings]
+    assert "Run ID: 42" in output
+    assert "pass completed; the active session continues" in output
+    assert "Status: succeeded" in output
+    assert "Records received: 8" in output
+    assert "Records processed: 8" in output
+    assert "Created: 5" in output
+    assert "Updated: 3" in output
+    assert "Session ID: session-123" in output
+    assert api_key not in output
+    assert cursor not in output
+    assert page_error_key not in output
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (ScheduleAction.NOT_DUE, "no_schedule_due"),
+        (ScheduleAction.SOURCE_DISABLED, "source_disabled"),
+        (ScheduleAction.NEEDS_REVIEW, "operator_review_required"),
+    ],
+)
+def test_sync_nvd_scheduler_skip_returns_zero_and_reports_decision(
+    monkeypatch, capsys, action, reason
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = NvdSyncResult(
+        decision=_decision(action, reason=reason),
+        sync_result=None,
+    )
+    monkeypatch.setattr(cli, "run_nvd_sync", lambda _settings: outcome)
+
+    result = cli.main(["sync", "nvd"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert "NVD synchronization skipped" in output
+    assert "Action: {}".format(action.value) in output
+    assert "Reason: {}".format(reason) in output
+
+
+def test_sync_nvd_configuration_error_returns_two_without_values(
+    monkeypatch, capsys
+):
+    def invalid_configuration(cls):
+        raise ConfigurationError("invalid secret configuration value")
+
+    monkeypatch.setattr(
+        cli.Settings, "from_env", classmethod(invalid_configuration)
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_nvd_sync",
+        lambda _settings: pytest.fail("Application must not run."),
+    )
+
+    result = cli.main(["sync", "nvd"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Invalid application configuration" in captured.err
+    assert "secret" not in captured.err
+
+
+def test_sync_nvd_missing_database_returns_two(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_nvd_sync",
+        lambda _settings: (_ for _ in ()).throw(FileNotFoundError("private path")),
+    )
+
+    result = cli.main(["sync", "nvd"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "database file was not found" in captured.err
+    assert "private path" not in captured.err
+
+
+def test_sync_nvd_unregistered_source_returns_two(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_nvd_sync",
+        lambda _settings: (_ for _ in ()).throw(
+            NvdSourceNotRegisteredError("private registry details")
+        ),
+    )
+
+    result = cli.main(["sync", "nvd"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "NVD is not registered" in captured.err
+    assert "private registry details" not in captured.err
+
+
+def test_sync_cisa_kev_is_registered_with_until_complete_options(capsys):
+    parsed = cli._build_parser().parse_args(
+        ["sync", "cisa_kev", "--until-complete", "--max-runs", "4"]
+    )
+
+    assert parsed.command == "sync"
+    assert parsed.sync_command == "cisa_kev"
+    assert parsed.until_complete is True
+    assert parsed.max_runs == 4
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["sync", "cisa_kev", "--max-runs", "0"])
+    assert exc_info.value.code == 2
+    assert "positive integer" in capsys.readouterr().err
+
+
+def test_sync_cisa_kev_success_loads_settings_once(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    calls = _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = CisaKevSyncResult(
+        _cisa_decision(),
+        _sync_result(source_code="cisa_kev", session_pending=False),
+    )
+    run_calls = []
+
+    def run(actual_settings):
+        run_calls.append(actual_settings)
+        return outcome
+
+    monkeypatch.setattr(cli, "run_cisa_kev_sync", run)
+
+    result = cli.main(["sync", "cisa_kev"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert calls == [True]
+    assert run_calls == [settings]
+    assert "CISA KEV synchronization completed" in output
+    assert "Run ID: 42" in output
+    assert "Session continues: no" in output
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (ScheduleAction.NOT_DUE, "cisa_kev_full_snapshot_not_due"),
+        (ScheduleAction.SOURCE_DISABLED, "source_disabled"),
+        (ScheduleAction.NEEDS_REVIEW, "operator_review_required"),
+    ],
+)
+def test_sync_cisa_kev_scheduler_skip_returns_zero(monkeypatch, capsys, action, reason):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_cisa_kev_sync",
+        lambda _settings: CisaKevSyncResult(_cisa_decision(action, reason=reason), None),
+    )
+
+    result = cli.main(["sync", "cisa_kev"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert "CISA KEV synchronization skipped" in output
+    assert "Action: {}".format(action.value) in output
+    assert "Reason: {}".format(reason) in output
+
+
+def test_sync_cisa_kev_unregistered_source_returns_two(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_cisa_kev_sync",
+        lambda _settings: (_ for _ in ()).throw(
+            CisaKevSourceNotRegisteredError("private registry detail")
+        ),
+    )
+
+    result = cli.main(["sync", "cisa_kev"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "CISA KEV is not registered" in captured.err
+    assert "private registry detail" not in captured.err
+
+
+def test_cisa_until_complete_runs_until_snapshot_session_is_terminal(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    outcomes = iter(
+        [
+            CisaKevSyncResult(
+                _cisa_decision(),
+                _sync_result(source_code="cisa_kev", records_received=3,
+                             records_processed=3, records_created=3,
+                             records_updated=0, session_pending=True),
+            ),
+            CisaKevSyncResult(
+                _cisa_decision(
+                    ScheduleAction.CONTINUE_SESSION,
+                    reason="active_session",
+                    session_id="cisa-session",
+                ),
+                _sync_result(source_code="cisa_kev", records_received=2,
+                             records_processed=2, records_created=1,
+                             records_updated=1, session_pending=False),
+            ),
+        ]
+    )
+    monkeypatch.setattr(cli, "run_cisa_kev_sync", lambda _settings: next(outcomes))
+
+    result = cli.main(["sync", "cisa_kev", "--until-complete", "--max-runs", "2"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert output.count("CISA KEV synchronization pass ") == 2
+    assert "Records received: 5" in output
+    assert "Session status: complete" in output
+
+
+def test_sync_nvd_sync_error_returns_two(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_nvd_sync",
+        lambda _settings: (_ for _ in ()).throw(
+            SyncExecutionError("nvd", 42, "COLLECTOR_NETWORK_ERROR")
+        ),
+    )
+
+    result = cli.main(["sync", "nvd"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "NVD synchronization failed" in captured.err
+    assert "COLLECTOR_NETWORK_ERROR" in captured.err
+
+
+def test_sync_nvd_sqlalchemy_error_returns_two_without_database_details(
+    monkeypatch, capsys
+):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_nvd_sync",
+        lambda _settings: (_ for _ in ()).throw(
+            SQLAlchemyError("database secret details")
+        ),
+    )
+
+    result = cli.main(["sync", "nvd"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "database operation failed" in captured.err
+    assert "database secret details" not in captured.err
+
+
+def test_sync_nvd_unexpected_error_keeps_traceback_visible(monkeypatch):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_nvd_sync",
+        lambda _settings: (_ for _ in ()).throw(RuntimeError("unexpected")),
+    )
+
+    with pytest.raises(RuntimeError, match="unexpected"):
+        cli.main(["sync", "nvd"])
+
+
+def test_until_complete_one_pass_finishes_session(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    settings_calls = _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    run_calls = []
+    sleep_calls = []
+    monkeypatch.setattr(cli.time, "sleep", sleep_calls.append)
+
+    def run(actual_settings):
+        run_calls.append(actual_settings)
+        return NvdSyncResult(_decision(), _sync_result(session_pending=False))
+
+    monkeypatch.setattr(cli, "run_nvd_sync", run)
+
+    result = cli.main(["sync", "nvd", "--until-complete"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert settings_calls == [True]
+    assert run_calls == [settings]
+    assert sleep_calls == []
+    assert "NVD synchronization pass 1." in output
+    assert "Session continues: no" in output
+    assert "Runs: 1" in output
+    assert "Session status: complete" in output
+    assert "Received: 8" not in output
+    assert "Records received: 8" in output
+
+
+def test_until_complete_continues_through_history_and_catchup(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    settings_calls = _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    outcomes = iter(
+        [
+            NvdSyncResult(
+                _decision(ScheduleAction.START_INITIAL),
+                _sync_result(source_run_id=101, records_received=10,
+                             records_processed=10, records_created=10,
+                             records_updated=0, session_pending=True),
+            ),
+            NvdSyncResult(
+                _decision(
+                    ScheduleAction.CONTINUE_SESSION,
+                    reason="active_session",
+                    session_id="initial-session",
+                ),
+                _sync_result(source_run_id=102, records_received=4,
+                             records_processed=4, records_created=3,
+                             records_updated=1, session_pending=True),
+            ),
+            NvdSyncResult(
+                _decision(
+                    ScheduleAction.CONTINUE_SESSION,
+                    reason="active_session",
+                    session_id="initial-session",
+                ),
+                _sync_result(source_run_id=103, records_received=2,
+                             records_processed=2, records_created=1,
+                             records_updated=1, session_pending=False),
+            ),
+        ]
+    )
+    calls = []
+
+    def run(actual_settings):
+        calls.append(actual_settings)
+        return next(outcomes)
+
+    monkeypatch.setattr(cli, "run_nvd_sync", run)
+
+    result = cli.main(["sync", "nvd", "--until-complete", "--max-runs", "3"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert settings_calls == [True]
+    assert calls == [settings, settings, settings]
+    assert output.count("NVD synchronization pass ") == 3
+    assert "Run ID: 101" in output
+    assert "Run ID: 102" in output
+    assert "Run ID: 103" in output
+    assert "Runs: 3" in output
+    assert "Records received: 16" in output
+    assert "Created: 14" in output
+    assert "Updated: 2" in output
+    assert "Session status: complete" in output
+
+
+def test_until_complete_stops_after_sync_error_and_excludes_failed_run(
+    monkeypatch, capsys
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    calls = []
+
+    def run(_settings):
+        calls.append(True)
+        if len(calls) == 1:
+            return NvdSyncResult(
+                _decision(),
+                _sync_result(
+                    records_received=7,
+                    records_processed=7,
+                    records_created=5,
+                    records_updated=2,
+                    session_pending=True,
+                ),
+            )
+        raise SyncExecutionError("nvd", 99, "COLLECTOR_NETWORK_ERROR")
+
+    monkeypatch.setattr(cli, "run_nvd_sync", run)
+
+    result = cli.main(["sync", "nvd", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert calls == [True, True]
+    assert "NVD synchronization failed" in captured.err
+    assert "Runs: 1" in captured.out
+    assert "Records received: 7" in captured.out
+    assert "Session status: incomplete (error)" in captured.out
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (ScheduleAction.NEEDS_REVIEW, "operator_review_required"),
+        (ScheduleAction.SOURCE_DISABLED, "source_disabled"),
+    ],
+)
+def test_until_complete_stops_when_scheduler_requires_intervention(
+    monkeypatch, capsys, action, reason
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    outcomes = iter(
+        [
+            NvdSyncResult(_decision(), _sync_result(session_pending=True)),
+            NvdSyncResult(
+                _decision(action, reason=reason),
+                None,
+            ),
+        ]
+    )
+    calls = []
+    monkeypatch.setattr(
+        cli,
+        "run_nvd_sync",
+        lambda _settings: (calls.append(True), next(outcomes))[1],
+    )
+
+    result = cli.main(["sync", "nvd", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert calls == [True, True]
+    assert "Action: {}".format(action.value) in captured.out
+    assert "not confirmed complete" in captured.err
+    assert "Session status: incomplete (stopped: {})".format(action.value) in captured.out
+
+
+def test_until_complete_stops_at_max_runs_before_starting_another_run(
+    monkeypatch, capsys
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    sleep_calls = []
+    monkeypatch.setattr(cli.time, "sleep", sleep_calls.append)
+    calls = []
+
+    def run(_settings):
+        calls.append(True)
+        return NvdSyncResult(
+            _decision(),
+            _sync_result(source_run_id=42 + len(calls), session_pending=True),
+        )
+
+    monkeypatch.setattr(cli, "run_nvd_sync", run)
+
+    result = cli.main(["sync", "nvd", "--until-complete", "--max-runs", "2"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert calls == [True, True]
+    assert sleep_calls == [1]
+    assert "max-runs limit (2) reached" in captured.err
+    assert "Runs: 2" in captured.out
+    assert "Session status: incomplete (max-runs reached)" in captured.out
+
+
+def test_until_complete_ctrl_c_between_passes_returns_130(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    calls = []
+    monkeypatch.setattr(
+        cli,
+        "run_nvd_sync",
+        lambda _settings: (
+            calls.append(True),
+            NvdSyncResult(_decision(), _sync_result(session_pending=True)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        cli.time,
+        "sleep",
+        lambda _seconds: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+
+    result = cli.main(["sync", "nvd", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 130
+    assert calls == [True]
+    assert "interrupted" in captured.err
+    assert "Session status: interrupted" in captured.out
+    assert "Session status: complete" not in captured.out
+
+
+def test_until_complete_ctrl_c_during_run_excludes_interrupted_run_totals(
+    monkeypatch, capsys
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    calls = []
+
+    def run(_settings):
+        calls.append(True)
+        if len(calls) == 1:
+            return NvdSyncResult(
+                _decision(),
+                _sync_result(
+                    records_received=7,
+                    records_processed=7,
+                    records_created=5,
+                    records_updated=2,
+                    session_pending=True,
+                ),
+            )
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_nvd_sync", run)
+
+    result = cli.main(["sync", "nvd", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 130
+    assert calls == [True, True]
+    assert "Runs: 1" in captured.out
+    assert "Records received: 7" in captured.out
+    assert "Session status: interrupted" in captured.out
+    assert "Session status: complete" not in captured.out

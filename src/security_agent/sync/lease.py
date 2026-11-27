@@ -94,6 +94,7 @@ def _start_source_run(
                 state.c.last_error_code,
                 state.c.needs_review,
                 state.c.data_watermark,
+                state.c.last_success_at,
                 state.c.last_initial_completed_at,
                 state.c.last_incremental_completed_at,
                 state.c.last_reconciliation_completed_at,
@@ -153,7 +154,13 @@ def _start_source_run(
 
         if not source_row.enabled:
             raise SyncSourceDisabledError("Source is disabled.")
-        if source_row.code == "nvd" and state_row["needs_review"]:
+        if state_row["needs_review"] and (
+            source_row.code == "nvd"
+            or (
+                source_row.code in {"cisa_kev", "nginx_security"}
+                and decision is not None
+            )
+        ):
             raise SyncNeedsReviewError("Source requires operator review.")
 
         if decision is not None:
@@ -175,9 +182,11 @@ def _start_source_run(
                 ScheduleAction.START_INITIAL,
                 ScheduleAction.START_INCREMENTAL,
                 ScheduleAction.START_RECONCILIATION,
+                ScheduleAction.START_FULL_SNAPSHOT,
             }:
                 session = _create_active_session(
                     decision.action,
+                    source_code=source_row.code,
                     state=state_row,
                     policy=policy,
                     now=scheduled_now,
@@ -227,6 +236,7 @@ def _start_source_run(
             ScheduleAction.START_INITIAL,
             ScheduleAction.START_INCREMENTAL,
             ScheduleAction.START_RECONCILIATION,
+            ScheduleAction.START_FULL_SNAPSHOT,
         }:
             state_values.update(active_sync_session=session_payload, cursor=None)
         connection.execute(
@@ -296,8 +306,10 @@ def _validate_scheduled_action(
     """Check the scheduler's exact action without selecting a replacement."""
     if not enabled:
         raise SyncSourceDisabledError("Source is disabled.")
-    if source_code != "nvd":
-        raise SyncStaleDecisionError("Scheduled execution is currently limited to NVD.")
+    if source_code not in {"nvd", "cisa_kev", "nginx_security"}:
+        raise SyncStaleDecisionError(
+            "Scheduled execution is not supported for this source."
+        )
     now = _normalize_utc(now, "clock.now()")
     try:
         session = (
@@ -366,6 +378,7 @@ def _validate_scheduled_action(
         ScheduleAction.START_INITIAL,
         ScheduleAction.START_INCREMENTAL,
         ScheduleAction.START_RECONCILIATION,
+        ScheduleAction.START_FULL_SNAPSHOT,
     }:
         raise SyncStaleDecisionError("Schedule action is not executable.")
     if session is not None:
@@ -373,6 +386,38 @@ def _validate_scheduled_action(
     if state["cursor"] is not None:
         raise SyncStateConsistencyError(
             "A new session cannot start while a cursor is already saved."
+        )
+
+    if source_code in {"cisa_kev", "nginx_security"}:
+        source_label = "CISA KEV" if source_code == "cisa_kev" else "NGINX Security"
+        interval_seconds = (
+            policy.schedule.cisa_kev_full_snapshot_interval_seconds
+            if source_code == "cisa_kev"
+            else policy.schedule.nginx_security_full_snapshot_interval_seconds
+        )
+        last_success_at = _parse_optional_utc(
+            state["last_success_at"], "last_success_at"
+        )
+        if action is ScheduleAction.START_INITIAL:
+            if last_success_at is not None:
+                raise SyncStaleDecisionError(
+                    "Initial {} snapshot is no longer applicable.".format(source_label)
+                )
+            return None
+        if action is ScheduleAction.START_FULL_SNAPSHOT:
+            if not _is_due(
+                now,
+                last_success_at,
+                interval_seconds,
+            ):
+                raise SyncStaleDecisionError(
+                    "{} full snapshot is not due yet.".format(source_label)
+                )
+            return None
+        raise SyncStaleDecisionError(
+            "Schedule action is not valid for the {} full snapshot lifecycle.".format(
+                source_label
+            )
         )
 
     watermark = state["data_watermark"]
@@ -414,6 +459,7 @@ def _validate_scheduled_action(
 def _create_active_session(
     action: ScheduleAction,
     *,
+    source_code: str,
     state,
     policy: SyncPolicy,
     now: datetime,
@@ -427,6 +473,23 @@ def _create_active_session(
         "window_index": 0,
         "created_at": now,
     }
+
+    if source_code in {"cisa_kev", "nginx_security"}:
+        source_label = "CISA KEV" if source_code == "cisa_kev" else "NGINX Security"
+        if action not in {
+            ScheduleAction.START_INITIAL,
+            ScheduleAction.START_FULL_SNAPSHOT,
+        }:
+            raise SyncStaleDecisionError(
+                "Schedule action cannot create a {} snapshot.".format(source_label)
+            )
+        return ActiveSyncSession(
+            **common,
+            mode="full_snapshot",
+            phase="full_snapshot",
+            window_start=None,
+            window_end=None,
+        )
 
     if action is ScheduleAction.START_INITIAL:
         phase_end = now

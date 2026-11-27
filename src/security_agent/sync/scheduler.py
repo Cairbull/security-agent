@@ -23,6 +23,10 @@ class SchedulerRepository(Protocol):
         """Return source states in the order in which decisions are requested."""
         ...
 
+    def get_state(self, source_code: str) -> SchedulerState | None:
+        """Return one source state, or None when the source is not registered."""
+        ...
+
 
 class SyncScheduler:
     """Select one action per source without performing or persisting work."""
@@ -54,7 +58,7 @@ class SyncScheduler:
                 reason="source_disabled",
             )
 
-        if state.source_code != "nvd":
+        if state.source_code not in {"nvd", "cisa_kev", "nginx_security"}:
             return ScheduleDecision(
                 state.source_id,
                 ScheduleAction.UNSUPPORTED,
@@ -90,6 +94,42 @@ class SyncScheduler:
                 ScheduleAction.CONTINUE_SESSION,
                 session_id=state.active_sync_session.session_id,
                 reason="active_session",
+            )
+
+        if state.source_code in {"cisa_kev", "nginx_security"}:
+            interval_seconds = (
+                self._policy.schedule.cisa_kev_full_snapshot_interval_seconds
+                if state.source_code == "cisa_kev"
+                else self._policy.schedule.nginx_security_full_snapshot_interval_seconds
+            )
+            if state.last_success_at is None:
+                return ScheduleDecision(
+                    state.source_id,
+                    ScheduleAction.START_INITIAL,
+                    reason=(
+                        "initial_full_snapshot_not_completed"
+                        if state.source_code == "cisa_kev"
+                        else "initial_nginx_security_snapshot_not_completed"
+                    ),
+                )
+            if _is_due(now, state.last_success_at, interval_seconds):
+                return ScheduleDecision(
+                    state.source_id,
+                    ScheduleAction.START_FULL_SNAPSHOT,
+                    reason=(
+                        "cisa_kev_full_snapshot_interval_elapsed"
+                        if state.source_code == "cisa_kev"
+                        else "nginx_security_full_snapshot_interval_elapsed"
+                    ),
+                )
+            return ScheduleDecision(
+                state.source_id,
+                ScheduleAction.NOT_DUE,
+                reason=(
+                    "cisa_kev_full_snapshot_not_due"
+                    if state.source_code == "cisa_kev"
+                    else "nginx_security_full_snapshot_not_due"
+                ),
             )
 
         if state.data_watermark is None:

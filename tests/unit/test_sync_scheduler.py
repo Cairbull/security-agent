@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from security_agent.sync.clock import FakeClock
-from security_agent.sync.policy import SyncPolicy
+from security_agent.sync.policy import SchedulePolicy, SyncPolicy
 from security_agent.sync.scheduler import SchedulerRepository, SyncScheduler
 from security_agent.sync.scheduler_models import (
     PageErrorState,
@@ -223,10 +223,68 @@ def test_missing_completion_baselines_do_not_use_data_or_reconciliation_bounds()
     assert decision.reason == "completion_timestamp_unavailable"
 
 
-def test_non_nvd_source_is_unsupported():
+def test_cisa_kev_without_successful_snapshot_starts_initial_sync():
     decision = _action(_scheduler(), _state(source_code="cisa_kev"))
 
-    assert decision.action is ScheduleAction.UNSUPPORTED
+    assert decision.action is ScheduleAction.START_INITIAL
+    assert decision.reason == "initial_full_snapshot_not_completed"
+
+
+def test_cisa_kev_full_snapshot_is_due_from_last_success():
+    decision = _action(
+        _scheduler(),
+        _state(
+            source_code="cisa_kev",
+            last_success_at=NOW - timedelta(seconds=86400),
+        ),
+    )
+
+    assert decision.action is ScheduleAction.START_FULL_SNAPSHOT
+
+
+def test_cisa_kev_waits_until_configured_interval_from_success():
+    policy = SyncPolicy(
+        schedule=SchedulePolicy(cisa_kev_full_snapshot_interval_seconds=3600)
+    )
+    decision = _action(
+        _scheduler(policy=policy),
+        _state(source_code="cisa_kev", last_success_at=NOW - timedelta(seconds=3599)),
+    )
+
+    assert decision.action is ScheduleAction.NOT_DUE
+    assert decision.reason == "cisa_kev_full_snapshot_not_due"
+
+
+def test_nginx_security_without_successful_snapshot_starts_initial_sync():
+    decision = _action(_scheduler(), _state(source_code="nginx_security"))
+
+    assert decision.action is ScheduleAction.START_INITIAL
+    assert decision.reason == "initial_nginx_security_snapshot_not_completed"
+
+
+def test_nginx_security_snapshot_interval_is_based_on_last_success():
+    policy = SyncPolicy(
+        schedule=SchedulePolicy(nginx_security_full_snapshot_interval_seconds=3600)
+    )
+    scheduler = _scheduler(policy=policy)
+    last_success_at = NOW - timedelta(seconds=3600)
+
+    due = _action(
+        scheduler,
+        _state(source_code="nginx_security", last_success_at=last_success_at),
+    )
+    waiting = _action(
+        scheduler,
+        _state(
+            source_code="nginx_security",
+            last_success_at=last_success_at + timedelta(seconds=1),
+        ),
+    )
+
+    assert due.action is ScheduleAction.START_FULL_SNAPSHOT
+    assert due.reason == "nginx_security_full_snapshot_interval_elapsed"
+    assert waiting.action is ScheduleAction.NOT_DUE
+    assert waiting.reason == "nginx_security_full_snapshot_not_due"
 
 
 def test_disabled_non_nvd_source_still_returns_disabled():
@@ -249,7 +307,7 @@ def test_decisions_are_isolated_and_preserve_input_order():
 
     assert [decision.source_id for decision in decisions] == [8, 4, 12, 2]
     assert [decision.action for decision in decisions] == [
-        ScheduleAction.UNSUPPORTED,
+        ScheduleAction.START_INITIAL,
         ScheduleAction.SOURCE_DISABLED,
         ScheduleAction.NEEDS_REVIEW,
         ScheduleAction.START_INITIAL,
@@ -263,7 +321,7 @@ def test_needs_review_on_one_source_does_not_block_another_source():
 
     assert [decision.action for decision in decisions] == [
         ScheduleAction.NEEDS_REVIEW,
-        ScheduleAction.UNSUPPORTED,
+        ScheduleAction.START_INITIAL,
     ]
 
 
@@ -413,6 +471,7 @@ def test_schedule_decision_requires_page_error_key_only_for_retry():
         )
 
 
-def test_repository_contract_is_read_only_and_exposes_list_states():
+def test_repository_contract_is_read_only_and_exposes_state_reads():
     assert hasattr(SchedulerRepository, "list_states")
+    assert hasattr(SchedulerRepository, "get_state")
     assert not hasattr(SchedulerRepository, "save_state")

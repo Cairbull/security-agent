@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import logging
 
 import pytest
 from sqlalchemy import select, text
@@ -24,7 +25,9 @@ from security_agent.sync import engine as engine_module
 from security_agent.sync.policy import SyncPolicy
 from security_agent.sync.policy import NetworkPolicy
 from security_agent.sync.page_errors import make_page_error_key
+from security_agent.sync.scheduler import SyncScheduler
 from security_agent.sync.scheduler_models import ScheduleAction, ScheduleDecision
+from security_agent.sync.scheduler_repository import SqliteSchedulerRepository
 from security_agent.sync.session_state import (
     ActiveSyncSession,
     SESSION_FORMAT_VERSION,
@@ -148,6 +151,208 @@ def test_current_start_actions_are_accepted(inventory_engine, action, updates):
         clock=FakeClock(NOW),
     )
     assert result.status == "succeeded"
+
+
+@pytest.mark.parametrize("reject_diagnostic_write", [False, True])
+def test_source_record_invalid_persists_allowlisted_diagnostic_and_preserves_session(
+    inventory_engine, reject_diagnostic_write, caplog
+):
+    source_id = _enable_nvd(inventory_engine)
+    caplog.set_level(logging.WARNING, logger=engine_module.__name__)
+    if reject_diagnostic_write:
+        with inventory_engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER reject_diagnostic_context "
+                "BEFORE UPDATE OF diagnostic_context ON source_run "
+                "BEGIN SELECT RAISE(ABORT, "
+                "'injected diagnostic failure: SENSITIVE_TEST_MARKER'); END"
+            )
+
+    def invalid_record_page(cursor):
+        return CollectorPage(
+            (RawSourceRecord("CVE-2026-1234", {"value": object()}),), None, False
+        )
+
+    with pytest.raises(SyncExecutionError) as error_info:
+        run_source_sync(
+            inventory_engine,
+            _collector(callback=invalid_record_page),
+            decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
+            policy=SyncPolicy(),
+            clock=FakeClock(NOW),
+            sleeper=FakeSleeper(),
+        )
+
+    error = error_info.value
+    assert error.error_code == "SOURCE_RECORD_INVALID"
+    diagnostic = error.diagnostic_context
+    assert diagnostic is not None
+    assert diagnostic.external_record_id == "CVE-2026-1234"
+    assert diagnostic.category == "payload_json_serialization_failed"
+    assert diagnostic.payload_size_bytes is None
+    assert diagnostic.phase == "initial_history"
+    assert diagnostic.window_index == 0
+
+    with inventory_engine.connect() as connection:
+        run = connection.execute(
+            select(
+                SourceRun.status,
+                SourceRun.error_code,
+                SourceRun.diagnostic_context,
+            ).where(SourceRun.id == error.source_run_id)
+        ).one()
+        state = connection.execute(
+            select(
+                SourceSyncState.status,
+                SourceSyncState.active_sync_session,
+                SourceSyncState.cursor,
+                SourceSyncState.active_run_id,
+                SourceSyncState.lease_expires_at,
+                SourceSyncState.last_error_code,
+            ).where(SourceSyncState.source_id == source_id)
+        ).one()
+        assert connection.execute(
+            text("SELECT id FROM source_record WHERE source_id = :source_id"),
+            {"source_id": source_id},
+        ).all() == []
+        assert connection.execute(
+            text("SELECT id FROM source_record_revision WHERE source_id = :source_id"),
+            {"source_id": source_id},
+        ).all() == []
+
+    assert run.status == "failed"
+    assert run.error_code == "SOURCE_RECORD_INVALID"
+    if reject_diagnostic_write:
+        assert run.diagnostic_context is None
+        warning_messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == engine_module.__name__
+            and record.levelno == logging.WARNING
+        ]
+        assert len(warning_messages) == 1
+        message = warning_messages[0]
+        assert "SOURCE_RECORD_INVALID" in message
+        assert "source_run_id={}".format(error.source_run_id) in message
+        assert "error_type=IntegrityError" in message
+        assert "SENSITIVE_TEST_MARKER" not in message
+        log_record = next(
+            record
+            for record in caplog.records
+            if record.name == engine_module.__name__
+            and record.levelno == logging.WARNING
+        )
+        assert log_record.exc_info is None
+        assert log_record.stack_info is None
+    else:
+        assert not [
+            record
+            for record in caplog.records
+            if record.name == engine_module.__name__
+            and record.levelno >= logging.WARNING
+        ]
+        from security_agent.sync.errors import RecordValidationDiagnostic
+
+        assert RecordValidationDiagnostic.from_json(run.diagnostic_context) == diagnostic
+    assert state.status == "failed"
+    assert state.active_sync_session is not None
+    assert state.cursor is None
+    assert state.active_run_id is None
+    assert state.lease_expires_at is None
+    assert state.last_error_code == "SOURCE_RECORD_INVALID"
+
+
+@pytest.mark.parametrize(
+    ("invalid_field", "expected_category"),
+    [
+        ("payload", "payload_json_duplicate_keys"),
+        ("source_url", "source_url_invalid"),
+    ],
+)
+def test_record_store_validation_flows_to_persisted_source_run_diagnostic(
+    inventory_engine, invalid_field, expected_category
+):
+    source_id = _enable_nvd(inventory_engine)
+    if invalid_field == "payload":
+        payload = {1: "first value", "1": "second value"}
+        record = RawSourceRecord("CVE-2026-1234", payload)
+        expected_size = len(b'{"1":"first value","1":"second value"}')
+    else:
+        record = RawSourceRecord(
+            "CVE-2026-1234",
+            {"value": "valid JSON"},
+            source_url="https://example.invalid/advisory",
+        )
+        # RawSourceRecord rejects blank URLs, so mutate after construction to
+        # exercise Record Store's independent validation through the Engine.
+        object.__setattr__(record, "source_url", " ")
+        expected_size = len(b'{"value":"valid JSON"}')
+
+    with pytest.raises(SyncExecutionError) as error_info:
+        run_source_sync(
+            inventory_engine,
+            _collector(
+                callback=lambda cursor: CollectorPage((record,), None, False)
+            ),
+            decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
+            policy=SyncPolicy(),
+            clock=FakeClock(NOW),
+            sleeper=FakeSleeper(),
+        )
+
+    error = error_info.value
+    diagnostic = error.diagnostic_context
+    assert error.error_code == "SOURCE_RECORD_INVALID"
+    assert diagnostic is not None
+    assert diagnostic.external_record_id == "CVE-2026-1234"
+    assert diagnostic.category == expected_category
+    assert diagnostic.payload_size_bytes == expected_size
+    assert diagnostic.phase == "initial_history"
+    assert diagnostic.window_index == 0
+
+    with inventory_engine.connect() as connection:
+        run = connection.execute(
+            select(
+                SourceRun.status,
+                SourceRun.error_code,
+                SourceRun.diagnostic_context,
+                SourceRun.records_received,
+                SourceRun.records_processed,
+            ).where(SourceRun.id == error.source_run_id)
+        ).one()
+        state = connection.execute(
+            select(
+                SourceSyncState.status,
+                SourceSyncState.active_sync_session,
+                SourceSyncState.cursor,
+                SourceSyncState.active_run_id,
+                SourceSyncState.lease_expires_at,
+                SourceSyncState.last_error_code,
+            ).where(SourceSyncState.source_id == source_id)
+        ).one()
+        records = connection.execute(
+            text("SELECT id FROM source_record WHERE source_id = :source_id"),
+            {"source_id": source_id},
+        ).all()
+        revisions = connection.execute(
+            text(
+                "SELECT id FROM source_record_revision WHERE source_id = :source_id"
+            ),
+            {"source_id": source_id},
+        ).all()
+
+    assert run.status == "failed"
+    assert run.error_code == "SOURCE_RECORD_INVALID"
+    assert run.records_received == 0 and run.records_processed == 0
+    from security_agent.sync.errors import RecordValidationDiagnostic
+
+    assert RecordValidationDiagnostic.from_json(run.diagnostic_context) == diagnostic
+    assert state.status == "failed"
+    assert state.active_sync_session is not None
+    assert state.cursor is None
+    assert state.active_run_id is None and state.lease_expires_at is None
+    assert state.last_error_code == "SOURCE_RECORD_INVALID"
+    assert records == [] and revisions == []
 
 
 def test_scheduled_fetch_uses_bounded_retry_policy_and_sleeper(inventory_engine):
@@ -605,6 +810,7 @@ def test_new_scheduled_mode_persists_its_fixed_plan(
         decision=ScheduleDecision(source_id, action),
         policy=replace(
             SyncPolicy(),
+            window=replace(SyncPolicy().window, max_window_days=3),
             execution=replace(SyncPolicy().execution, max_pages_per_run=1),
         ),
         clock=FakeClock(NOW),
@@ -619,19 +825,20 @@ def test_new_scheduled_mode_persists_its_fixed_plan(
     session = deserialize_active_sync_session(payload)
     assert len(contexts) == 1
     assert contexts[0].session_id == session.session_id
-    assert contexts[0].window_start == session.window_start
-    assert contexts[0].window_end == session.window_end
     assert session.mode == expected_mode
     assert session.created_at == NOW
-    assert session.window_index == 0
+    assert session.window_index == 1
+    assert session.window_start == contexts[0].window_end
     if expected_mode == "incremental":
         assert session.target_watermark == NOW
         assert session.incremental_start == datetime(2026, 1, 1, tzinfo=timezone.utc)
+        assert contexts[0].window_start == session.incremental_start
     else:
         assert session.reconciliation_upper_bound == NOW
         assert session.reconciliation_start == datetime(
             2025, 11, 17, tzinfo=timezone.utc
         )
+        assert contexts[0].window_start == session.reconciliation_start
 
 
 def test_resume_restores_cursor_and_original_session_plan_before_fetch(
@@ -734,11 +941,49 @@ def _two_window_session():
     )
 
 
+def _final_incremental_session():
+    return ActiveSyncSession(
+        version=SESSION_FORMAT_VERSION,
+        session_id="final-incremental-session",
+        mode="incremental",
+        phase="incremental",
+        window_index=0,
+        window_start=NOW - timedelta(days=2),
+        window_end=NOW,
+        created_at=NOW - timedelta(days=2),
+        incremental_start=NOW - timedelta(days=2),
+        target_watermark=NOW,
+        incremental_overlap_days=7,
+    )
+
+
+def _final_reconciliation_session():
+    return ActiveSyncSession(
+        version=SESSION_FORMAT_VERSION,
+        session_id="final-reconciliation-session",
+        mode="reconciliation",
+        phase="reconciliation",
+        window_index=0,
+        window_start=NOW - timedelta(days=30),
+        window_end=NOW,
+        created_at=NOW - timedelta(days=30),
+        reconciliation_start=NOW - timedelta(days=30),
+        reconciliation_upper_bound=NOW,
+        reconciliation_overlap_days=3,
+    )
+
+
 def test_last_page_advances_window_atomically_and_next_fetch_uses_new_context(
     inventory_engine,
 ):
     source_id = _enable_nvd(inventory_engine)
-    session = _save_session(inventory_engine, source_id, _two_window_session())
+    session_plan = replace(
+        _two_window_session(),
+        window_start=NOW - timedelta(days=30),
+        window_end=NOW - timedelta(days=20),
+        incremental_start=NOW - timedelta(days=30),
+    )
+    session = _save_session(inventory_engine, source_id, session_plan)
     contexts = []
     calls = []
 
@@ -759,7 +1004,10 @@ def test_last_page_advances_window_atomically_and_next_fetch_uses_new_context(
         decision=ScheduleDecision(
             source_id, ScheduleAction.CONTINUE_SESSION, session_id=session.session_id
         ),
-        policy=SyncPolicy(),
+        policy=replace(
+            SyncPolicy(),
+            execution=replace(SyncPolicy().execution, max_pages_per_run=2),
+        ),
         clock=FakeClock(NOW),
     )
 
@@ -767,7 +1015,8 @@ def test_last_page_advances_window_atomically_and_next_fetch_uses_new_context(
     assert calls == [None, None]
     assert [context.window_index for context in contexts] == [4, 5]
     assert contexts[1].window_start == session.window_end
-    assert contexts[1].window_end == session.target_watermark
+    expected_next_end = session.window_end + (session.window_end - session.window_start)
+    assert contexts[1].window_end == expected_next_end
     with inventory_engine.connect() as connection:
         saved = deserialize_active_sync_session(
             connection.execute(
@@ -783,8 +1032,8 @@ def test_last_page_advances_window_atomically_and_next_fetch_uses_new_context(
         run = connection.execute(
             select(SourceRun.records_received).where(SourceRun.id == result.source_run_id)
         ).scalar_one()
-    assert saved.window_index == 5
-    assert saved.window_start == session.window_end
+    assert saved.window_index == 6
+    assert saved.window_start == expected_next_end
     assert saved.window_end == session.target_watermark
     assert run == 2
 
@@ -893,22 +1142,45 @@ def test_deadline_immediately_after_window_transition_keeps_session_pending(
     assert cursor is None
 
 
-def test_final_window_preserves_session_cursor_and_does_not_mark_completion(
-    inventory_engine,
+@pytest.mark.parametrize("mode", ["incremental", "reconciliation"])
+def test_final_window_atomically_finalizes_incremental_and_reconciliation(
+    inventory_engine, mode
 ):
     source_id = _enable_nvd(inventory_engine)
-    session = _two_window_session()
-    final_session = replace(
-        session,
-        window_index=session.window_index + 1,
-        window_start=session.window_end,
-        window_end=session.target_watermark,
+    final_session = (
+        _final_incremental_session()
+        if mode == "incremental"
+        else _final_reconciliation_session()
     )
     _save_session(inventory_engine, source_id, final_session)
+    previous_watermark = "2026-01-07T00:00:00.000000Z"
+    previous_initial = "2026-01-08T00:00:00.000000Z"
+    previous_incremental = (
+        NOW.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        if mode == "reconciliation"
+        else "2026-01-09T23:00:00.000000Z"
+    )
+    previous_reconciliation = "2026-01-09T23:00:00.000000Z"
+    previous_reconciliation_upper = "2026-01-09T22:00:00.000000Z"
     with inventory_engine.begin() as connection:
         connection.execute(
-            text("UPDATE source_sync_state SET cursor = 'last-page' WHERE source_id = :id"),
-            {"id": source_id},
+            text(
+                "UPDATE source_sync_state SET cursor = 'last-page', "
+                "data_watermark = :watermark, "
+                "last_initial_completed_at = :initial, "
+                "last_incremental_completed_at = :incremental, "
+                "last_reconciliation_completed_at = :reconciliation, "
+                "last_reconciliation_upper_bound = :reconciliation_upper "
+                "WHERE source_id = :id"
+            ),
+            {
+                "id": source_id,
+                "watermark": previous_watermark,
+                "initial": previous_initial,
+                "incremental": previous_incremental,
+                "reconciliation": previous_reconciliation,
+                "reconciliation_upper": previous_reconciliation_upper,
+            },
         )
     calls = []
     result = run_source_sync(
@@ -930,19 +1202,307 @@ def test_final_window_preserves_session_cursor_and_does_not_mark_completion(
     assert result.status == "succeeded"
     assert result.more_pages is False
     assert result.next_cursor is None
-    assert result.session_pending is True
+    assert result.session_pending is False
     assert calls == ["last-page"]
     with inventory_engine.connect() as connection:
-        saved_json, cursor, last_success = connection.execute(
+        state = connection.execute(
+            select(
+                SourceSyncState.status,
+                SourceSyncState.data_watermark,
+                SourceSyncState.last_initial_completed_at,
+                SourceSyncState.last_incremental_completed_at,
+                SourceSyncState.last_reconciliation_completed_at,
+                SourceSyncState.last_reconciliation_upper_bound,
+                SourceSyncState.last_success_at,
+                SourceSyncState.active_sync_session,
+                SourceSyncState.cursor,
+                SourceSyncState.active_run_id,
+                SourceSyncState.lease_expires_at,
+                SourceSyncState.consecutive_failures,
+                SourceSyncState.last_error_code,
+            ).where(SourceSyncState.source_id == source_id)
+        ).one()
+        run = connection.execute(
+            select(SourceRun.status, SourceRun.finished_at, SourceRun.records_received)
+            .where(SourceRun.id == result.source_run_id)
+        ).one()
+
+    completed_at = NOW.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    assert state.status == "succeeded"
+    assert state.last_initial_completed_at == previous_initial
+    assert state.last_success_at == completed_at
+    assert state.active_sync_session is None and state.cursor is None
+    assert state.active_run_id is None and state.lease_expires_at is None
+    assert state.consecutive_failures == 0 and state.last_error_code is None
+    assert run.status == "succeeded" and run.finished_at == completed_at
+    assert run.records_received == 1
+
+    if mode == "incremental":
+        assert state.data_watermark == completed_at
+        assert state.last_incremental_completed_at == completed_at
+        assert state.last_reconciliation_completed_at == previous_reconciliation
+        assert state.last_reconciliation_upper_bound == previous_reconciliation_upper
+    else:
+        assert state.data_watermark == previous_watermark
+        assert state.last_incremental_completed_at == previous_incremental
+        assert state.last_reconciliation_completed_at == completed_at
+        assert state.last_reconciliation_upper_bound == completed_at
+
+    repository = SqliteSchedulerRepository(inventory_engine)
+    scheduler = SyncScheduler(SyncPolicy(), FakeClock(NOW))
+    nvd_state = next(
+        item for item in repository.list_states() if item.source_code == "nvd"
+    )
+    next_decision = scheduler.schedule([nvd_state])[0]
+    assert next_decision.action is ScheduleAction.NOT_DUE
+
+
+def test_intermediate_reconciliation_window_remains_pending(inventory_engine):
+    source_id = _enable_nvd(inventory_engine)
+    final_session = _final_reconciliation_session()
+    intermediate_session = replace(
+        final_session,
+        window_end=final_session.window_start + timedelta(days=10),
+    )
+    _save_session(inventory_engine, source_id, intermediate_session)
+    result = run_source_sync(
+        inventory_engine,
+        _collector(callback=lambda cursor: CollectorPage((), None, False)),
+        decision=ScheduleDecision(
+            source_id,
+            ScheduleAction.CONTINUE_SESSION,
+            session_id=intermediate_session.session_id,
+        ),
+        policy=replace(
+            SyncPolicy(),
+            execution=replace(SyncPolicy().execution, max_pages_per_run=1),
+        ),
+        clock=FakeClock(NOW),
+    )
+
+    assert result.status == "succeeded"
+    assert result.more_pages is False and result.session_pending is True
+    with inventory_engine.connect() as connection:
+        saved_session, cursor, completed_at, upper_bound = connection.execute(
             select(
                 SourceSyncState.active_sync_session,
                 SourceSyncState.cursor,
-                SourceSyncState.last_success_at,
+                SourceSyncState.last_reconciliation_completed_at,
+                SourceSyncState.last_reconciliation_upper_bound,
             ).where(SourceSyncState.source_id == source_id)
         ).one()
-    assert deserialize_active_sync_session(saved_json) == final_session
-    assert cursor == "last-page"
-    assert last_success is None
+    saved = deserialize_active_sync_session(saved_session)
+    assert saved.window_index == intermediate_session.window_index + 1
+    assert saved.window_start == intermediate_session.window_end
+    assert cursor is None
+    assert completed_at is None and upper_bound is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "completion_column"),
+    [
+        ("incremental", "last_incremental_completed_at"),
+        ("reconciliation", "last_reconciliation_upper_bound"),
+    ],
+)
+def test_incremental_and_reconciliation_terminal_rollback_is_resumable(
+    inventory_engine, mode, completion_column
+):
+    source_id = _enable_nvd(inventory_engine)
+    session = (
+        _final_incremental_session()
+        if mode == "incremental"
+        else _final_reconciliation_session()
+    )
+    _save_session(inventory_engine, source_id, session)
+    terminal_time = NOW.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    cursor = "terminal-{}-cursor".format(mode)
+    with inventory_engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE source_sync_state SET cursor = :cursor, "
+                "data_watermark = '2026-01-01T00:00:00.000000Z' "
+                "WHERE source_id = :id"
+            ),
+            {"cursor": cursor, "id": source_id},
+        )
+        connection.exec_driver_sql(
+            "CREATE TRIGGER fail_" + mode + "_terminal_update "
+            "BEFORE UPDATE OF " + completion_column + " ON source_sync_state "
+            "WHEN NEW." + completion_column + " = '" + terminal_time + "' "
+            "BEGIN SELECT RAISE(ABORT, 'injected terminal update failure'); END"
+        )
+
+    with pytest.raises(SyncExecutionError):
+        run_source_sync(
+            inventory_engine,
+            _collector(
+                callback=lambda requested_cursor: CollectorPage(
+                    (RawSourceRecord("rollback-{}".format(mode), {"v": 1}),),
+                    None,
+                    False,
+                )
+            ),
+            decision=ScheduleDecision(
+                source_id,
+                ScheduleAction.CONTINUE_SESSION,
+                session_id=session.session_id,
+            ),
+            policy=SyncPolicy(),
+            clock=FakeClock(NOW),
+        )
+
+    with inventory_engine.connect() as connection:
+        saved_json, saved_cursor, watermark, active_run_id, lease_expires_at = (
+            connection.execute(
+                select(
+                    SourceSyncState.active_sync_session,
+                    SourceSyncState.cursor,
+                    SourceSyncState.data_watermark,
+                    SourceSyncState.active_run_id,
+                    SourceSyncState.lease_expires_at,
+                )
+                .where(SourceSyncState.source_id == source_id)
+            ).one()
+        )
+        latest_run = connection.execute(
+            select(SourceRun.status, SourceRun.records_received)
+            .order_by(SourceRun.id.desc())
+            .limit(1)
+        ).one()
+        record_count = connection.execute(
+            text("SELECT COUNT(*) FROM source_record WHERE source_id = :id"),
+            {"id": source_id},
+        ).scalar_one()
+    assert saved_json is not None
+    assert deserialize_active_sync_session(saved_json) == session
+    assert saved_cursor == cursor
+    assert watermark == "2026-01-01T00:00:00.000000Z"
+    assert active_run_id is not None and lease_expires_at is not None
+    assert latest_run == ("running", 0)
+    assert record_count == 0
+
+    with inventory_engine.begin() as connection:
+        connection.exec_driver_sql("DROP TRIGGER fail_" + mode + "_terminal_update")
+        connection.execute(
+            text(
+                "UPDATE source_sync_state SET lease_expires_at = "
+                "'2000-01-01T00:00:00.000000Z' WHERE source_id = :id"
+            ),
+            {"id": source_id},
+        )
+
+    resumed = run_source_sync(
+        inventory_engine,
+        _collector(callback=lambda requested_cursor: CollectorPage((), None, False)),
+        decision=ScheduleDecision(
+            source_id,
+            ScheduleAction.CONTINUE_SESSION,
+            session_id=session.session_id,
+        ),
+        policy=SyncPolicy(),
+        clock=FakeClock(NOW),
+    )
+    assert resumed.status == "succeeded"
+    assert resumed.more_pages is False and resumed.session_pending is False
+    with inventory_engine.connect() as connection:
+        state = connection.execute(
+            select(
+                SourceSyncState.active_sync_session,
+                SourceSyncState.cursor,
+                SourceSyncState.active_run_id,
+                SourceSyncState.lease_expires_at,
+            ).where(SourceSyncState.source_id == source_id)
+        ).one()
+    assert state == (None, None, None, None)
+
+
+@pytest.mark.parametrize("mode", ["incremental", "reconciliation"])
+def test_invalid_record_on_terminal_lifecycle_page_rolls_back_without_failure_finalization(
+    inventory_engine, mode
+):
+    source_id = _enable_nvd(inventory_engine)
+    session = (
+        _final_incremental_session()
+        if mode == "incremental"
+        else _final_reconciliation_session()
+    )
+    _save_session(inventory_engine, source_id, session)
+    original_cursor = "terminal-{}-cursor".format(mode)
+    with inventory_engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE source_sync_state SET cursor = :cursor, "
+                "data_watermark = '2026-01-01T00:00:00.000000Z' "
+                "WHERE source_id = :source_id"
+            ),
+            {"cursor": original_cursor, "source_id": source_id},
+        )
+
+    with pytest.raises(SyncExecutionError) as error_info:
+        run_source_sync(
+            inventory_engine,
+            _collector(
+                callback=lambda cursor: CollectorPage(
+                    (RawSourceRecord("CVE-2026-1234", {"value": "\ud800"}),),
+                    None,
+                    False,
+                )
+            ),
+            decision=ScheduleDecision(
+                source_id,
+                ScheduleAction.CONTINUE_SESSION,
+                session_id=session.session_id,
+            ),
+            policy=SyncPolicy(),
+            clock=FakeClock(NOW),
+            sleeper=FakeSleeper(),
+        )
+
+    error = error_info.value
+    assert error.error_code == "SOURCE_RECORD_INVALID"
+    assert error.diagnostic_context is not None
+    assert error.diagnostic_context.external_record_id == "CVE-2026-1234"
+    assert error.diagnostic_context.category == "payload_utf8_encoding_failed"
+    assert error.diagnostic_context.phase == mode
+
+    with inventory_engine.connect() as connection:
+        state = connection.execute(
+            select(
+                SourceSyncState.status,
+                SourceSyncState.active_sync_session,
+                SourceSyncState.cursor,
+                SourceSyncState.active_run_id,
+                SourceSyncState.lease_expires_at,
+            ).where(SourceSyncState.source_id == source_id)
+        ).one()
+        run = connection.execute(
+            select(
+                SourceRun.status,
+                SourceRun.records_received,
+                SourceRun.records_processed,
+                SourceRun.diagnostic_context,
+            ).where(SourceRun.id == error.source_run_id)
+        ).one()
+        records = connection.execute(
+            text("SELECT id FROM source_record WHERE source_id = :source_id"),
+            {"source_id": source_id},
+        ).all()
+        revisions = connection.execute(
+            text(
+                "SELECT id FROM source_record_revision WHERE source_id = :source_id"
+            ),
+            {"source_id": source_id},
+        ).all()
+
+    assert state.status == "running"
+    assert deserialize_active_sync_session(state.active_sync_session) == session
+    assert state.cursor == original_cursor
+    assert state.active_run_id == error.source_run_id
+    assert state.lease_expires_at is not None
+    assert run == ("running", 0, 0, None)
+    assert records == []
+    assert revisions == []
 
 
 def test_scheduled_page_state_change_after_fetch_rolls_back_page(inventory_engine):

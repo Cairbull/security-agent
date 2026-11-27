@@ -28,10 +28,14 @@ def _context(**overrides):
         ("initial", "initial_catchup"),
         ("incremental", "incremental"),
         ("reconciliation", "reconciliation"),
+        ("full_snapshot", "full_snapshot"),
     ],
 )
 def test_context_accepts_valid_mode_phase_pairs(mode, phase):
-    context = _context(mode=mode, phase=phase)
+    values = {}
+    if mode == "full_snapshot":
+        values.update(window_start=None, window_end=None, historical_start=None)
+    context = _context(mode=mode, phase=phase, **values)
 
     assert context.mode == mode
     assert context.phase == phase
@@ -112,3 +116,22 @@ def test_context_is_immutable():
 
     with pytest.raises(FrozenInstanceError):
         context.mode = "incremental"
+
+
+def test_full_snapshot_context_has_no_date_windows():
+    context = _context(
+        mode="full_snapshot",
+        phase="full_snapshot",
+        window_start=None,
+        window_end=None,
+        historical_start=None,
+        initial_session_started_at=None,
+    )
+
+    assert context.window_start is None
+    assert context.window_end is None
+
+
+def test_full_snapshot_context_rejects_date_windows():
+    with pytest.raises(ValueError, match="must not contain date windows"):
+        _context(mode="full_snapshot", phase="full_snapshot")

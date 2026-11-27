@@ -5,18 +5,20 @@ from datetime import datetime, timezone
 from typing import Literal
 
 
-SyncMode = Literal["initial", "incremental", "reconciliation"]
+SyncMode = Literal["initial", "incremental", "reconciliation", "full_snapshot"]
 SyncPhase = Literal[
     "initial_history",
     "initial_catchup",
     "incremental",
     "reconciliation",
+    "full_snapshot",
 ]
 
 _VALID_PHASES_BY_MODE = {
     "initial": frozenset({"initial_history", "initial_catchup"}),
     "incremental": frozenset({"incremental"}),
     "reconciliation": frozenset({"reconciliation"}),
+    "full_snapshot": frozenset({"full_snapshot"}),
 }
 
 
@@ -36,8 +38,8 @@ class SyncContext:
     phase: SyncPhase
     session_id: str
     window_index: int
-    window_start: datetime
-    window_end: datetime
+    window_start: datetime | None
+    window_end: datetime | None
     historical_start: datetime | None = None
     initial_session_started_at: datetime | None = None
 
@@ -57,12 +59,18 @@ class SyncContext:
         if self.window_index < 0:
             raise ValueError("window_index must not be negative.")
 
-        window_start = _normalize_utc(self.window_start, "window_start")
-        window_end = _normalize_utc(self.window_end, "window_end")
-        if window_start >= window_end:
-            raise ValueError("window_start must be earlier than window_end.")
-        object.__setattr__(self, "window_start", window_start)
-        object.__setattr__(self, "window_end", window_end)
+        if self.mode == "full_snapshot":
+            if self.window_start is not None or self.window_end is not None:
+                raise ValueError("full_snapshot context must not contain date windows.")
+        else:
+            if self.window_start is None or self.window_end is None:
+                raise ValueError("date-window context requires both window bounds.")
+            window_start = _normalize_utc(self.window_start, "window_start")
+            window_end = _normalize_utc(self.window_end, "window_end")
+            if window_start >= window_end:
+                raise ValueError("window_start must be earlier than window_end.")
+            object.__setattr__(self, "window_start", window_start)
+            object.__setattr__(self, "window_end", window_end)
 
         for field_name in ("historical_start", "initial_session_started_at"):
             value = getattr(self, field_name)

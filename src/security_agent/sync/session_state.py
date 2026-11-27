@@ -54,6 +54,7 @@ _VALID_PHASES_BY_MODE = {
     "initial": frozenset({"initial_history", "initial_catchup"}),
     "incremental": frozenset({"incremental"}),
     "reconciliation": frozenset({"reconciliation"}),
+    "full_snapshot": frozenset({"full_snapshot"}),
 }
 
 
@@ -97,8 +98,8 @@ class ActiveSyncSession:
     mode: SyncMode
     phase: SyncPhase
     window_index: int
-    window_start: datetime
-    window_end: datetime
+    window_start: datetime | None
+    window_end: datetime | None
     created_at: datetime
     historical_start: datetime | None = None
     history_upper_bound: datetime | None = None
@@ -130,17 +131,28 @@ class ActiveSyncSession:
             raise SyncSessionFormatError("window_index must not be negative.")
 
         for field_name in _DATETIME_FIELDS:
-            required = field_name in {"window_start", "window_end", "created_at"}
+            required = field_name == "created_at" or (
+                field_name in {"window_start", "window_end"}
+                and self.mode != "full_snapshot"
+            )
             value = _require_datetime(
                 getattr(self, field_name), field_name, required=required
             )
             object.__setattr__(self, field_name, value)
 
-        if self.window_start >= self.window_end:
+        if self.mode == "full_snapshot":
+            if self.window_start is not None or self.window_end is not None:
+                raise SyncSessionFormatError(
+                    "Full snapshot sessions must not contain date windows."
+                )
+        elif self.window_start >= self.window_end:
             raise SyncSessionFormatError(
                 "window_start must be earlier than window_end."
             )
-        if self.window_end - self.window_start > MAX_NVD_WINDOW:
+        if (
+            self.mode != "full_snapshot"
+            and self.window_end - self.window_start > MAX_NVD_WINDOW
+        ):
             raise SyncSessionFormatError("NVD window must not exceed 120 days.")
 
         if self.reconciliation_overlap_days is not None:
@@ -183,6 +195,7 @@ class ActiveSyncSession:
                 "reconciliation_upper_bound",
                 "reconciliation_overlap_days",
             ),
+            "full_snapshot": (),
         }
         for field_name in required_by_phase[self.phase]:
             if getattr(self, field_name) is None:
@@ -208,6 +221,7 @@ class ActiveSyncSession:
                 "reconciliation_upper_bound",
                 "reconciliation_overlap_days",
             },
+            "full_snapshot": set(),
         }
         phase_fields = {
             "historical_start",
@@ -232,6 +246,9 @@ class ActiveSyncSession:
                     self.phase, ", ".join(sorted(unexpected))
                 )
             )
+
+        if self.mode == "full_snapshot":
+            return
 
         for start_name, end_name in (
             ("historical_start", "history_upper_bound"),

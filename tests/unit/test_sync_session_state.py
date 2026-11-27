@@ -114,6 +114,25 @@ def test_serialization_is_deterministic_and_uses_canonical_utc_timestamps():
     assert json.loads(serialized)["window_end"] == "2026-01-31T00:00:00.000000Z"
 
 
+def test_full_snapshot_session_round_trips_without_date_windows():
+    session = ActiveSyncSession(
+        version=SESSION_FORMAT_VERSION,
+        session_id="cisa-session",
+        mode="full_snapshot",
+        phase="full_snapshot",
+        window_index=0,
+        window_start=None,
+        window_end=None,
+        created_at=NOW,
+    )
+
+    decoded = deserialize_active_sync_session(serialize_active_sync_session(session))
+
+    assert decoded == session
+    assert session.window_start is None
+    assert session.window_end is None
+
+
 def test_incremental_serialization_is_deterministic_with_expanded_fields():
     session = _session(
         mode="incremental",

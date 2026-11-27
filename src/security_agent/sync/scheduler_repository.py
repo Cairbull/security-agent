@@ -24,6 +24,7 @@ _STATE_SELECT = (
         SourceSyncState.source_id.label("sync_state_source_id"),
         SourceSyncState.needs_review.label("needs_review"),
         SourceSyncState.data_watermark.label("data_watermark"),
+        SourceSyncState.last_success_at.label("last_success_at"),
         SourceSyncState.last_initial_completed_at.label("last_initial_completed_at"),
         SourceSyncState.last_incremental_completed_at.label(
             "last_incremental_completed_at"
@@ -62,80 +63,96 @@ class SqliteSchedulerRepository(SchedulerRepository):
         """Return an ordered, read-only snapshot of all registered sources."""
         with self._engine.connect() as connection:
             rows = connection.execute(_STATE_SELECT).mappings().all()
+        return [self._scheduler_state_from_row(row) for row in rows]
 
-        states: list[SchedulerState] = []
-        for row in rows:
-            source_id = row["source_id"]
-            source_code = row["source_code"]
-            if row["sync_state_source_id"] is None:
-                raise SyncStateConsistencyError(
-                    "SourceSyncState is missing for source_id={} code={!r}. "
-                    "Scheduler state was not created automatically.".format(
-                        source_id, source_code
-                    )
+    def get_state(self, source_code: str) -> SchedulerState | None:
+        """Return the read-only scheduler state for one registered source."""
+        with self._engine.connect() as connection:
+            row = (
+                connection.execute(
+                    _STATE_SELECT.where(Source.code == source_code)
                 )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return None
+        return self._scheduler_state_from_row(row)
 
-            session = self._load_session(
-                row["active_sync_session"],
+    def _scheduler_state_from_row(self, row) -> SchedulerState:
+        source_id = row["source_id"]
+        source_code = row["source_code"]
+        if row["sync_state_source_id"] is None:
+            raise SyncStateConsistencyError(
+                "SourceSyncState is missing for source_id={} code={!r}. "
+                "Scheduler state was not created automatically.".format(
+                    source_id, source_code
+                )
+            )
+
+        session = self._load_session(
+            row["active_sync_session"],
+            source_id=source_id,
+            source_code=source_code,
+        )
+        page_error = self._load_page_error(
+            row,
+            session,
+            source_id=source_id,
+            source_code=source_code,
+        )
+
+        try:
+            return SchedulerState(
                 source_id=source_id,
                 source_code=source_code,
+                source_enabled=row["source_enabled"],
+                needs_review=row["needs_review"],
+                page_error=page_error,
+                data_watermark=_parse_utc_timestamp(
+                    row["data_watermark"],
+                    "data_watermark",
+                    source_id=source_id,
+                    source_code=source_code,
+                ),
+                last_success_at=_parse_utc_timestamp(
+                    row["last_success_at"],
+                    "last_success_at",
+                    source_id=source_id,
+                    source_code=source_code,
+                ),
+                last_initial_completed_at=_parse_utc_timestamp(
+                    row["last_initial_completed_at"],
+                    "last_initial_completed_at",
+                    source_id=source_id,
+                    source_code=source_code,
+                ),
+                last_incremental_completed_at=_parse_utc_timestamp(
+                    row["last_incremental_completed_at"],
+                    "last_incremental_completed_at",
+                    source_id=source_id,
+                    source_code=source_code,
+                ),
+                last_reconciliation_completed_at=_parse_utc_timestamp(
+                    row["last_reconciliation_completed_at"],
+                    "last_reconciliation_completed_at",
+                    source_id=source_id,
+                    source_code=source_code,
+                ),
+                last_reconciliation_upper_bound=_parse_utc_timestamp(
+                    row["last_reconciliation_upper_bound"],
+                    "last_reconciliation_upper_bound",
+                    source_id=source_id,
+                    source_code=source_code,
+                ),
+                active_sync_session=session,
             )
-            page_error = self._load_page_error(
-                row,
-                session,
-                source_id=source_id,
-                source_code=source_code,
-            )
-
-            try:
-                states.append(
-                    SchedulerState(
-                        source_id=source_id,
-                        source_code=source_code,
-                        source_enabled=row["source_enabled"],
-                        needs_review=row["needs_review"],
-                        page_error=page_error,
-                        data_watermark=_parse_utc_timestamp(
-                            row["data_watermark"],
-                            "data_watermark",
-                            source_id=source_id,
-                            source_code=source_code,
-                        ),
-                        last_initial_completed_at=_parse_utc_timestamp(
-                            row["last_initial_completed_at"],
-                            "last_initial_completed_at",
-                            source_id=source_id,
-                            source_code=source_code,
-                        ),
-                        last_incremental_completed_at=_parse_utc_timestamp(
-                            row["last_incremental_completed_at"],
-                            "last_incremental_completed_at",
-                            source_id=source_id,
-                            source_code=source_code,
-                        ),
-                        last_reconciliation_completed_at=_parse_utc_timestamp(
-                            row["last_reconciliation_completed_at"],
-                            "last_reconciliation_completed_at",
-                            source_id=source_id,
-                            source_code=source_code,
-                        ),
-                        last_reconciliation_upper_bound=_parse_utc_timestamp(
-                            row["last_reconciliation_upper_bound"],
-                            "last_reconciliation_upper_bound",
-                            source_id=source_id,
-                            source_code=source_code,
-                        ),
-                        active_sync_session=session,
-                    )
+        except (TypeError, ValueError) as error:
+            raise SyncStateConsistencyError(
+                "Scheduler state is inconsistent for source_id={} code={!r}: {}".format(
+                    source_id, source_code, error
                 )
-            except (TypeError, ValueError) as error:
-                raise SyncStateConsistencyError(
-                    "Scheduler state is inconsistent for source_id={} code={!r}: {}".format(
-                        source_id, source_code, error
-                    )
-                ) from error
-
-        return states
+            ) from error
 
     @staticmethod
     def _load_session(

@@ -3,15 +3,44 @@
 import argparse
 import logging
 import sys
+import time
 from pathlib import Path
 from typing import Optional, Sequence
 
 from security_agent import __version__
+from security_agent.application import (
+    CisaKevSourceNotRegisteredError,
+    CisaKevSyncResult,
+    NginxSecuritySourceNotRegisteredError,
+    NginxSecuritySyncResult,
+    NvdSourceNotRegisteredError,
+    NvdSyncResult,
+    run_cisa_kev_sync,
+    run_nginx_security_sync,
+    run_nvd_sync,
+)
 from security_agent.config import ConfigurationError, Settings
 from security_agent.logging_config import configure_logging
+from security_agent.sync.errors import (
+    RecordValidationDiagnostic,
+    SyncError,
+    SyncExecutionError,
+)
+from security_agent.sync.models import SyncResult
+from security_agent.sync.scheduler_models import ScheduleAction
 
 
 logger = logging.getLogger(__name__)
+
+
+def _positive_integer(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -27,6 +56,55 @@ def _build_parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "check-config",
         help="Validate application configuration without starting integrations.",
+    )
+
+    sync_parser = commands.add_parser(
+        "sync", help="Run a scheduled synchronization for one source."
+    )
+    sync_commands = sync_parser.add_subparsers(
+        dest="sync_command", required=True
+    )
+    nvd_sync_parser = sync_commands.add_parser(
+        "nvd", help="Synchronize the NVD vulnerability source."
+    )
+    nvd_sync_parser.add_argument(
+        "--until-complete",
+        action="store_true",
+        help="Continue scheduled runs until the active NVD session is complete.",
+    )
+    nvd_sync_parser.add_argument(
+        "--max-runs",
+        type=_positive_integer,
+        default=1000,
+        help="Maximum runs for --until-complete (default: 1000).",
+    )
+    cisa_sync_parser = sync_commands.add_parser(
+        "cisa_kev", help="Synchronize the CISA Known Exploited Vulnerabilities catalog."
+    )
+    cisa_sync_parser.add_argument(
+        "--until-complete",
+        action="store_true",
+        help="Continue scheduled runs until the active CISA KEV snapshot is complete.",
+    )
+    cisa_sync_parser.add_argument(
+        "--max-runs",
+        type=_positive_integer,
+        default=1000,
+        help="Maximum runs for --until-complete (default: 1000).",
+    )
+    nginx_sync_parser = sync_commands.add_parser(
+        "nginx_security", help="Synchronize official NGINX Security Advisories."
+    )
+    nginx_sync_parser.add_argument(
+        "--until-complete",
+        action="store_true",
+        help="Continue scheduled runs until the NGINX snapshot session is complete.",
+    )
+    nginx_sync_parser.add_argument(
+        "--max-runs",
+        type=_positive_integer,
+        default=1000,
+        help="Maximum runs for --until-complete (default: 1000).",
     )
 
     inventory_parser = commands.add_parser(
@@ -341,6 +419,10 @@ def _run_sources_command(args: argparse.Namespace) -> int:
                             run["error_code"] or "none",
                         )
                     )
+                    diagnostic = RecordValidationDiagnostic.from_json(
+                        run["diagnostic_context"]
+                    )
+                    _render_record_validation_diagnostic(diagnostic)
         finally:
             engine.dispose()
         return 0
@@ -396,6 +478,517 @@ def _render_source_status(status: dict) -> None:
     print("Consecutive failures: {}".format(status["consecutive_failures"]))
 
 
+def _render_record_validation_diagnostic(
+    diagnostic: RecordValidationDiagnostic | None,
+    *,
+    file=None,
+) -> None:
+    if diagnostic is None:
+        return
+    details = ["category={}".format(diagnostic.category)]
+    if diagnostic.external_record_id is not None:
+        details.append("CVE={}".format(diagnostic.external_record_id))
+    if diagnostic.payload_size_bytes is not None:
+        details.append("payload_bytes={}".format(diagnostic.payload_size_bytes))
+    if diagnostic.phase is not None:
+        details.append("phase={}".format(diagnostic.phase))
+    if diagnostic.window_index is not None:
+        details.append("window={}".format(diagnostic.window_index))
+    print("Record validation: {}".format("; ".join(details)), file=file)
+
+
+def _render_nvd_scheduler_skip(outcome: NvdSyncResult) -> None:
+    decision = outcome.decision
+    print("NVD synchronization skipped.")
+    print("Action: {}".format(decision.action.value))
+    print("Reason: {}".format(decision.reason or "unspecified"))
+    if decision.session_id is not None and decision.action in {
+        ScheduleAction.CONTINUE_SESSION,
+        ScheduleAction.RETRY_PAGE,
+    }:
+        print("Session ID: {}".format(decision.session_id))
+
+
+def _render_nvd_run(
+    sync_result: SyncResult, *, run_number: int | None = None
+) -> None:
+    if run_number is not None:
+        print("NVD synchronization pass {}.".format(run_number))
+    elif sync_result.session_pending:
+        print("NVD synchronization pass completed; the active session continues.")
+    else:
+        print("NVD synchronization completed.")
+    print("Run ID: {}".format(sync_result.source_run_id))
+    print("Status: {}".format(sync_result.status))
+    print("Records received: {}".format(sync_result.records_received))
+    print("Records processed: {}".format(sync_result.records_processed))
+    print("Created: {}".format(sync_result.records_created))
+    print("Updated: {}".format(sync_result.records_updated))
+    print(
+        "Session continues: {}".format(
+            "yes" if sync_result.session_pending else "no"
+        )
+    )
+
+
+def _render_nvd_sync_summary(
+    *, runs: int, totals: dict[str, int], status: str, duration: float
+) -> None:
+    print("NVD synchronization summary.")
+    print("Runs: {}".format(runs))
+    print("Records received: {}".format(totals["records_received"]))
+    print("Records processed: {}".format(totals["records_processed"]))
+    print("Created: {}".format(totals["records_created"]))
+    print("Updated: {}".format(totals["records_updated"]))
+    print("Session status: {}".format(status))
+    print("Duration: {:.2f} seconds".format(duration))
+
+
+def _run_nvd_sync_until_complete(
+    settings: Settings, max_runs: int, started: float
+) -> int:
+    totals = {
+        "records_received": 0,
+        "records_processed": 0,
+        "records_created": 0,
+        "records_updated": 0,
+    }
+    completed_runs = 0
+
+    def report(status: str) -> None:
+        _render_nvd_sync_summary(
+            runs=completed_runs,
+            totals=totals,
+            status=status,
+            duration=max(0.0, time.monotonic() - started),
+        )
+
+    try:
+        for run_number in range(1, max_runs + 1):
+            outcome = run_nvd_sync(settings)
+            sync_result = outcome.sync_result
+            if sync_result is None:
+                _render_nvd_scheduler_skip(outcome)
+                action = outcome.decision.action
+                if completed_runs == 0 and action is ScheduleAction.NOT_DUE:
+                    report("not started (NOT_DUE)")
+                    return 0
+                report("incomplete (stopped: {})".format(action.value))
+                print(
+                    "NVD session was not confirmed complete; stopping after Scheduler action {}.".format(
+                        action.value
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+
+            completed_runs += 1
+            for name in totals:
+                totals[name] += getattr(sync_result, name)
+            _render_nvd_run(sync_result, run_number=run_number)
+
+            if not sync_result.session_pending:
+                report("complete")
+                return 0
+
+            if run_number == max_runs:
+                print(
+                    "NVD session remains incomplete: --max-runs limit ({}) reached.".format(
+                        max_runs
+                    ),
+                    file=sys.stderr,
+                )
+                report("incomplete (max-runs reached)")
+                return 2
+
+            time.sleep(1)
+    except KeyboardInterrupt:
+        report("interrupted")
+        print(
+            "NVD synchronization interrupted; completion was not confirmed.",
+            file=sys.stderr,
+        )
+        return 130
+    except Exception:
+        report("incomplete (error)")
+        raise
+
+    raise AssertionError("until-complete loop exited without a result.")
+
+
+def _run_nvd_sync_command(
+    *, until_complete: bool = False, max_runs: int = 1000
+) -> int:
+    started = time.monotonic()
+    try:
+        settings = Settings.from_env()
+        configure_logging(settings.log_level)
+        if until_complete:
+            return _run_nvd_sync_until_complete(settings, max_runs, started)
+        outcome = run_nvd_sync(settings)
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+    except FileNotFoundError:
+        print(
+            "Configured database file was not found. Initialize it with the explicit db upgrade command.",
+            file=sys.stderr,
+        )
+        return 2
+    except NvdSourceNotRegisteredError:
+        print(
+            "NVD is not registered in the configured database. Check that migrations were applied.",
+            file=sys.stderr,
+        )
+        return 2
+    except SyncError as error:
+        print("NVD synchronization failed: {}".format(error), file=sys.stderr)
+        if isinstance(error, SyncExecutionError):
+            _render_record_validation_diagnostic(
+                error.diagnostic_context, file=sys.stderr
+            )
+        return 2
+    except OSError:
+        print("Unable to access the configured NVD database.", file=sys.stderr)
+        return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "NVD database operation failed. Check the database and applied migrations.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
+
+    decision = outcome.decision
+    sync_result = outcome.sync_result
+    if sync_result is None:
+        _render_nvd_scheduler_skip(outcome)
+        return 0
+
+    _render_nvd_run(sync_result)
+    if decision.session_id is not None and decision.action in {
+        ScheduleAction.CONTINUE_SESSION,
+        ScheduleAction.RETRY_PAGE,
+    }:
+        print("Session ID: {}".format(decision.session_id))
+    return 0
+
+
+def _render_cisa_scheduler_skip(outcome: CisaKevSyncResult) -> None:
+    decision = outcome.decision
+    print("CISA KEV synchronization skipped.")
+    print("Action: {}".format(decision.action.value))
+    print("Reason: {}".format(decision.reason or "unspecified"))
+
+
+def _render_cisa_run(sync_result: SyncResult, *, run_number: int | None = None) -> None:
+    if run_number is not None:
+        print("CISA KEV synchronization pass {}.".format(run_number))
+    elif sync_result.session_pending:
+        print("CISA KEV pass completed; the snapshot session continues.")
+    else:
+        print("CISA KEV synchronization completed.")
+    print("Run ID: {}".format(sync_result.source_run_id))
+    print("Status: {}".format(sync_result.status))
+    print("Records received: {}".format(sync_result.records_received))
+    print("Records processed: {}".format(sync_result.records_processed))
+    print("Created: {}".format(sync_result.records_created))
+    print("Updated: {}".format(sync_result.records_updated))
+    print("Session continues: {}".format("yes" if sync_result.session_pending else "no"))
+
+
+def _run_cisa_sync_until_complete(
+    settings: Settings, max_runs: int, started: float
+) -> int:
+    totals = {
+        "records_received": 0,
+        "records_processed": 0,
+        "records_created": 0,
+        "records_updated": 0,
+    }
+    completed_runs = 0
+
+    def report(status: str) -> None:
+        print("CISA KEV synchronization summary.")
+        print("Runs: {}".format(completed_runs))
+        print("Records received: {}".format(totals["records_received"]))
+        print("Records processed: {}".format(totals["records_processed"]))
+        print("Created: {}".format(totals["records_created"]))
+        print("Updated: {}".format(totals["records_updated"]))
+        print("Session status: {}".format(status))
+        print("Duration: {:.2f} seconds".format(max(0.0, time.monotonic() - started)))
+
+    try:
+        for run_number in range(1, max_runs + 1):
+            outcome = run_cisa_kev_sync(settings)
+            sync_result = outcome.sync_result
+            if sync_result is None:
+                _render_cisa_scheduler_skip(outcome)
+                action = outcome.decision.action
+                if completed_runs == 0 and action is ScheduleAction.NOT_DUE:
+                    report("not started (NOT_DUE)")
+                    return 0
+                report("incomplete (stopped: {})".format(action.value))
+                print(
+                    "CISA KEV snapshot was not confirmed complete; stopping after Scheduler action {}.".format(
+                        action.value
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+
+            completed_runs += 1
+            for name in totals:
+                totals[name] += getattr(sync_result, name)
+            _render_cisa_run(sync_result, run_number=run_number)
+            if not sync_result.session_pending:
+                report("complete")
+                return 0
+            if run_number == max_runs:
+                print(
+                    "CISA KEV snapshot remains incomplete: --max-runs limit ({}) reached.".format(
+                        max_runs
+                    ),
+                    file=sys.stderr,
+                )
+                report("incomplete (max-runs reached)")
+                return 2
+            time.sleep(1)
+    except KeyboardInterrupt:
+        report("interrupted")
+        print(
+            "CISA KEV synchronization interrupted; completion was not confirmed.",
+            file=sys.stderr,
+        )
+        return 130
+    except Exception:
+        report("incomplete (error)")
+        raise
+    raise AssertionError("until-complete loop exited without a result.")
+
+
+def _run_cisa_kev_sync_command(
+    *, until_complete: bool = False, max_runs: int = 1000
+) -> int:
+    started = time.monotonic()
+    try:
+        settings = Settings.from_env()
+        configure_logging(settings.log_level)
+        if until_complete:
+            return _run_cisa_sync_until_complete(settings, max_runs, started)
+        outcome = run_cisa_kev_sync(settings)
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+    except FileNotFoundError:
+        print(
+            "Configured database file was not found. Initialize it with the explicit db upgrade command.",
+            file=sys.stderr,
+        )
+        return 2
+    except CisaKevSourceNotRegisteredError:
+        print(
+            "CISA KEV is not registered in the configured database. Check that migrations were applied.",
+            file=sys.stderr,
+        )
+        return 2
+    except SyncError as error:
+        print("CISA KEV synchronization failed: {}".format(error), file=sys.stderr)
+        if isinstance(error, SyncExecutionError):
+            _render_record_validation_diagnostic(
+                error.diagnostic_context, file=sys.stderr
+            )
+        return 2
+    except OSError:
+        print("Unable to access the configured CISA KEV database.", file=sys.stderr)
+        return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "CISA KEV database operation failed. Check the database and applied migrations.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
+
+    if outcome.sync_result is None:
+        _render_cisa_scheduler_skip(outcome)
+        return 0
+    _render_cisa_run(outcome.sync_result)
+    if outcome.decision.session_id is not None and outcome.decision.action in {
+        ScheduleAction.CONTINUE_SESSION,
+        ScheduleAction.RETRY_PAGE,
+    }:
+        print("Session ID: {}".format(outcome.decision.session_id))
+    return 0
+
+
+def _render_nginx_security_scheduler_skip(
+    outcome: NginxSecuritySyncResult,
+) -> None:
+    decision = outcome.decision
+    print("NGINX Security synchronization skipped.")
+    print("Action: {}".format(decision.action.value))
+    print("Reason: {}".format(decision.reason or "unspecified"))
+
+
+def _render_nginx_security_run(
+    sync_result: SyncResult, *, run_number: int | None = None
+) -> None:
+    if run_number is not None:
+        print("NGINX Security synchronization pass {}.".format(run_number))
+    elif sync_result.session_pending:
+        print("NGINX Security pass completed; the snapshot session continues.")
+    else:
+        print("NGINX Security synchronization completed.")
+    print("Run ID: {}".format(sync_result.source_run_id))
+    print("Status: {}".format(sync_result.status))
+    print("Records received: {}".format(sync_result.records_received))
+    print("Records processed: {}".format(sync_result.records_processed))
+    print("Created: {}".format(sync_result.records_created))
+    print("Updated: {}".format(sync_result.records_updated))
+    print("Session continues: {}".format("yes" if sync_result.session_pending else "no"))
+
+
+def _run_nginx_security_until_complete(
+    settings: Settings, max_runs: int, started: float
+) -> int:
+    totals = {
+        "records_received": 0,
+        "records_processed": 0,
+        "records_created": 0,
+        "records_updated": 0,
+    }
+    completed_runs = 0
+
+    def report(status: str) -> None:
+        print("NGINX Security synchronization summary.")
+        print("Runs: {}".format(completed_runs))
+        print("Records received: {}".format(totals["records_received"]))
+        print("Records processed: {}".format(totals["records_processed"]))
+        print("Created: {}".format(totals["records_created"]))
+        print("Updated: {}".format(totals["records_updated"]))
+        print("Session status: {}".format(status))
+        print("Duration: {:.2f} seconds".format(max(0.0, time.monotonic() - started)))
+
+    try:
+        for run_number in range(1, max_runs + 1):
+            outcome = run_nginx_security_sync(settings)
+            sync_result = outcome.sync_result
+            if sync_result is None:
+                _render_nginx_security_scheduler_skip(outcome)
+                action = outcome.decision.action
+                if completed_runs == 0 and action is ScheduleAction.NOT_DUE:
+                    report("not started (NOT_DUE)")
+                    return 0
+                report("incomplete (stopped: {})".format(action.value))
+                print(
+                    "NGINX Security snapshot was not confirmed complete; stopping after Scheduler action {}.".format(
+                        action.value
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+
+            completed_runs += 1
+            for name in totals:
+                totals[name] += getattr(sync_result, name)
+            _render_nginx_security_run(sync_result, run_number=run_number)
+            if not sync_result.session_pending:
+                report("complete")
+                return 0
+            if run_number == max_runs:
+                print(
+                    "NGINX Security snapshot remains incomplete: --max-runs limit ({}) reached.".format(
+                        max_runs
+                    ),
+                    file=sys.stderr,
+                )
+                report("incomplete (max-runs reached)")
+                return 2
+            time.sleep(1)
+    except KeyboardInterrupt:
+        report("interrupted")
+        print(
+            "NGINX Security synchronization interrupted; completion was not confirmed.",
+            file=sys.stderr,
+        )
+        return 130
+    except Exception:
+        report("incomplete (error)")
+        raise
+    raise AssertionError("until-complete loop exited without a result.")
+
+
+def _run_nginx_security_sync_command(
+    *, until_complete: bool = False, max_runs: int = 1000
+) -> int:
+    started = time.monotonic()
+    try:
+        settings = Settings.from_env()
+        configure_logging(settings.log_level)
+        if until_complete:
+            return _run_nginx_security_until_complete(settings, max_runs, started)
+        outcome = run_nginx_security_sync(settings)
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+    except FileNotFoundError:
+        print(
+            "Configured database file was not found. Initialize it with the explicit db upgrade command.",
+            file=sys.stderr,
+        )
+        return 2
+    except NginxSecuritySourceNotRegisteredError:
+        print(
+            "NGINX Security is not registered in the configured database. Check that migrations were applied.",
+            file=sys.stderr,
+        )
+        return 2
+    except SyncError as error:
+        print("NGINX Security synchronization failed: {}".format(error), file=sys.stderr)
+        if isinstance(error, SyncExecutionError):
+            _render_record_validation_diagnostic(
+                error.diagnostic_context, file=sys.stderr
+            )
+        return 2
+    except OSError:
+        print("Unable to access the configured NGINX Security database.", file=sys.stderr)
+        return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "NGINX Security database operation failed. Check the database and applied migrations.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
+
+    if outcome.sync_result is None:
+        _render_nginx_security_scheduler_skip(outcome)
+        return 0
+    _render_nginx_security_run(outcome.sync_result)
+    if outcome.decision.session_id is not None and outcome.decision.action in {
+        ScheduleAction.CONTINUE_SESSION,
+        ScheduleAction.RETRY_PAGE,
+    }:
+        print("Session ID: {}".format(outcome.decision.session_id))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -419,6 +1012,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "sources":
         return _run_sources_command(args)
+
+    if args.command == "sync" and args.sync_command == "nvd":
+        return _run_nvd_sync_command(
+            until_complete=args.until_complete,
+            max_runs=args.max_runs,
+        )
+
+    if args.command == "sync" and args.sync_command == "cisa_kev":
+        return _run_cisa_kev_sync_command(
+            until_complete=args.until_complete,
+            max_runs=args.max_runs,
+        )
+
+    if args.command == "sync" and args.sync_command == "nginx_security":
+        return _run_nginx_security_sync_command(
+            until_complete=args.until_complete,
+            max_runs=args.max_runs,
+        )
 
     if args.command == "db" and args.db_command == "upgrade":
         return _run_database_upgrade(args.database, args.yes)

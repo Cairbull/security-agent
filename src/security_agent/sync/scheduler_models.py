@@ -53,6 +53,7 @@ class SchedulerState:
     needs_review: bool
     page_error: PageErrorState | None
     data_watermark: datetime | None = None
+    last_success_at: datetime | None = None
     last_initial_completed_at: datetime | None = None
     last_incremental_completed_at: datetime | None = None
     last_reconciliation_completed_at: datetime | None = None
@@ -75,6 +76,7 @@ class SchedulerState:
 
         for name in (
             "data_watermark",
+            "last_success_at",
             "last_initial_completed_at",
             "last_incremental_completed_at",
             "last_reconciliation_completed_at",
@@ -103,7 +105,7 @@ class SchedulerState:
                     "An active initial session requires a null data_watermark."
                 )
             if (
-                self.active_sync_session.mode != "initial"
+                self.active_sync_session.mode not in {"initial", "full_snapshot"}
                 and self.data_watermark is None
             ):
                 raise ValueError(
@@ -119,6 +121,7 @@ class ScheduleAction(str, Enum):
     START_INITIAL = "START_INITIAL"
     START_INCREMENTAL = "START_INCREMENTAL"
     START_RECONCILIATION = "START_RECONCILIATION"
+    START_FULL_SNAPSHOT = "START_FULL_SNAPSHOT"
     NOT_DUE = "NOT_DUE"
     UNSUPPORTED = "UNSUPPORTED"
 

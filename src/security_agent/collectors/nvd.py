@@ -25,6 +25,45 @@ MAX_RESULTS_PER_PAGE = 2000
 DEFAULT_RESULTS_PER_PAGE = MAX_RESULTS_PER_PAGE
 _CURSOR_VERSION = 1
 _CVE_ID_PATTERN = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}\Z")
+_MAX_HTTP_ERROR_DETAIL_LENGTH = 500
+_HTTP_URL_PATTERN = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_QUERY_PATTERN = re.compile(r"\?[^\s\"'<>]*")
+_SENSITIVE_HEADER_PATTERN = re.compile(
+    r"(?i)([\"']?\b(?:apiKey|authorization)\b[\"']?\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|(?:Bearer\s+)?[^\s,;}]+)"
+)
+
+
+def _http_error_detail(response: httpx.Response) -> str | None:
+    """Extract a short response diagnostic without exposing request secrets."""
+    try:
+        payload = response.json()
+    except (ValueError, UnicodeDecodeError):
+        payload = None
+
+    detail = None
+    if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+        detail = payload["message"].strip() or None
+    if detail is None:
+        try:
+            detail = response.text.strip() or None
+        except (RuntimeError, UnicodeDecodeError):
+            detail = None
+    if detail is None:
+        return None
+
+    try:
+        api_key = response.request.headers.get("apiKey")
+    except RuntimeError:
+        api_key = None
+    if api_key:
+        detail = detail.replace(api_key, "[REDACTED]")
+
+    detail = _HTTP_URL_PATTERN.sub("[URL REDACTED]", detail)
+    detail = _QUERY_PATTERN.sub("?[QUERY REDACTED]", detail)
+    detail = _SENSITIVE_HEADER_PATTERN.sub(r"\1[REDACTED]", detail)
+    detail = " ".join(detail.split())
+    return detail[:_MAX_HTTP_ERROR_DETAIL_LENGTH] or None
 
 
 def _format_api_datetime(value: datetime, *, round_up: bool) -> str:
@@ -194,21 +233,21 @@ class NvdCollector:
             end_param: _format_api_datetime(context.window_end, round_up=True),
             "resultsPerPage": self._results_per_page,
             "startIndex": start_index,
-            "noRejected": "true",
         }
+        request_url = httpx.URL(NVD_CVE_API_URL).copy_merge_params(params)
+        request_url = request_url.copy_with(query=request_url.query + b"&noRejected")
 
         try:
             if self._client is not None:
                 response = self._client.get(
-                    NVD_CVE_API_URL,
-                    params=params,
+                    request_url,
                     timeout=self._network_policy.request_timeout_seconds,
                 )
             else:
                 with httpx.Client(
                     timeout=self._network_policy.request_timeout_seconds
                 ) as client:
-                    response = client.get(NVD_CVE_API_URL, params=params)
+                    response = client.get(request_url)
         except httpx.TimeoutException as error:
             raise CollectorTimeoutError("NVD request timed out.") from error
         except httpx.NetworkError as error:
@@ -223,8 +262,14 @@ class NvdCollector:
                 "NVD temporarily failed with HTTP {}.".format(response.status_code)
             )
         if not 200 <= response.status_code < 300:
+            detail = _http_error_detail(response)
+            diagnostic = (
+                "NVD returned HTTP {}: {}.".format(response.status_code, detail)
+                if detail is not None
+                else "NVD returned HTTP {}.".format(response.status_code)
+            )
             raise CollectorResponseError(
-                "NVD returned HTTP {}.".format(response.status_code)
+                diagnostic
             )
         try:
             payload = response.json()
