@@ -56,6 +56,11 @@ from security_agent.sync.lease import (
     _start_source_run,
     _verify_lease,
 )
+from security_agent.vulnerability.correlation import (
+    CorrelationIntegrityError,
+    CorrelationService,
+)
+from security_agent.vulnerability.resolver import ResolutionStatus
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,8 @@ def _persist_page(
     records_processed = 0
     records_created = 0
     records_updated = 0
+    correlation_skips: list[tuple[str, tuple[str, ...], int, int]] = []
+    correlation_service = CorrelationService()
     source_enabled = True
     run_finished = False
     terminal_finalized = False
@@ -257,6 +264,24 @@ def _persist_page(
                         "SOURCE_RECORD_INVALID",
                         diagnostic_context=diagnostic,
                     ) from error
+                correlation_result = correlation_service.correlate(
+                    connection,
+                    source_record_id=result.source_record_id,
+                    source_record_revision_id=result.revision_id,
+                )
+                resolution = correlation_result.resolution
+                if resolution.status in {
+                    ResolutionStatus.INVALID_IDENTIFIER,
+                    ResolutionStatus.UNSUPPORTED_SOURCE,
+                }:
+                    correlation_skips.append(
+                        (
+                            resolution.status.value,
+                            resolution.issues or (resolution.status.value,),
+                            result.source_record_id,
+                            result.revision_id,
+                        )
+                    )
                 records_processed += 1
                 if result.identity_created:
                     records_created += 1
@@ -526,8 +551,12 @@ def _persist_page(
                 expected_session,
             ),
         ) from error
+    except CorrelationIntegrityError as error:
+        raise SyncExecutionError(source_code, source_run_id, "DATABASE_ERROR") from error
     except SQLAlchemyError as error:
         raise SyncExecutionError(source_code, source_run_id, "DATABASE_ERROR") from error
+
+    _log_correlation_skips(source_code, correlation_skips)
 
     return _PagePersistenceResult(
         records_received=records_received,
@@ -541,6 +570,34 @@ def _persist_page(
         window_advanced=window_advanced,
         phase_advanced=phase_advanced,
     )
+
+
+def _log_correlation_skips(
+    source_code: str,
+    skips: list[tuple[str, tuple[str, ...], int, int]],
+) -> None:
+    """Log aggregated non-fatal outcomes after the page transaction commits."""
+    grouped: dict[tuple[str, tuple[str, ...]], list[tuple[int, int]]] = {}
+    for status, reason_codes, source_record_id, revision_id in skips:
+        grouped.setdefault((status, reason_codes), []).append(
+            (source_record_id, revision_id)
+        )
+
+    for (status, reason_codes), evidence_ids in grouped.items():
+        try:
+            logger.warning(
+                "Vulnerability correlation skipped source_code=%s status=%s "
+                "reason_codes=%s count=%d source_record_ids=%s revision_ids=%s",
+                source_code,
+                status,
+                reason_codes,
+                len(evidence_ids),
+                tuple(source_record_id for source_record_id, _ in evidence_ids),
+                tuple(revision_id for _, revision_id in evidence_ids),
+            )
+        except Exception:
+            # A logging handler failure must not undo a committed page.
+            continue
 
 
 def _catchup_upper_bound(value: datetime, created_at: datetime) -> datetime:
