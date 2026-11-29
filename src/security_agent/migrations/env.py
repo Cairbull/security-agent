@@ -3,6 +3,7 @@ from alembic import context
 from security_agent.db import create_sqlite_engine
 from security_agent.inventory.models import Base
 from security_agent.sources import models as source_models  # noqa: F401
+from security_agent.vulnerability import models as vulnerability_models  # noqa: F401
 
 
 config = context.config
