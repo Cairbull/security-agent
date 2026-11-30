@@ -15,11 +15,18 @@ from security_agent.sources.models import (
 from security_agent.sources.store import set_source_enabled
 from security_agent.sync import SyncExecutionError
 from security_agent.sync.engine import run_source_sync
+from security_agent.vulnerability.affected_product_persistence import (
+    AffectedProductPersistenceService,
+)
+from security_agent.vulnerability.correlation import CorrelationService
 from security_agent.vulnerability.models import (
+    AffectedProductClaim,
+    AffectedProductExtraction,
     Vulnerability,
     VulnerabilityIdentifier,
     VulnerabilitySourceRecord,
 )
+from security_agent.vulnerability.nvd_cpe import NvdCpeExtractor
 
 
 class _OnePageCollector:
@@ -122,7 +129,7 @@ def test_sync_page_persists_source_data_correlation_counters_and_checkpoint(
     result = _run_page(
         inventory_engine,
         "nvd",
-        [RawSourceRecord("source-local-key", {"id": "CVE-2026-20101"})],
+        [RawSourceRecord("CVE-2026-20101", {"id": "CVE-2026-20101"})],
     )
 
     assert result.status == "succeeded"
@@ -152,6 +159,26 @@ def test_sync_page_persists_source_data_correlation_counters_and_checkpoint(
         ).one()
     assert stored[0:2] == ("cve", "CVE-2026-20101")
     assert stored[2] is not None and stored[3] is not None
+    with inventory_engine.connect() as connection:
+        extraction = connection.execute(
+            select(
+                AffectedProductExtraction.source_record_id,
+                AffectedProductExtraction.source_record_revision_id,
+                AffectedProductExtraction.extractor_code,
+                AffectedProductExtraction.extractor_version,
+                AffectedProductExtraction.status,
+                AffectedProductExtraction.claims_count,
+            )
+        ).one()
+        assert connection.execute(select(AffectedProductClaim.id)).all() == []
+    assert extraction == (
+        stored[2],
+        stored[3],
+        "nvd-cpe",
+        "1",
+        "completed",
+        0,
+    )
 
 
 @pytest.mark.parametrize(
@@ -288,7 +315,9 @@ def test_skip_diagnostic_is_not_emitted_when_page_transaction_rolls_back(
 
 def test_reprocessing_unchanged_revision_is_idempotent(inventory_engine):
     set_source_enabled(inventory_engine, "nvd", True)
-    collector_record = RawSourceRecord("repeat-record", {"id": "CVE-2026-20201"})
+    collector_record = RawSourceRecord(
+        "CVE-2026-20201", {"id": "CVE-2026-20201"}
+    )
 
     first = _run_page(inventory_engine, "nvd", [collector_record])
     second = _run_page(inventory_engine, "nvd", [collector_record])
@@ -365,8 +394,8 @@ def test_correlation_integrity_error_rolls_back_page_and_maps_to_database_error(
             inventory_engine,
             "nvd",
             [
-                RawSourceRecord("first-record", {"id": "CVE-2026-20301"}),
-                RawSourceRecord("second-record", {"id": "CVE-2026-20302"}),
+                RawSourceRecord("CVE-2026-20301", {"id": "CVE-2026-20301"}),
+                RawSourceRecord("CVE-2026-20302", {"id": "CVE-2026-20302"}),
             ],
         )
 
@@ -409,8 +438,8 @@ def test_unexpected_correlation_error_rolls_back_page_without_being_masked(
             inventory_engine,
             "nvd",
             [
-                RawSourceRecord("first-record", {"id": "CVE-2026-20401"}),
-                RawSourceRecord("second-record", {"id": "CVE-2026-20402"}),
+                RawSourceRecord("CVE-2026-20401", {"id": "CVE-2026-20401"}),
+                RawSourceRecord("CVE-2026-20402", {"id": "CVE-2026-20402"}),
             ],
         )
 
@@ -425,3 +454,399 @@ def test_unexpected_correlation_error_rolls_back_page_without_being_masked(
             select(SourceSyncState.cursor).where(SourceSyncState.source_id == source_id)
         ).scalar_one()
     assert cursor is None
+
+
+def _cpe_match(product="widget", **overrides):
+    match = {
+        "vulnerable": True,
+        "criteria": "cpe:2.3:a:acme:{}:1.0:*:*:en:*:*:*:*".format(product),
+        "matchCriteriaId": "01234567-89ab-cdef-0123-456789abcdef",
+    }
+    match.update(overrides)
+    return match
+
+
+def _nvd_payload(cve_id, matches=None, *, configurations_present=True):
+    payload = {"id": cve_id}
+    if configurations_present:
+        if matches is None:
+            payload["configurations"] = []
+        else:
+            payload["configurations"] = [
+                {
+                    "operator": "OR",
+                    "nodes": [{"operator": "OR", "cpeMatch": matches}],
+                }
+            ]
+    return payload
+
+
+def _affected_product_rows(engine):
+    with engine.connect() as connection:
+        extractions = connection.execute(
+            select(AffectedProductExtraction.__table__)
+        ).mappings().all()
+        claims = connection.execute(
+            select(AffectedProductClaim.__table__)
+        ).mappings().all()
+    return extractions, claims
+
+
+def test_nvd_persists_claims_from_the_saved_revision_payload(
+    inventory_engine, monkeypatch
+):
+    set_source_enabled(inventory_engine, "nvd", True)
+    cve_id = "CVE-2026-20501"
+    collector_payload = _nvd_payload(cve_id, [_cpe_match("saved-widget")])
+    correlate = CorrelationService.correlate
+
+    def mutate_collector_payload_after_revision_is_saved(
+        self, connection, *, source_record_id, source_record_revision_id
+    ):
+        result = correlate(
+            self,
+            connection,
+            source_record_id=source_record_id,
+            source_record_revision_id=source_record_revision_id,
+        )
+        collector_payload["configurations"] = None
+        return result
+
+    monkeypatch.setattr(
+        CorrelationService,
+        "correlate",
+        mutate_collector_payload_after_revision_is_saved,
+    )
+    result = _run_page(
+        inventory_engine,
+        "nvd",
+        [RawSourceRecord(cve_id, collector_payload)],
+    )
+
+    assert result.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == len(claims) == 1
+    assert claims[0]["product"] == "saved-widget"
+    assert extractions[0]["source_record_revision_id"] == claims[0][
+        "source_record_revision_id"
+    ]
+    with inventory_engine.connect() as connection:
+        stored_payload = connection.execute(
+            select(SourceRecordRevision.payload_json).where(
+                SourceRecordRevision.id == claims[0]["source_record_revision_id"]
+            )
+        ).scalar_one()
+    assert '"configurations":[{"operator":"OR"' in stored_payload
+    assert "saved-widget" in stored_payload
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _nvd_payload("CVE-2026-20502", configurations_present=False),
+        {"id": "CVE-2026-20502", "configurations": []},
+    ],
+)
+def test_nvd_missing_or_empty_configurations_persists_completed_zero_claims(
+    inventory_engine, caplog, payload
+):
+    set_source_enabled(inventory_engine, "nvd", True)
+    caplog.set_level(logging.INFO, logger="security_agent.sync.engine")
+    cve_id = payload["id"]
+
+    result = _run_page(
+        inventory_engine,
+        "nvd",
+        [RawSourceRecord(cve_id, payload)],
+    )
+
+    assert result.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == 1
+    assert extractions[0]["status"] == "completed"
+    assert extractions[0]["claims_count"] == 0
+    assert claims == []
+    diagnostic = next(
+        record
+        for record in caplog.records
+        if "NVD CPE extraction diagnostic" in record.getMessage()
+    )
+    expected_code = (
+        "configurations_empty" if "configurations" in payload else "configurations_missing"
+    )
+    assert f"diagnostic_code={expected_code}" in diagnostic.getMessage()
+    assert diagnostic.levelno == logging.INFO
+
+
+def test_nvd_retains_incomplete_and_unsupported_claims_and_aggregates_diagnostics(
+    inventory_engine, caplog
+):
+    set_source_enabled(inventory_engine, "nvd", True)
+    caplog.set_level(logging.INFO, logger="security_agent.sync.engine")
+    cve_id = "CVE-2026-20503"
+    incomplete_match = _cpe_match("incomplete-widget")
+    del incomplete_match["vulnerable"]
+    unsupported_match = _cpe_match("unsupported-widget", futureField="value")
+    payload = _nvd_payload(cve_id, [None, [], incomplete_match, unsupported_match])
+
+    _run_page(inventory_engine, "nvd", [RawSourceRecord(cve_id, payload)])
+
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert extractions[0]["claims_count"] == 2
+    assert [claim["parser_status"] for claim in claims] == [
+        "incomplete",
+        "unsupported",
+    ]
+    diagnostic_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "NVD CPE extraction diagnostic" in record.getMessage()
+    ]
+    malformed_item_message = next(
+        message
+        for message in diagnostic_messages
+        if "diagnostic_code=cpe_match_item_not_object" in message
+    )
+    assert "count=2" in malformed_item_message
+    assert "/cpeMatch/0" in malformed_item_message
+    assert "/cpeMatch/1" in malformed_item_message
+    assert "CVE-2026-20503" not in malformed_item_message
+    assert "futureField" not in malformed_item_message
+    issue_records = [
+        record
+        for record in caplog.records
+        if "NVD CPE extraction diagnostic" in record.getMessage()
+        and "diagnostic_code=cpe_match_item_not_object" not in record.getMessage()
+    ]
+    assert issue_records
+    assert all(record.levelno == logging.WARNING for record in issue_records)
+
+
+def test_nvd_extraction_diagnostic_logging_failure_does_not_undo_committed_page(
+    inventory_engine, monkeypatch
+):
+    import security_agent.sync.engine as sync_engine
+
+    set_source_enabled(inventory_engine, "nvd", True)
+    monkeypatch.setattr(
+        sync_engine.logger,
+        "log",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("injected diagnostic logger failure")
+        ),
+    )
+    cve_id = "CVE-2026-20504"
+
+    result = _run_page(
+        inventory_engine,
+        "nvd",
+        [
+            RawSourceRecord(
+                cve_id,
+                _nvd_payload(cve_id, configurations_present=False),
+            )
+        ],
+    )
+
+    assert result.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == 1
+    assert extractions[0]["claims_count"] == 0
+    assert claims == []
+
+
+def test_nvd_structural_extraction_error_rolls_back_page_and_diagnostics(
+    inventory_engine, caplog
+):
+    set_source_enabled(inventory_engine, "nvd", True)
+    caplog.set_level(logging.WARNING, logger="security_agent.sync.engine")
+    good_id = "CVE-2026-20505"
+    malformed_id = "CVE-2026-20506"
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "nvd",
+            [
+                RawSourceRecord(
+                    good_id,
+                    _nvd_payload(good_id, [_cpe_match(vulnerable=False)]),
+                ),
+                RawSourceRecord(
+                    malformed_id,
+                    {"id": malformed_id, "configurations": None},
+                ),
+            ],
+        )
+
+    assert error.value.error_code == "NVD_EXTRACTION_ERROR"
+    assert _counts(inventory_engine, "nvd") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+    source_id = _source_id(inventory_engine, "nvd")
+    assert _latest_run(inventory_engine, source_id) == (
+        "failed",
+        0,
+        0,
+        0,
+        0,
+        "NVD_EXTRACTION_ERROR",
+    )
+    with inventory_engine.connect() as connection:
+        assert connection.execute(
+            select(SourceSyncState.cursor).where(SourceSyncState.source_id == source_id)
+        ).scalar_one() is None
+    assert not any(
+        "NVD CPE extraction diagnostic" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_nvd_claim_insert_failure_rolls_back_page_and_checkpoint(inventory_engine):
+    set_source_enabled(inventory_engine, "nvd", True)
+    with inventory_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER reject_affected_product_claim "
+            "BEFORE INSERT ON affected_product_claim WHEN NEW.product = 'force-fail' "
+            "BEGIN SELECT RAISE(ABORT, 'injected affected-product insert failure'); END"
+        )
+    first_id = "CVE-2026-20507"
+    second_id = "CVE-2026-20508"
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "nvd",
+            [
+                RawSourceRecord(first_id, _nvd_payload(first_id, [_cpe_match()])),
+                RawSourceRecord(
+                    second_id,
+                    _nvd_payload(second_id, [_cpe_match("force-fail")]),
+                ),
+            ],
+        )
+
+    assert error.value.error_code == "DATABASE_ERROR"
+    assert _counts(inventory_engine, "nvd") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+    source_id = _source_id(inventory_engine, "nvd")
+    assert _latest_run(inventory_engine, source_id) == (
+        "failed",
+        0,
+        0,
+        0,
+        0,
+        "DATABASE_ERROR",
+    )
+    with inventory_engine.connect() as connection:
+        assert connection.execute(
+            select(SourceSyncState.cursor).where(SourceSyncState.source_id == source_id)
+        ).scalar_one() is None
+
+
+@pytest.mark.parametrize(
+    ("external_id", "payload_id"),
+    [
+        ("CVE-2026-20509", ["CVE-2026-20509", "CVE-2026-20510"]),
+        ("CVE-2026-20511", "CVE-2026-20512"),
+    ],
+)
+def test_nvd_identifier_count_or_external_id_mismatch_rolls_back_page(
+    inventory_engine, external_id, payload_id
+):
+    set_source_enabled(inventory_engine, "nvd", True)
+    payload = _nvd_payload(payload_id, [_cpe_match()])
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "nvd",
+            [RawSourceRecord(external_id, payload)],
+        )
+
+    assert error.value.error_code == "NVD_EXTRACTION_ERROR"
+    assert _counts(inventory_engine, "nvd") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+
+
+def test_unresolved_nvd_correlation_keeps_skip_behavior_without_extraction(
+    inventory_engine, monkeypatch
+):
+    set_source_enabled(inventory_engine, "nvd", True)
+    calls = []
+    monkeypatch.setattr(
+        NvdCpeExtractor,
+        "extract",
+        lambda self, payload: calls.append("extract"),
+    )
+    monkeypatch.setattr(
+        AffectedProductPersistenceService,
+        "persist",
+        lambda self, *args, **kwargs: calls.append("persist"),
+    )
+
+    result = _run_page(
+        inventory_engine,
+        "nvd",
+        [RawSourceRecord("nvd-invalid-id", {"id": "not-a-cve"})],
+    )
+
+    assert result.status == "succeeded"
+    assert calls == []
+    assert _affected_product_rows(inventory_engine) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("source_code", "external_id", "payload"),
+    [
+        (
+            "cisa_kev",
+            "CVE-2026-20513",
+            {"cveID": "CVE-2026-20513"},
+        ),
+        (
+            "nginx_security",
+            "CORE:CORE-20514",
+            {"attributes": {"core": "CORE-20514", "cve": "CVE-2026-20514"}},
+        ),
+    ],
+)
+def test_non_nvd_sources_never_call_nvd_extractor_or_persistence(
+    inventory_engine, monkeypatch, source_code, external_id, payload
+):
+    set_source_enabled(inventory_engine, source_code, True)
+    calls = []
+    monkeypatch.setattr(
+        NvdCpeExtractor,
+        "extract",
+        lambda self, payload: calls.append("extract"),
+    )
+    monkeypatch.setattr(
+        AffectedProductPersistenceService,
+        "persist",
+        lambda self, *args, **kwargs: calls.append("persist"),
+    )
+
+    result = _run_page(
+        inventory_engine,
+        source_code,
+        [RawSourceRecord(external_id, payload)],
+    )
+
+    assert result.status == "succeeded"
+    assert calls == []
+    assert _affected_product_rows(inventory_engine) == ([], [])
+
+
+def test_reprocessing_nvd_revision_reuses_extraction_and_claim(inventory_engine):
+    set_source_enabled(inventory_engine, "nvd", True)
+    cve_id = "CVE-2026-20515"
+    record = RawSourceRecord(cve_id, _nvd_payload(cve_id, [_cpe_match()]))
+
+    first = _run_page(inventory_engine, "nvd", [record])
+    second = _run_page(inventory_engine, "nvd", [record])
+
+    assert first.status == second.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == len(claims) == 1
+    assert extractions[0]["claims_count"] == 1
+    assert claims[0]["product"] == "widget"

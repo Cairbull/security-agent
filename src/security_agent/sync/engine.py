@@ -21,7 +21,13 @@ from security_agent.collectors.errors import (
     CollectorResponseError,
     CollectorTimeoutError,
 )
-from security_agent.sources.models import Source, SourceRun, SourceSyncState, SyncPageError
+from security_agent.sources.models import (
+    Source,
+    SourceRecordRevision,
+    SourceRun,
+    SourceSyncState,
+    SyncPageError,
+)
 from security_agent.sources.record_store import (
     SaveRevisionResult,
     SourceRecordValidationError,
@@ -58,8 +64,14 @@ from security_agent.sync.lease import (
 )
 from security_agent.vulnerability.correlation import (
     CorrelationIntegrityError,
+    CorrelationResult,
     CorrelationService,
 )
+from security_agent.vulnerability.affected_product_persistence import (
+    AffectedProductPersistenceError,
+    AffectedProductPersistenceService,
+)
+from security_agent.vulnerability.nvd_cpe import NvdCpeExtractionError, NvdCpeExtractor
 from security_agent.vulnerability.resolver import ResolutionStatus
 
 
@@ -86,6 +98,8 @@ _COLLECTOR_ERROR_CODES = (
     (CollectorCursorError, "COLLECTOR_CURSOR_ERROR"),
 )
 _NVD_CVE_ID_PATTERN = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}\Z")
+_NVD_CPE_EXTRACTOR_CODE = "nvd-cpe"
+_NVD_CPE_EXTRACTOR_VERSION = "1"
 logger = logging.getLogger(__name__)
 
 
@@ -124,7 +138,12 @@ def _persist_page(
     records_created = 0
     records_updated = 0
     correlation_skips: list[tuple[str, tuple[str, ...], int, int]] = []
+    extraction_diagnostics: list[tuple[int, int, str, str]] = []
     correlation_service = CorrelationService()
+    nvd_cpe_extractor = NvdCpeExtractor() if source_code == "nvd" else None
+    affected_product_persistence = (
+        AffectedProductPersistenceService() if source_code == "nvd" else None
+    )
     source_enabled = True
     run_finished = False
     terminal_finalized = False
@@ -282,6 +301,52 @@ def _persist_page(
                             result.revision_id,
                         )
                     )
+                if source_code == "nvd" and resolution.status is ResolutionStatus.RESOLVED:
+                    vulnerability_id = _nvd_vulnerability_id(
+                        correlation_result,
+                        external_record_id=record.external_record_id,
+                        source_code=source_code,
+                        source_run_id=source_run_id,
+                    )
+                    try:
+                        saved_payload = _load_saved_nvd_payload(
+                            connection,
+                            source_record_id=result.source_record_id,
+                            source_record_revision_id=result.revision_id,
+                        )
+                        if nvd_cpe_extractor is None or affected_product_persistence is None:
+                            raise SyncStateConsistencyError(
+                                "NVD extraction services are not initialized."
+                            )
+                        extraction_result = nvd_cpe_extractor.extract(saved_payload)
+                    except NvdCpeExtractionError as error:
+                        raise SyncExecutionError(
+                            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
+                        ) from error
+
+                    extraction_diagnostics.extend(
+                        (
+                            result.source_record_id,
+                            result.revision_id,
+                            diagnostic.code,
+                            diagnostic.source_locator,
+                        )
+                        for diagnostic in extraction_result.diagnostics
+                    )
+                    try:
+                        affected_product_persistence.persist(
+                            connection,
+                            source_record_id=result.source_record_id,
+                            source_record_revision_id=result.revision_id,
+                            vulnerability_id=vulnerability_id,
+                            extractor_code=_NVD_CPE_EXTRACTOR_CODE,
+                            extractor_version=_NVD_CPE_EXTRACTOR_VERSION,
+                            claims=extraction_result.claims,
+                        )
+                    except AffectedProductPersistenceError as error:
+                        raise SyncExecutionError(
+                            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
+                        ) from error
                 records_processed += 1
                 if result.identity_created:
                     records_created += 1
@@ -557,6 +622,7 @@ def _persist_page(
         raise SyncExecutionError(source_code, source_run_id, "DATABASE_ERROR") from error
 
     _log_correlation_skips(source_code, correlation_skips)
+    _log_extraction_diagnostics(source_code, extraction_diagnostics)
 
     return _PagePersistenceResult(
         records_received=records_received,
@@ -598,6 +664,94 @@ def _log_correlation_skips(
         except Exception:
             # A logging handler failure must not undo a committed page.
             continue
+
+
+def _log_extraction_diagnostics(
+    source_code: str,
+    diagnostics: list[tuple[int, int, str, str]],
+) -> None:
+    """Log safe, aggregated extractor diagnostics after the page commits."""
+    grouped: dict[str, list[tuple[int, int, str]]] = {}
+    for source_record_id, revision_id, code, locator in diagnostics:
+        grouped.setdefault(code, []).append((source_record_id, revision_id, locator))
+
+    for code, evidence in grouped.items():
+        try:
+            level = (
+                logging.INFO
+                if code in {"configurations_missing", "configurations_empty"}
+                else logging.WARNING
+            )
+            logger.log(
+                level,
+                "NVD CPE extraction diagnostic source_code=%s diagnostic_code=%s "
+                "count=%d evidence=%s",
+                source_code,
+                code,
+                len(evidence),
+                tuple(
+                    {
+                        "source_record_id": source_record_id,
+                        "revision_id": revision_id,
+                        "locator": locator or None,
+                    }
+                    for source_record_id, revision_id, locator in evidence
+                ),
+            )
+        except Exception:
+            # Logging is best-effort and must not undo an already committed page.
+            continue
+
+
+def _nvd_vulnerability_id(
+    correlation_result: CorrelationResult,
+    *,
+    external_record_id: str,
+    source_code: str,
+    source_run_id: int,
+) -> int:
+    resolution = correlation_result.resolution
+    identifiers = resolution.identifiers
+    processed = correlation_result.identifiers_processed
+    if len(identifiers) != 1 or len(processed) != 1:
+        raise SyncExecutionError(
+            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
+        )
+
+    resolved_identifier = identifiers[0]
+    correlated_identifier = processed[0]
+    if (
+        correlated_identifier.identifier != resolved_identifier
+        or resolved_identifier.namespace != "cve"
+        or resolved_identifier.value != external_record_id
+    ):
+        raise SyncExecutionError(
+            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
+        )
+    return correlated_identifier.vulnerability_id
+
+
+def _load_saved_nvd_payload(
+    connection: Connection,
+    *,
+    source_record_id: int,
+    source_record_revision_id: int,
+) -> dict:
+    revision = SourceRecordRevision.__table__
+    payload_json = connection.execute(
+        select(revision.c.payload_json)
+        .where(revision.c.id == source_record_revision_id)
+        .where(revision.c.source_record_id == source_record_id)
+    ).scalar_one_or_none()
+    if payload_json is None:
+        raise NvdCpeExtractionError("source_record_revision_not_found", "")
+    try:
+        payload = json.loads(payload_json)
+    except (json.JSONDecodeError, TypeError, RecursionError) as error:
+        raise NvdCpeExtractionError("saved_payload_json_invalid", "") from error
+    if not isinstance(payload, dict):
+        raise NvdCpeExtractionError("saved_payload_not_object", "")
+    return payload
 
 
 def _catchup_upper_bound(value: datetime, created_at: datetime) -> datetime:
