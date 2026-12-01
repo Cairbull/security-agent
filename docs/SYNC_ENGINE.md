@@ -16,7 +16,7 @@
 | Source Record Storage | Хранит идентичность исходной записи, канонизацию, hash, ревизии и проверку размера. |
 | Notification Service | Независимо доставляет уведомления. Сбой канала, включая Telegram, не меняет результат синхронизации. |
 
-Первый Session Lifecycle и специализированный Collector реализуются только для NVD. Общие реестры, SourceRun, lease и Storage остаются пригодными для остальных зарегистрированных источников. Сетевые вызовы выполняются вне транзакций БД. Для NVD HTTP timeout не должен превышать 30 секунд. Lease длится 5 минут и продлевается после каждой успешно сохранённой страницы.
+Session Lifecycle и специализированный Collector поддерживают NVD; общий Sync Engine также выполняет full snapshot для CISA KEV и NGINX Security. Для NVD, CISA KEV и NGINX предусмотрены source-specific correlation и Affected Products extraction там, где подтверждён CVE. Сетевые вызовы выполняются вне транзакций БД. Для NVD HTTP timeout не должен превышать 30 секунд. Lease длится 5 минут и продлевается после каждой успешно сохранённой страницы.
 
 ## 2. Конфигурация и контракты
 
@@ -185,7 +185,7 @@ Engine в короткой транзакции SQLite `BEGIN IMMEDIATE`:
 
 ### 7.4. Транзакции и bounded runs
 
-HTTP выполняется вне транзакции. Перед Fetch и перед сохранением Engine проверяет enabled, lease и fencing. В одной транзакции сохраняются записи страницы, cursor/checkpoint страницы, счётчики SourceRun и продление lease.
+HTTP выполняется вне транзакции. Перед Fetch и перед сохранением Engine проверяет enabled, lease и fencing. В одной транзакции сохраняются записи страницы, correlation, результаты Affected Products extraction/persistence, cursor/checkpoint страницы, счётчики SourceRun и продление lease.
 
 Финальная страница полной сессии, её записи, очистка cursor/session, продвижение соответствующего watermark/checkpoint, успешное завершение SourceRun/SourceSyncState и освобождение lease фиксируются атомарно.
 
@@ -231,13 +231,13 @@ JSON сериализуется компактно, без пробелов и �
 
 Первая ошибка планирует повтор через 15 минут. Вторая ошибка той же страницы переводит NVD в `needs_review`. Счётчик не сбрасывается при обычном завершении SourceRun.
 
-Текущие `SyncContext` и `ActiveSyncSession` не определяют хранение page error counters. Будущая реализация должна хранить счётчик по `page_error_key` в состоянии сессии либо в другой явно выбранной структуре, переживающей SourceRun. Если выбранное хранение требует дополнительного поля/структуры в `active_sync_session`, это потребует изменения будущего контракта/сериализуемого состояния; решение о миграции здесь не принимается.
+Модель и миграция `0007_scheduler_state` задают `SyncPageError` для идентификации проблемной страницы и хранения retry metadata; `0008_source_run_diagnostic_context` добавляет безопасный diagnostic context к SourceRun. Полный lifecycle накопления page-error counters и операторского recovery остаётся отдельной незавершённой частью.
 
 `needs_review` хранится в SourceSyncState и блокирует создание новых NVD-сессий; другие источники продолжают работать. Выход из `needs_review` требует явного подтверждения оператора через recovery CLI. Для него доступны подтверждённые оператором resume существующей сессии или controlled reset с созданием новой сессии. Политика не предполагает автоматического сброса счётчика.
 
 ### 9.3. Контролируемые ошибки и уведомления
 
-Текущие классы Collector ошибок отображаются в контролируемые коды: `COLLECTOR_NETWORK_ERROR`, `COLLECTOR_TIMEOUT_ERROR`, `COLLECTOR_RATE_LIMIT_ERROR`, `COLLECTOR_RESPONSE_ERROR`, `COLLECTOR_PARSING_ERROR`, `COLLECTOR_CURSOR_ERROR`. Некорректный DTO — `INVALID_COLLECTOR_PAGE`, некорректный payload — `SOURCE_RECORD_INVALID`, БД — `DATABASE_ERROR`, цикл — `CURSOR_CYCLE`; неизвестное исключение — `SYNC_INTERNAL_ERROR`.
+Текущие классы Collector ошибок отображаются в контролируемые коды: `COLLECTOR_NETWORK_ERROR`, `COLLECTOR_TIMEOUT_ERROR`, `COLLECTOR_RATE_LIMIT_ERROR`, `COLLECTOR_RESPONSE_ERROR`, `COLLECTOR_PARSING_ERROR`, `COLLECTOR_CURSOR_ERROR`. Некорректный DTO — `INVALID_COLLECTOR_PAGE`, некорректный payload — `SOURCE_RECORD_INVALID`. Ошибки извлечения или сохранения Affected Products получают source-specific коды `NVD_EXTRACTION_ERROR`, `NGINX_EXTRACTION_ERROR` и `CISA_EXTRACTION_ERROR`; SQLAlchemy ошибки классифицируются как `DATABASE_ERROR`. Цикл cursor — `CURSOR_CYCLE`; неизвестное исключение — `SYNC_INTERNAL_ERROR`.
 
 Notification Service отделён от SyncEngine. Временные ошибки группируются с cooldown; ошибки парсинга и сохранения вызывают уведомление; критические ошибки целостности и checkpoint уведомляются немедленно. Недоступность Telegram или другого транспорта не меняет итог синхронизации и не должна терять состояние её checkpoint.
 
@@ -247,9 +247,9 @@ Notification Service отделён от SyncEngine. Временные ошиб
 
 Миграция 0006 оставляет новые поля существующих источников пустыми и не меняет cursor автоматически, не пересчитывает `last_success_at` и не утверждает полноту прежних сборов. Перед использованием нового NVD session lifecycle старый cursor без валидной сессии требует explicit recovery; автоматический reset запрещён.
 
-`SourceRun.status` остаётся `running`, `succeeded` или `failed`; отдельный статус `partial` и отдельная SyncSession таблица не добавляются. Текущая модель ограничивает `SourceSyncState.status` значениями `never_run`, `running`, `succeeded`, `failed`; для утверждённого `needs_review` потребуется согласованное изменение модели и отдельная schema migration после 0006. Изменение модели без обновления CHECK constraint не обеспечивает рабочий статус.
+`SourceRun.status` остаётся `running`, `succeeded` или `failed`; отдельный статус `partial` и отдельная SyncSession таблица не добавляются. `SourceSyncState.status` ограничен значениями `never_run`, `running`, `succeeded`, `failed`; `needs_review` хранится отдельным boolean-флагом состояния.
 
-Текущая модель не задаёт хранение page error counters или window `totalResults` baseline/флага reconciliation. Если будущая реализация не сможет хранить их в расширенном состоянии активной сессии и потребует отдельного поля/структуры БД, схема потребует отдельного согласованного изменения. Эта спецификация не проектирует такую миграцию. Не следует менять Source Record Storage только ради watermark/session lifecycle.
+Схема `SyncPageError` введена migration `0007_scheduler_state`; migration `0008_source_run_diagnostic_context` добавляет диагностический контекст к SourceRun. Полный lifecycle page-error counters и recovery не реализован. NVD `totalResults` baseline и reconciliation window flag не сохраняются: Collector перечитывает `totalResults` в каждом ответе, а полнота offset pagination ограничена описанным выше поведением. Source Record Storage для этого не менялся.
 
 ## 11. Открытые вопросы
 
@@ -264,12 +264,12 @@ Notification Service отделён от SyncEngine. Временные ошиб
 
 ## 12. Текущая реализация и границы целевой архитектуры
 
-В текущем дереве есть SourceRun, SourceSyncState, SQLite lease/fencing, транзакционное сохранение страниц и cursor, `SyncContext` DTO, versioned `ActiveSyncSession` JSON codec, `SyncPolicy`, Clock/Sleeper, SyncScheduler, `SqliteSchedulerRepository`, `run_scheduled_sync()` и `SyncStaleDecisionError`. Миграции 0006 и 0007 подготовлены в рабочем дереве; наличие файлов не означает, что они применены к каждой базе.
+В текущем дереве есть SourceRun, SourceSyncState, SQLite lease/fencing, транзакционное сохранение страниц и cursor, `SyncContext` DTO, versioned `ActiveSyncSession` JSON codec, `SyncPolicy`, Clock/Sleeper, SyncScheduler, `SqliteSchedulerRepository`, `run_scheduled_sync()` и `SyncStaleDecisionError`. Миграции 0006–0008 добавляют session/checkpoint и диагностику ошибок страниц; наличие миграций не означает, что они применены к каждой базе.
 
 Для scheduled `run_source_sync` создание новой ActiveSyncSession и восстановление существующей выполняются при захвате lease. Проверка решения, создание SourceRun, lease и сохранение нового session plan атомарны; новый план сохраняется до Fetch. Initial History использует постоянную нижнюю границу `1999-01-01T00:00:00Z`. При resume Engine проверяет JSON/version и session ID, сохраняет границы плана и cursor; cursor без сессии приводит к fail closed. Перед каждым scheduled Fetch Engine повторно проверяет lease/fencing, enabled, `needs_review`, сохранённый план и ожидаемый cursor в fenced-транзакции и формирует SyncContext из прочитанного плана. Прямой legacy-вызов `run_source_sync` без ScheduleDecision сохраняет прежнее поведение без создания SyncSession и вызывает Collector только с cursor. `SyncResult.session_pending` отражает наличие незавершённой логической сессии независимо от `more_pages`, который относится к текущему окну.
 
-Session Lifecycle для Initial Sync реализован: Engine сохраняет и возобновляет план, проходит окна Initial History, атомарно переводит последнюю страницу History в Initial Catch-up и при последней странице Catch-up атомарно сохраняет записи и счётчики, продвигает `data_watermark`, обновляет `last_initial_completed_at` и `last_success_at`, очищает сессию и cursor, завершает SourceRun и освобождает lease. После этой terminal-транзакции `session_pending=False`; bounded остановка до неё сохраняет сессию для resume. Создание/возобновление сессий Incremental и Reconciliation, их окна и контекст поддерживаются, но terminal finalization и продвижение соответствующих mode-specific checkpoints для этих режимов не входят в реализованный lifecycle.
+Session Lifecycle реализован для Initial, Incremental и Reconciliation. Terminal finalization incremental session атомарно продвигает `data_watermark` и `last_incremental_completed_at`; reconciliation finalization обновляет `last_reconciliation_upper_bound` и `last_reconciliation_completed_at`, не меняя основной watermark. Terminal-транзакция сохраняет финальную страницу, очищает сессию и cursor, завершает SourceRun/SourceSyncState и освобождает lease. После неё `session_pending=False`; bounded остановка до неё сохраняет сессию и checkpoint продолжения для resume.
 
-Ограничения текущей фазы: deadline проверяется после возврата из Fetch и после сохранения страницы; если после сохранения остаются страницы, SourceRun завершается с сохранённым cursor до следующего Fetch. Deadline не может прервать уже выполняющийся блокирующий `Collector.fetch_page()`. Recovery CLI, lifecycle parsing-счётчика и передача NVD `totalResults` между Fetch и Notification Service ещё не реализованы; `SyncContext` и `ActiveSyncSession` не хранят `totalResults` и parsing-счётчики.
+Ограничения текущей фазы: deadline проверяется после возврата из Fetch и после сохранения страницы; если после сохранения остаются страницы, SourceRun завершается с сохранённым cursor до следующего Fetch. Deadline не может прервать уже выполняющийся блокирующий `Collector.fetch_page()`. Recovery CLI и полный lifecycle parsing-счётчика ещё не реализованы; передача NVD `totalResults` между Fetch и Notification Service также отсутствует. `SyncContext` и `ActiveSyncSession` не хранят `totalResults`.
 
 Этот документ описывает утверждённое целевое поведение и отдельно отмечает реализованные компоненты; само наличие целевого контракта не означает, что он уже доступен в runtime.

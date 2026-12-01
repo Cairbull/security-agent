@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import pytest
@@ -21,10 +22,9 @@ from security_agent.vulnerability.models import (
     VulnerabilityIdentifier,
     VulnerabilitySourceRecord,
 )
-from security_agent.vulnerability.nvd_cpe import (
+from security_agent.vulnerability.affected_product_drafts import (
+    AffectedProductClaimDraft,
     ClaimParserStatus,
-    LogicalContext,
-    NvdCpeClaimDraft,
 )
 
 
@@ -33,6 +33,9 @@ class Evidence:
     source_record_id: int
     revision_id: int
     vulnerability_id: int
+
+
+_CONTEXT_UNSET = object()
 
 
 def _new_vulnerability(engine) -> int:
@@ -105,34 +108,33 @@ def _evidence(engine, external_record_id: str = "nvd-entry") -> Evidence:
 def _draft(
     locator: str = "/configurations/0/nodes/0/cpeMatch/0",
     status: ClaimParserStatus = ClaimParserStatus.PARSED,
-) -> NvdCpeClaimDraft:
-    return NvdCpeClaimDraft(
+    *,
+    fixed_versions=("2.1", "2.2"),
+    configuration_context=_CONTEXT_UNSET,
+) -> AffectedProductClaimDraft:
+    if configuration_context is _CONTEXT_UNSET:
+        configuration_context = {
+            "source": "test",
+            "configuration_index": 0,
+            "operators": ["OR", "AND"],
+        }
+    return AffectedProductClaimDraft(
         vendor="ExampleVendor",
         product="ExampleProduct",
         vulnerable=False,
         cpe_2_3="cpe:2.3:a:ExampleVendor:ExampleProduct:1.2:*:*:en:*:*:*:*",
+        ecosystem="pypi",
+        package_identifier="example-package",
         version_scheme="cpe-2.3",
         version_expression="1.2",
         lower_version="1.0",
         lower_inclusive=True,
         upper_version="2.0",
         upper_inclusive=False,
+        fixed_versions=fixed_versions,
         parser_status=status,
         source_locator=locator,
-        logical_context=LogicalContext(
-            configuration_index=0,
-            configuration_operator="OR",
-            configuration_operator_present=True,
-            configuration_negate=False,
-            configuration_negate_present=True,
-            node_index=0,
-            node_operator="AND",
-            node_negate=None,
-            node_negate_present=False,
-            cpe_match_index=0,
-            match_criteria_id="01234567-89ab-cdef-0123-456789abcdef",
-            match_criteria_id_present=True,
-        ),
+        configuration_context=configuration_context,
     )
 
 
@@ -186,12 +188,124 @@ def test_persist_maps_claim_draft_and_all_parser_statuses(inventory_engine, stat
     assert claim["lower_inclusive"] is True
     assert claim["upper_version"] == "2.0"
     assert claim["upper_inclusive"] is False
-    assert claim["ecosystem"] is None
-    assert claim["package_identifier"] is None
-    assert claim["fixed_versions"] is None
+    assert claim["ecosystem"] == "pypi"
+    assert claim["package_identifier"] == "example-package"
+    assert claim["fixed_versions"] == ["2.1", "2.2"]
     assert claim["parser_status"] == status.value
     assert claim["source_locator"] == _draft().source_locator
-    assert claim["configuration_context"] == _draft().logical_context.to_json_dict()
+    assert claim["configuration_context"] == {
+        "source": "test",
+        "configuration_index": 0,
+        "operators": ["OR", "AND"],
+    }
+
+
+def test_draft_detaches_and_deeply_freezes_configuration_context():
+    original = {"nested": {"items": [{"enabled": True}]}}
+    draft = _draft(configuration_context=original)
+
+    original["nested"]["items"][0]["enabled"] = False
+    original["nested"]["items"].append("later")
+    original["added"] = "later"
+
+    assert draft.configuration_context["nested"]["items"][0]["enabled"] is True
+    assert len(draft.configuration_context["nested"]["items"]) == 1
+    assert "added" not in draft.configuration_context
+    with pytest.raises(TypeError):
+        draft.configuration_context["nested"]["new"] = "value"
+    with pytest.raises(TypeError):
+        draft.configuration_context["nested"]["items"][0]["enabled"] = False
+    with pytest.raises(AttributeError):
+        draft.configuration_context["nested"]["items"].append("blocked")
+
+
+def test_draft_fixed_versions_is_tuple_detached_from_input_list():
+    original = ["2.1", "2.2"]
+    draft = _draft(fixed_versions=original)
+
+    original[0] = "changed"
+    original.append("later")
+
+    assert isinstance(draft.fixed_versions, tuple)
+    assert draft.fixed_versions == ("2.1", "2.2")
+
+
+def test_draft_accepts_another_drafts_frozen_configuration_context():
+    first = _draft(configuration_context={"items": [{"name": "first"}]})
+
+    second = _draft(configuration_context=first.configuration_context)
+
+    assert second.configuration_context == first.configuration_context
+    assert second.configuration_context is not first.configuration_context
+
+
+def test_draft_accepts_mapping_proxy_and_detaches_its_nested_values():
+    source = {"items": [{"name": "before"}]}
+    context = MappingProxyType(source)
+    draft = _draft(configuration_context=context)
+
+    source["items"][0]["name"] = "after"
+    source["items"].append({"name": "later"})
+
+    assert draft.configuration_context["items"][0]["name"] == "before"
+    assert len(draft.configuration_context["items"]) == 1
+
+
+def test_draft_accepts_tuple_as_json_array_and_copies_it():
+    original = ({"values": [1, 2]}, {"value": True})
+    draft = _draft(configuration_context=original)
+
+    original[0]["values"].append(3)
+
+    assert isinstance(draft.configuration_context, tuple)
+    assert draft.configuration_context is not original
+    assert draft.configuration_context == (
+        {"values": (1, 2)},
+        {"value": True},
+    )
+
+
+@pytest.mark.parametrize("context", [None, {}, []])
+def test_persist_preserves_none_and_empty_contexts(inventory_engine, context):
+    evidence = _evidence(inventory_engine)
+    result = _persist(
+        inventory_engine,
+        evidence,
+        [_draft(configuration_context=context)],
+    )
+
+    with inventory_engine.connect() as connection:
+        saved_context = connection.execute(
+            select(AffectedProductClaim.configuration_context).where(
+                AffectedProductClaim.extraction_id == result.extraction_id
+            )
+        ).scalar_one()
+
+    assert saved_context == context
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"value": object()},
+        {1: "non-string key"},
+        {"value": {"unsupported"}},
+        {"value": float("nan")},
+        {"value": float("inf")},
+        {"value": float("-inf")},
+    ],
+)
+def test_draft_rejects_unsupported_json_context(context):
+    with pytest.raises(TypeError):
+        _draft(configuration_context=context)
+
+
+def test_draft_rejects_cyclic_json_context():
+    context = {}
+    context["self"] = context
+
+    with pytest.raises(TypeError, match="must not contain cycles"):
+        _draft(configuration_context=context)
 
 
 def test_persist_accepts_empty_result(inventory_engine):

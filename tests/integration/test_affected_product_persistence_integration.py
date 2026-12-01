@@ -15,11 +15,11 @@ from security_agent.vulnerability.models import (
     VulnerabilityIdentifier,
     VulnerabilitySourceRecord,
 )
-from security_agent.vulnerability.nvd_cpe import (
+from security_agent.vulnerability.affected_product_drafts import (
+    AffectedProductClaimDraft,
     ClaimParserStatus,
-    LogicalContext,
-    NvdCpeClaimDraft,
 )
+from security_agent.vulnerability.nvd_cpe import NvdCpeExtractor
 
 
 def _seed(engine, external_record_id="nvd-persistence", *, vulnerability_id=None):
@@ -75,33 +75,26 @@ def _seed(engine, external_record_id="nvd-persistence", *, vulnerability_id=None
 
 
 def _draft(locator="/configurations/0/nodes/0/cpeMatch/0"):
-    return NvdCpeClaimDraft(
+    return AffectedProductClaimDraft(
         vendor="vendor",
         product="product",
         vulnerable=True,
         cpe_2_3="cpe:2.3:a:vendor:product:1:*:*:en:*:*:*:*",
+        ecosystem="npm",
+        package_identifier="@example/product",
         version_scheme="cpe-2.3",
         version_expression="1",
         lower_version=None,
         lower_inclusive=None,
         upper_version="3",
         upper_inclusive=False,
+        fixed_versions=("3.1", "3.2"),
         parser_status=ClaimParserStatus.INCOMPLETE,
         source_locator=locator,
-        logical_context=LogicalContext(
-            configuration_index=0,
-            configuration_operator="OR",
-            configuration_operator_present=True,
-            configuration_negate=None,
-            configuration_negate_present=False,
-            node_index=0,
-            node_operator="OR",
-            node_negate=None,
-            node_negate_present=False,
-            cpe_match_index=0,
-            match_criteria_id=None,
-            match_criteria_id_present=False,
-        ),
+        configuration_context={
+            "source": "integration-test",
+            "context": [{"operator": "AND", "values": ["first", "second"]}],
+        },
     )
 
 
@@ -146,7 +139,64 @@ def test_integration_creates_extraction_and_claim_from_migrated_schema(
     assert claim["source_record_id"] == evidence[0]
     assert claim["source_record_revision_id"] == evidence[1]
     assert claim["parser_status"] == "incomplete"
-    assert claim["configuration_context"] == _draft().logical_context.to_json_dict()
+    assert claim["ecosystem"] == "npm"
+    assert claim["package_identifier"] == "@example/product"
+    assert claim["fixed_versions"] == ["3.1", "3.2"]
+    assert claim["configuration_context"] == {
+        "source": "integration-test",
+        "context": [{"operator": "AND", "values": ["first", "second"]}],
+    }
+
+
+def test_integration_preserves_nvd_configuration_context_shape(inventory_engine):
+    evidence = _seed(inventory_engine)
+    payload = {
+        "configurations": [
+            {
+                "operator": "AND",
+                "negate": False,
+                "nodes": [
+                    {
+                        "operator": "OR",
+                        "negate": True,
+                        "cpeMatch": [
+                            {
+                                "vulnerable": True,
+                                "criteria": "cpe:2.3:a:vendor:product:1:*:*:en:*:*:*:*",
+                                "matchCriteriaId": "01234567-89ab-cdef-0123-456789abcdef",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    draft = NvdCpeExtractor().extract(payload).claims[0]
+    expected_context = {
+        "configuration_index": 0,
+        "node_index": 0,
+        "node_operator": "OR",
+        "cpe_match_index": 0,
+        "configuration_operator": "AND",
+        "configuration_negate": False,
+        "node_negate": True,
+        "match_criteria_id": "01234567-89ab-cdef-0123-456789abcdef",
+    }
+
+    with inventory_engine.connect() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        result = _persist(connection, evidence, [draft])
+        connection.commit()
+
+    with inventory_engine.connect() as connection:
+        saved_context = connection.execute(
+            select(AffectedProductClaim.configuration_context).where(
+                AffectedProductClaim.extraction_id == result.extraction_id
+            )
+        ).scalar_one()
+
+    assert draft.configuration_context == expected_context
+    assert saved_context == expected_context
 
 
 def test_integration_repeat_does_not_create_duplicate_rows(inventory_engine):

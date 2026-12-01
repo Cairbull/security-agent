@@ -16,9 +16,14 @@ from security_agent.sources.store import set_source_enabled
 from security_agent.sync import SyncExecutionError
 from security_agent.sync.engine import run_source_sync
 from security_agent.vulnerability.affected_product_persistence import (
+    AffectedProductExtractionConflictError,
     AffectedProductPersistenceService,
 )
 from security_agent.vulnerability.correlation import CorrelationService
+from security_agent.vulnerability.cisa_kev_affected_products import (
+    CisaKevAffectedProductExtractionError,
+    CisaKevAffectedProductExtractor,
+)
 from security_agent.vulnerability.models import (
     AffectedProductClaim,
     AffectedProductExtraction,
@@ -27,6 +32,10 @@ from security_agent.vulnerability.models import (
     VulnerabilitySourceRecord,
 )
 from security_agent.vulnerability.nvd_cpe import NvdCpeExtractor
+from security_agent.vulnerability.nginx_affected_products import (
+    NginxAffectedProductExtractionError,
+    NginxAffectedProductExtractor,
+)
 
 
 class _OnePageCollector:
@@ -481,6 +490,28 @@ def _nvd_payload(cve_id, matches=None, *, configurations_present=True):
     return payload
 
 
+def _nginx_payload(cve_id, *, good=None, vulnerable=None, **attributes):
+    source_attributes = {"cve": cve_id, **attributes}
+    if good is not None:
+        source_attributes["good"] = good
+    if vulnerable is not None:
+        source_attributes["vulnerable"] = vulnerable
+    return {
+        "name": "Example NGINX advisory",
+        "attributes": source_attributes,
+        "patches": [],
+    }
+
+
+def _cisa_kev_payload(cve_id, *, vendor="Example Vendor", product="Example Product", **extra):
+    return {
+        "cveID": cve_id,
+        "vendorProject": vendor,
+        "product": product,
+        **extra,
+    }
+
+
 def _affected_product_rows(engine):
     with engine.connect() as connection:
         extractions = connection.execute(
@@ -538,6 +569,418 @@ def test_nvd_persists_claims_from_the_saved_revision_payload(
         ).scalar_one()
     assert '"configurations":[{"operator":"OR"' in stored_payload
     assert "saved-widget" in stored_payload
+
+
+def test_nginx_persists_claims_from_the_saved_revision_and_exact_cve_evidence(
+    inventory_engine, monkeypatch
+):
+    set_source_enabled(inventory_engine, "nginx_security", True)
+    cve_id = "CVE-2026-20601"
+    collector_payload = _nginx_payload(
+        cve_id,
+        good=" 1.31.10+, 1.30.8+ ",
+        vulnerable="1.21.4-1.31.9",
+    )
+    correlate = CorrelationService.correlate
+
+    def mutate_collector_payload_after_revision_is_saved(
+        self, connection, *, source_record_id, source_record_revision_id
+    ):
+        result = correlate(
+            self,
+            connection,
+            source_record_id=source_record_id,
+            source_record_revision_id=source_record_revision_id,
+        )
+        collector_payload["attributes"]["good"] = "tampered after save"
+        return result
+
+    monkeypatch.setattr(
+        CorrelationService,
+        "correlate",
+        mutate_collector_payload_after_revision_is_saved,
+    )
+    result = _run_page(
+        inventory_engine,
+        "nginx_security",
+        [RawSourceRecord(cve_id, collector_payload)],
+    )
+
+    assert result.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == 1
+    assert extractions[0]["extractor_code"] == "nginx-affected-products"
+    assert extractions[0]["extractor_version"] == "1"
+    assert extractions[0]["status"] == "completed"
+    assert extractions[0]["claims_count"] == 2
+    assert [claim["source_locator"] for claim in claims] == [
+        "/attributes/vulnerable",
+        "/attributes/good",
+    ]
+    assert [claim["version_expression"] for claim in claims] == [
+        "1.21.4-1.31.9",
+        " 1.31.10+, 1.30.8+ ",
+    ]
+    assert all(claim["parser_status"] == "unsupported" for claim in claims)
+    assert all(claim["vulnerable"] is None for claim in claims)
+    assert len({claim["vulnerability_id"] for claim in claims}) == 1
+    assert all(
+        claim["source_record_id"] == extractions[0]["source_record_id"]
+        and claim["source_record_revision_id"]
+        == extractions[0]["source_record_revision_id"]
+        and claim["extraction_id"] == extractions[0]["id"]
+        for claim in claims
+    )
+    with inventory_engine.connect() as connection:
+        evidence = connection.execute(
+            select(VulnerabilitySourceRecord.__table__.c.vulnerability_id)
+            .where(
+                VulnerabilitySourceRecord.source_record_revision_id
+                == extractions[0]["source_record_revision_id"]
+            )
+        ).scalar_one()
+        stored_payload = connection.execute(
+            select(SourceRecordRevision.payload_json).where(
+                SourceRecordRevision.id
+                == extractions[0]["source_record_revision_id"]
+            )
+        ).scalar_one()
+    assert {claim["vulnerability_id"] for claim in claims} == {evidence}
+    assert "tampered after save" not in stored_payload
+    assert " 1.31.10+, 1.30.8+ " in stored_payload
+
+
+def test_nginx_empty_extraction_persists_completed_zero_claim_marker(inventory_engine):
+    set_source_enabled(inventory_engine, "nginx_security", True)
+    cve_id = "CVE-2026-20602"
+
+    result = _run_page(
+        inventory_engine,
+        "nginx_security",
+        [RawSourceRecord(cve_id, _nginx_payload(cve_id))],
+    )
+
+    assert result.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == 1
+    assert extractions[0]["status"] == "completed"
+    assert extractions[0]["claims_count"] == 0
+    assert claims == []
+
+
+def test_nginx_reprocessing_reuses_extraction_and_claims(inventory_engine):
+    set_source_enabled(inventory_engine, "nginx_security", True)
+    cve_id = "CVE-2026-20603"
+    record = RawSourceRecord(
+        cve_id,
+        _nginx_payload(cve_id, vulnerable="1.0 - 2.0"),
+    )
+
+    first = _run_page(inventory_engine, "nginx_security", [record])
+    second = _run_page(inventory_engine, "nginx_security", [record])
+
+    assert first.status == second.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == len(claims) == 1
+    assert extractions[0]["claims_count"] == 1
+    assert claims[0]["source_locator"] == "/attributes/vulnerable"
+
+
+def test_nginx_extractor_error_rolls_back_page_and_uses_nginx_error_code(
+    inventory_engine, monkeypatch
+):
+    set_source_enabled(inventory_engine, "nginx_security", True)
+    monkeypatch.setattr(
+        NginxAffectedProductExtractor,
+        "extract",
+        lambda self, payload: (_ for _ in ()).throw(
+            NginxAffectedProductExtractionError(
+                "nginx_attributes_not_object", "/attributes"
+            )
+        ),
+    )
+    cve_id = "CVE-2026-20604"
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "nginx_security",
+            [RawSourceRecord(cve_id, _nginx_payload(cve_id, good="1.2+"))],
+        )
+
+    assert error.value.error_code == "NGINX_EXTRACTION_ERROR"
+    assert _counts(inventory_engine, "nginx_security") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+    source_id = _source_id(inventory_engine, "nginx_security")
+    assert _latest_run(inventory_engine, source_id)[-1] == "NGINX_EXTRACTION_ERROR"
+    with inventory_engine.connect() as connection:
+        assert connection.execute(
+            select(SourceSyncState.cursor).where(SourceSyncState.source_id == source_id)
+        ).scalar_one() is None
+
+
+def test_nginx_persistence_domain_error_rolls_back_page_and_uses_nginx_error_code(
+    inventory_engine, monkeypatch
+):
+    set_source_enabled(inventory_engine, "nginx_security", True)
+    monkeypatch.setattr(
+        AffectedProductPersistenceService,
+        "persist",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AffectedProductExtractionConflictError("injected persistence conflict")
+        ),
+    )
+    cve_id = "CVE-2026-20605"
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "nginx_security",
+            [RawSourceRecord(cve_id, _nginx_payload(cve_id, good="1.2+"))],
+        )
+
+    assert error.value.error_code == "NGINX_EXTRACTION_ERROR"
+    assert _counts(inventory_engine, "nginx_security") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+
+
+def test_nginx_database_insert_error_remains_database_error(inventory_engine):
+    set_source_enabled(inventory_engine, "nginx_security", True)
+    with inventory_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER reject_nginx_affected_product_claim "
+            "BEFORE INSERT ON affected_product_claim "
+            "WHEN NEW.version_expression = 'force-fail' BEGIN "
+            "SELECT RAISE(ABORT, 'injected NGINX claim insert failure'); END"
+        )
+    cve_id = "CVE-2026-20606"
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "nginx_security",
+            [RawSourceRecord(cve_id, _nginx_payload(cve_id, good="force-fail"))],
+        )
+
+    assert error.value.error_code == "DATABASE_ERROR"
+    assert _counts(inventory_engine, "nginx_security") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+
+
+def test_cisa_kev_persists_claim_from_saved_revision_and_exact_cve_evidence(
+    inventory_engine, monkeypatch
+):
+    set_source_enabled(inventory_engine, "cisa_kev", True)
+    cve_id = "CVE-2026-20611"
+    collector_payload = _cisa_kev_payload(
+        cve_id,
+        vendor=" Vendor with spacing ",
+        product="Product from saved revision",
+    )
+    correlate = CorrelationService.correlate
+
+    def mutate_collector_payload_after_revision_is_saved(
+        self, connection, *, source_record_id, source_record_revision_id
+    ):
+        result = correlate(
+            self,
+            connection,
+            source_record_id=source_record_id,
+            source_record_revision_id=source_record_revision_id,
+        )
+        collector_payload["product"] = "tampered after save"
+        return result
+
+    monkeypatch.setattr(
+        CorrelationService,
+        "correlate",
+        mutate_collector_payload_after_revision_is_saved,
+    )
+    result = _run_page(
+        inventory_engine,
+        "cisa_kev",
+        [RawSourceRecord(cve_id, collector_payload)],
+    )
+
+    assert result.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == len(claims) == 1
+    assert extractions[0]["extractor_code"] == "cisa-kev-affected-products"
+    assert extractions[0]["extractor_version"] == "1"
+    assert extractions[0]["status"] == "completed"
+    assert extractions[0]["claims_count"] == 1
+    claim = claims[0]
+    assert claim["vendor"] == " Vendor with spacing "
+    assert claim["product"] == "Product from saved revision"
+    assert claim["parser_status"] == "parsed"
+    assert claim["source_locator"] == "/product"
+    assert claim["configuration_context"] == {"source": "cisa_kev"}
+    assert claim["source_record_revision_id"] == extractions[0][
+        "source_record_revision_id"
+    ]
+    assert claim["extraction_id"] == extractions[0]["id"]
+    with inventory_engine.connect() as connection:
+        evidence = connection.execute(
+            select(VulnerabilitySourceRecord.__table__.c.vulnerability_id)
+            .where(
+                VulnerabilitySourceRecord.source_record_revision_id
+                == claim["source_record_revision_id"]
+            )
+        ).scalar_one()
+        stored_payload = connection.execute(
+            select(SourceRecordRevision.payload_json).where(
+                SourceRecordRevision.id == claim["source_record_revision_id"]
+            )
+        ).scalar_one()
+    assert claim["vulnerability_id"] == evidence
+    assert "Product from saved revision" in stored_payload
+    assert "tampered after save" not in stored_payload
+
+
+def test_cisa_kev_empty_extraction_persists_completed_zero_claim_marker(
+    inventory_engine,
+):
+    set_source_enabled(inventory_engine, "cisa_kev", True)
+    cve_id = "CVE-2026-20612"
+
+    result = _run_page(
+        inventory_engine,
+        "cisa_kev",
+        [RawSourceRecord(cve_id, _cisa_kev_payload(cve_id, vendor="", product=None))],
+    )
+
+    assert result.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == 1
+    assert extractions[0]["status"] == "completed"
+    assert extractions[0]["claims_count"] == 0
+    assert claims == []
+
+
+def test_cisa_kev_reprocessing_reuses_extraction_and_claim(inventory_engine):
+    set_source_enabled(inventory_engine, "cisa_kev", True)
+    cve_id = "CVE-2026-20613"
+    record = RawSourceRecord(cve_id, _cisa_kev_payload(cve_id))
+
+    first = _run_page(inventory_engine, "cisa_kev", [record])
+    second = _run_page(inventory_engine, "cisa_kev", [record])
+
+    assert first.status == second.status == "succeeded"
+    extractions, claims = _affected_product_rows(inventory_engine)
+    assert len(extractions) == len(claims) == 1
+    assert extractions[0]["claims_count"] == 1
+
+
+def test_cisa_kev_extractor_error_rolls_back_page_and_uses_cisa_error_code(
+    inventory_engine, monkeypatch
+):
+    set_source_enabled(inventory_engine, "cisa_kev", True)
+    monkeypatch.setattr(
+        CisaKevAffectedProductExtractor,
+        "extract",
+        lambda self, payload: (_ for _ in ()).throw(
+            CisaKevAffectedProductExtractionError("cisa_payload_not_object", "")
+        ),
+    )
+    cve_id = "CVE-2026-20614"
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "cisa_kev",
+            [RawSourceRecord(cve_id, _cisa_kev_payload(cve_id))],
+        )
+
+    assert error.value.error_code == "CISA_EXTRACTION_ERROR"
+    assert _counts(inventory_engine, "cisa_kev") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+    source_id = _source_id(inventory_engine, "cisa_kev")
+    assert _latest_run(inventory_engine, source_id)[-1] == "CISA_EXTRACTION_ERROR"
+
+
+def test_cisa_kev_persistence_error_rolls_back_page_and_uses_cisa_error_code(
+    inventory_engine, monkeypatch
+):
+    set_source_enabled(inventory_engine, "cisa_kev", True)
+    monkeypatch.setattr(
+        AffectedProductPersistenceService,
+        "persist",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AffectedProductExtractionConflictError("injected persistence conflict")
+        ),
+    )
+    cve_id = "CVE-2026-20615"
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "cisa_kev",
+            [RawSourceRecord(cve_id, _cisa_kev_payload(cve_id))],
+        )
+
+    assert error.value.error_code == "CISA_EXTRACTION_ERROR"
+    assert _counts(inventory_engine, "cisa_kev") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+
+
+def test_cisa_kev_database_insert_error_remains_database_error(inventory_engine):
+    set_source_enabled(inventory_engine, "cisa_kev", True)
+    with inventory_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER reject_cisa_affected_product_claim "
+            "BEFORE INSERT ON affected_product_claim "
+            "WHEN NEW.vendor = 'force-fail' BEGIN "
+            "SELECT RAISE(ABORT, 'injected CISA claim insert failure'); END"
+        )
+    cve_id = "CVE-2026-20616"
+
+    with pytest.raises(SyncExecutionError) as error:
+        _run_page(
+            inventory_engine,
+            "cisa_kev",
+            [
+                RawSourceRecord(
+                    cve_id,
+                    _cisa_kev_payload(cve_id, vendor="force-fail"),
+                )
+            ],
+        )
+
+    assert error.value.error_code == "DATABASE_ERROR"
+    assert _counts(inventory_engine, "cisa_kev") == (0, 0, 0, 0, 0)
+    assert _affected_product_rows(inventory_engine) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("external_id", "payload"),
+    [
+        ("CVE-2026-20617", {"vendorProject": "Vendor", "product": "Product"}),
+        (
+            "CVE-2026-20618",
+            _cisa_kev_payload("CVE-2026-20619"),
+        ),
+    ],
+)
+def test_cisa_kev_unconfirmed_or_mismatched_correlation_does_not_extract(
+    inventory_engine, monkeypatch, external_id, payload
+):
+    set_source_enabled(inventory_engine, "cisa_kev", True)
+    calls = []
+    monkeypatch.setattr(
+        CisaKevAffectedProductExtractor,
+        "extract",
+        lambda self, saved_payload: calls.append(saved_payload),
+    )
+
+    result = _run_page(
+        inventory_engine,
+        "cisa_kev",
+        [RawSourceRecord(external_id, payload)],
+    )
+
+    assert result.status == "succeeded"
+    assert calls == []
+    assert _affected_product_rows(inventory_engine) == ([], [])
 
 
 @pytest.mark.parametrize(
@@ -801,16 +1244,16 @@ def test_unresolved_nvd_correlation_keeps_skip_behavior_without_extraction(
         (
             "cisa_kev",
             "CVE-2026-20513",
-            {"cveID": "CVE-2026-20513"},
+            {"cveID": "invalid-cve-id"},
         ),
         (
             "nginx_security",
             "CORE:CORE-20514",
-            {"attributes": {"core": "CORE-20514", "cve": "CVE-2026-20514"}},
+            {"attributes": {"core": "CORE-20514"}},
         ),
     ],
 )
-def test_non_nvd_sources_never_call_nvd_extractor_or_persistence(
+def test_unresolved_cisa_and_nginx_core_only_never_extract_products(
     inventory_engine, monkeypatch, source_code, external_id, payload
 ):
     set_source_enabled(inventory_engine, source_code, True)
@@ -819,6 +1262,11 @@ def test_non_nvd_sources_never_call_nvd_extractor_or_persistence(
         NvdCpeExtractor,
         "extract",
         lambda self, payload: calls.append("extract"),
+    )
+    monkeypatch.setattr(
+        NginxAffectedProductExtractor,
+        "extract",
+        lambda self, payload: calls.append("nginx_extract"),
     )
     monkeypatch.setattr(
         AffectedProductPersistenceService,

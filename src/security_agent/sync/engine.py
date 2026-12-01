@@ -71,7 +71,15 @@ from security_agent.vulnerability.affected_product_persistence import (
     AffectedProductPersistenceError,
     AffectedProductPersistenceService,
 )
+from security_agent.vulnerability.cisa_kev_affected_products import (
+    CisaKevAffectedProductExtractionError,
+    CisaKevAffectedProductExtractor,
+)
 from security_agent.vulnerability.nvd_cpe import NvdCpeExtractionError, NvdCpeExtractor
+from security_agent.vulnerability.nginx_affected_products import (
+    NginxAffectedProductExtractionError,
+    NginxAffectedProductExtractor,
+)
 from security_agent.vulnerability.resolver import ResolutionStatus
 
 
@@ -100,6 +108,10 @@ _COLLECTOR_ERROR_CODES = (
 _NVD_CVE_ID_PATTERN = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}\Z")
 _NVD_CPE_EXTRACTOR_CODE = "nvd-cpe"
 _NVD_CPE_EXTRACTOR_VERSION = "1"
+_NGINX_AFFECTED_PRODUCT_EXTRACTOR_CODE = "nginx-affected-products"
+_NGINX_AFFECTED_PRODUCT_EXTRACTOR_VERSION = "1"
+_CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_CODE = "cisa-kev-affected-products"
+_CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_VERSION = "1"
 logger = logging.getLogger(__name__)
 
 
@@ -141,8 +153,16 @@ def _persist_page(
     extraction_diagnostics: list[tuple[int, int, str, str]] = []
     correlation_service = CorrelationService()
     nvd_cpe_extractor = NvdCpeExtractor() if source_code == "nvd" else None
+    nginx_affected_product_extractor = (
+        NginxAffectedProductExtractor() if source_code == "nginx_security" else None
+    )
+    cisa_kev_affected_product_extractor = (
+        CisaKevAffectedProductExtractor() if source_code == "cisa_kev" else None
+    )
     affected_product_persistence = (
-        AffectedProductPersistenceService() if source_code == "nvd" else None
+        AffectedProductPersistenceService()
+        if source_code in {"nvd", "nginx_security", "cisa_kev"}
+        else None
     )
     source_enabled = True
     run_finished = False
@@ -301,52 +321,87 @@ def _persist_page(
                             result.revision_id,
                         )
                     )
-                if source_code == "nvd" and resolution.status is ResolutionStatus.RESOLVED:
-                    vulnerability_id = _nvd_vulnerability_id(
-                        correlation_result,
-                        external_record_id=record.external_record_id,
-                        source_code=source_code,
-                        source_run_id=source_run_id,
-                    )
-                    try:
-                        saved_payload = _load_saved_nvd_payload(
-                            connection,
-                            source_record_id=result.source_record_id,
-                            source_record_revision_id=result.revision_id,
+                if (
+                    source_code in {"nvd", "nginx_security", "cisa_kev"}
+                    and resolution.status is ResolutionStatus.RESOLVED
+                ):
+                    if source_code == "nvd":
+                        vulnerability_id = _nvd_vulnerability_id(
+                            correlation_result,
+                            external_record_id=record.external_record_id,
+                            source_code=source_code,
+                            source_run_id=source_run_id,
                         )
-                        if nvd_cpe_extractor is None or affected_product_persistence is None:
-                            raise SyncStateConsistencyError(
-                                "NVD extraction services are not initialized."
-                            )
-                        extraction_result = nvd_cpe_extractor.extract(saved_payload)
-                    except NvdCpeExtractionError as error:
-                        raise SyncExecutionError(
-                            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
-                        ) from error
+                        extractor = nvd_cpe_extractor
+                        extractor_code = _NVD_CPE_EXTRACTOR_CODE
+                        extractor_version = _NVD_CPE_EXTRACTOR_VERSION
+                        extraction_error_code = "NVD_EXTRACTION_ERROR"
+                    elif source_code == "nginx_security":
+                        vulnerability_id = _single_matching_cve_vulnerability_id(
+                            correlation_result,
+                            external_record_id=record.external_record_id,
+                        )
+                        extractor = nginx_affected_product_extractor
+                        extractor_code = _NGINX_AFFECTED_PRODUCT_EXTRACTOR_CODE
+                        extractor_version = _NGINX_AFFECTED_PRODUCT_EXTRACTOR_VERSION
+                        extraction_error_code = "NGINX_EXTRACTION_ERROR"
+                    else:
+                        vulnerability_id = _single_matching_cve_vulnerability_id(
+                            correlation_result,
+                            external_record_id=record.external_record_id,
+                        )
+                        extractor = cisa_kev_affected_product_extractor
+                        extractor_code = _CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_CODE
+                        extractor_version = _CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_VERSION
+                        extraction_error_code = "CISA_EXTRACTION_ERROR"
 
-                    extraction_diagnostics.extend(
-                        (
-                            result.source_record_id,
-                            result.revision_id,
-                            diagnostic.code,
-                            diagnostic.source_locator,
+                    # A resolved but non-singular or mismatched NGINX identifier is
+                    # correlation evidence only; never attach claims to it.
+                    if vulnerability_id is not None:
+                        if extractor is None or affected_product_persistence is None:
+                            raise SyncStateConsistencyError(
+                                "Affected-product extraction services are not initialized."
+                            )
+                        try:
+                            saved_payload = _load_saved_revision_payload(
+                                connection,
+                                source_record_id=result.source_record_id,
+                                source_record_revision_id=result.revision_id,
+                            )
+                            extraction_result = extractor.extract(saved_payload)
+                        except (
+                            NvdCpeExtractionError,
+                            NginxAffectedProductExtractionError,
+                            CisaKevAffectedProductExtractionError,
+                            _SavedRevisionPayloadError,
+                        ) as error:
+                            raise SyncExecutionError(
+                                source_code, source_run_id, extraction_error_code
+                            ) from error
+
+                        extraction_diagnostics.extend(
+                            (
+                                result.source_record_id,
+                                result.revision_id,
+                                diagnostic.code,
+                                diagnostic.source_locator,
+                            )
+                            for diagnostic in extraction_result.diagnostics
                         )
-                        for diagnostic in extraction_result.diagnostics
-                    )
-                    try:
-                        affected_product_persistence.persist(
-                            connection,
-                            source_record_id=result.source_record_id,
-                            source_record_revision_id=result.revision_id,
-                            vulnerability_id=vulnerability_id,
-                            extractor_code=_NVD_CPE_EXTRACTOR_CODE,
-                            extractor_version=_NVD_CPE_EXTRACTOR_VERSION,
-                            claims=extraction_result.claims,
-                        )
-                    except AffectedProductPersistenceError as error:
-                        raise SyncExecutionError(
-                            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
-                        ) from error
+                        try:
+                            affected_product_persistence.persist(
+                                connection,
+                                source_record_id=result.source_record_id,
+                                source_record_revision_id=result.revision_id,
+                                vulnerability_id=vulnerability_id,
+                                extractor_code=extractor_code,
+                                extractor_version=extractor_version,
+                                claims=extraction_result.claims,
+                            )
+                        except AffectedProductPersistenceError as error:
+                            raise SyncExecutionError(
+                                source_code, source_run_id, extraction_error_code
+                            ) from error
                 records_processed += 1
                 if result.identity_created:
                     records_created += 1
@@ -682,10 +737,20 @@ def _log_extraction_diagnostics(
                 if code in {"configurations_missing", "configurations_empty"}
                 else logging.WARNING
             )
+            label = (
+                "NVD CPE"
+                if source_code == "nvd"
+                else "NGINX affected product"
+                if source_code == "nginx_security"
+                else "CISA KEV affected product"
+                if source_code == "cisa_kev"
+                else "Affected product"
+            )
             logger.log(
                 level,
-                "NVD CPE extraction diagnostic source_code=%s diagnostic_code=%s "
+                "%s extraction diagnostic source_code=%s diagnostic_code=%s "
                 "count=%d evidence=%s",
+                label,
                 source_code,
                 code,
                 len(evidence),
@@ -710,28 +775,43 @@ def _nvd_vulnerability_id(
     source_code: str,
     source_run_id: int,
 ) -> int:
-    resolution = correlation_result.resolution
-    identifiers = resolution.identifiers
+    vulnerability_id = _single_matching_cve_vulnerability_id(
+        correlation_result,
+        external_record_id=external_record_id,
+    )
+    if vulnerability_id is None:
+        raise SyncExecutionError(
+            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
+        )
+    return vulnerability_id
+
+
+def _single_matching_cve_vulnerability_id(
+    correlation_result: CorrelationResult,
+    *,
+    external_record_id: str,
+) -> int | None:
+    identifiers = correlation_result.resolution.identifiers
     processed = correlation_result.identifiers_processed
     if len(identifiers) != 1 or len(processed) != 1:
-        raise SyncExecutionError(
-            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
-        )
+        return None
 
-    resolved_identifier = identifiers[0]
-    correlated_identifier = processed[0]
+    identifier = identifiers[0]
+    correlated = processed[0]
     if (
-        correlated_identifier.identifier != resolved_identifier
-        or resolved_identifier.namespace != "cve"
-        or resolved_identifier.value != external_record_id
+        correlated.identifier != identifier
+        or identifier.namespace != "cve"
+        or identifier.value != external_record_id
     ):
-        raise SyncExecutionError(
-            source_code, source_run_id, "NVD_EXTRACTION_ERROR"
-        )
-    return correlated_identifier.vulnerability_id
+        return None
+    return correlated.vulnerability_id
 
 
-def _load_saved_nvd_payload(
+class _SavedRevisionPayloadError(ValueError):
+    """Saved revision payload cannot be loaded as a JSON object."""
+
+
+def _load_saved_revision_payload(
     connection: Connection,
     *,
     source_record_id: int,
@@ -744,13 +824,13 @@ def _load_saved_nvd_payload(
         .where(revision.c.source_record_id == source_record_id)
     ).scalar_one_or_none()
     if payload_json is None:
-        raise NvdCpeExtractionError("source_record_revision_not_found", "")
+        raise _SavedRevisionPayloadError("source_record_revision_not_found")
     try:
         payload = json.loads(payload_json)
     except (json.JSONDecodeError, TypeError, RecursionError) as error:
-        raise NvdCpeExtractionError("saved_payload_json_invalid", "") from error
+        raise _SavedRevisionPayloadError("saved_payload_json_invalid") from error
     if not isinstance(payload, dict):
-        raise NvdCpeExtractionError("saved_payload_not_object", "")
+        raise _SavedRevisionPayloadError("saved_payload_not_object")
     return payload
 
 

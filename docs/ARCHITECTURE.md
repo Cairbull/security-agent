@@ -21,7 +21,7 @@ MVP строится как Modular Monolith: одно развёртываем�
 - `collectors` получает исходные записи, соблюдая формат, ограничения и правила конкретного источника.
 - `normalization` проверяет форму данных и создаёт нормализованные утверждения с provenance.
 - `inventory` хранит ручной inventory, который в MVP редактируется через CLI; автоматизированный probe планируется позднее.
-- `intelligence` связывает уязвимости, затронутые продукты и inventory, формируя Assessment и Evidence.
+- Vulnerability Intelligence нормализует Vulnerability, связывает source records с идентификаторами и сохраняет исходные Affected Product claims. Оценка применимости относится к следующему этапу.
 - `events` определяет значимые изменения и устойчивые ключи дедупликации.
 - `outbox` хранит задания на доставку в той же SQLite базе и обеспечивает at-least-once попытки.
 - `notifications` форматирует и отправляет сообщения через Telegram.
@@ -41,15 +41,18 @@ Infrastructure Alerts имеют более высокий приоритет д
 Official sources -> Collectors -> Source records / revisions
                                       |
                                       v
-                            Normalized claims
+                     Vulnerability Intelligence
+                 Vulnerabilities + Affected Product claims
                                       |
-Manual inventory via CLI -> SQLite -> Assessment + Evidence
+Manual inventory via CLI -> SQLite -> [Stage 4: Assessment + Evidence]
                                       |
                                       v
                               Events -> Outbox -> Telegram
 ```
 
 ## Логическая модель данных
+
+**Статус реализации:** Vulnerability Intelligence (Roadmap Stage 3) реализован для NVD, CISA KEV и NGINX Security Advisories, включая correlation, Affected Products extraction и persistence. Vulnerability Assessment & Evidence (Stage 4) ещё не реализован: текущие claims не являются вердиктами о применимости к Inventory.
 
 Модель минимальна по реализации: логические понятия могут быть представлены таблицами/связями без отдельной таблицы для каждой строки ниже, если это не ухудшает аудит и целостность.
 
@@ -69,11 +72,11 @@ Manual inventory via CLI -> SQLite -> Assessment + Evidence
 
 История исходных утверждений должна позволять понять, на какой редакции источника основан Assessment и почему он изменился. Хранение полного payload определяется условиями источника и необходимостью аудита; неизвестное заранее ограничение не заменяется предположением.
 
-Для JSON-записей `json-canonical-v1` означает UTF-8, рекурсивную сортировку ключей объектов, compact separators, `ensure_ascii=False`, сохранение порядка массивов и отказ от duplicate keys, NaN и Infinity. SHA-256 считается по каноническому JSON одной записи, не по полному HTTP response. Размер JSON-записи ограничен 1 MiB. `source_published_at` и `source_updated_at` нормализуются из timezone-aware ISO 8601 в UTC; неразбираемые или лишённые timezone значения сохраняются как `NULL`, а исходные значения остаются в payload. Метаданные этих дат и `source_url` участвуют в сравнении редакций; `observed_at` и `source_run_id` фиксируют provenance, но не создают редакцию сами по себе. HTML-источники требуют отдельных правил хранения и канонизации.
+Для JSON-записей `json-canonical-v1` означает UTF-8, рекурсивную сортировку ключей объектов, compact separators, `ensure_ascii=False`, сохранение порядка массивов и отказ от duplicate keys, NaN и Infinity. SHA-256 считается по каноническому JSON одной записи, не по полному HTTP response. Размер JSON-записи ограничен 2 MiB. `source_published_at` и `source_updated_at` нормализуются из timezone-aware ISO 8601 в UTC; неразбираемые или лишённые timezone значения сохраняются как `NULL`, а исходные значения остаются в payload. Метаданные этих дат и `source_url` участвуют в сравнении редакций; `observed_at` и `source_run_id` фиксируют provenance, но не создают редакцию сами по себе. HTML-источники требуют отдельных правил хранения и канонизации.
 
 `SourceRecord.source_id` и `external_record_id` неизменяемы после создания. Триггер защищает только source_id и external_record_id; остальные поля таблицы не входят в это ограничение
 
-Сохранение идентичности, новой редакции и checkpoint будущего Sync Engine должно выполняться одной короткой транзакцией страницы. Составные внешние ключи гарантируют, что `SourceRecord` и `SourceRun`, связанные с редакцией, относятся к одному `Source`. Редакции защищены SQLite triggers от изменения и удаления; политика retention не включена.
+Сохранение идентичности, новой редакции и checkpoint Sync Engine выполняется одной короткой транзакцией страницы. Составные внешние ключи гарантируют, что `SourceRecord` и `SourceRun`, связанные с редакцией, относятся к одному `Source`. Редакции защищены SQLite triggers от изменения и удаления; политика retention не включена.
 
 ## Применимость и версии
 

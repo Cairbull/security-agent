@@ -2,8 +2,11 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from security_agent.vulnerability.nvd_cpe import (
+from security_agent.vulnerability.affected_product_drafts import (
+    AffectedProductClaimDraft,
     ClaimParserStatus,
+)
+from security_agent.vulnerability.nvd_cpe import (
     Cpe23ParseError,
     NvdCpeExtractionError,
     NvdCpeExtractor,
@@ -142,6 +145,7 @@ def test_single_match_produces_immutable_draft_and_complete_context() -> None:
 
     assert len(result.claims) == 1
     claim = result.claims[0]
+    assert isinstance(claim, AffectedProductClaimDraft)
     assert claim.parser_status is ClaimParserStatus.PARSED
     assert (claim.vendor, claim.product, claim.vulnerable) == (
         "acme",
@@ -149,7 +153,7 @@ def test_single_match_produces_immutable_draft_and_complete_context() -> None:
         True,
     )
     assert claim.source_locator == "/configurations/0/nodes/0/cpeMatch/0"
-    assert claim.logical_context.to_json_dict() == {
+    assert claim.configuration_context == {
         "configuration_index": 0,
         "node_index": 0,
         "node_operator": "OR",
@@ -183,7 +187,7 @@ def test_logical_operators_and_negate_are_preserved(
     ).claims[0]
 
     assert claim.parser_status is ClaimParserStatus.PARSED
-    assert claim.logical_context.to_json_dict() == {
+    assert claim.configuration_context == {
         "configuration_index": 0,
         "node_index": 0,
         "node_operator": operator,
@@ -223,7 +227,7 @@ def test_multiple_configurations_and_nodes_preserve_path_indices() -> None:
         "/configurations/0/nodes/0/cpeMatch/0",
         "/configurations/1/nodes/0/cpeMatch/0",
     ]
-    assert [claim.logical_context.configuration_index for claim in result.claims] == [0, 1]
+    assert [claim.configuration_context["configuration_index"] for claim in result.claims] == [0, 1]
 
 
 def test_missing_optional_fields_are_omitted_without_incomplete_status() -> None:
@@ -236,9 +240,9 @@ def test_missing_optional_fields_are_omitted_without_incomplete_status() -> None
     claim = NvdCpeExtractor().extract(payload).claims[0]
 
     assert claim.parser_status is ClaimParserStatus.PARSED
-    assert "configuration_operator" not in claim.logical_context.to_json_dict()
-    assert "configuration_negate" not in claim.logical_context.to_json_dict()
-    assert "node_negate" not in claim.logical_context.to_json_dict()
+    assert "configuration_operator" not in claim.configuration_context
+    assert "configuration_negate" not in claim.configuration_context
+    assert "node_negate" not in claim.configuration_context
 
 
 def test_missing_configuration_operator_with_multiple_nodes_is_incomplete() -> None:
