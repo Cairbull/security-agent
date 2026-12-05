@@ -1,0 +1,21 @@
+"""Typed errors raised while validating or persisting assessments."""
+
+
+class AssessmentPersistenceError(RuntimeError):
+    """Base error for Assessment persistence failures."""
+
+
+class AssessmentTransactionError(AssessmentPersistenceError):
+    """The caller did not provide an active physical SQLite transaction."""
+
+
+class AssessmentInputValidationError(AssessmentPersistenceError, ValueError):
+    """An Assessment draft or one of its inputs is invalid."""
+
+
+class AssessmentIntegrityError(AssessmentPersistenceError):
+    """Persisted references violate the requested Assessment scope."""
+
+
+class AssessmentHashError(AssessmentPersistenceError, ValueError):
+    """A value cannot be normalized or hashed under the declared scheme."""

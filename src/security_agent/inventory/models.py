@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -90,6 +91,12 @@ class InventoryComponent(Base):
     __table_args__ = (
         UniqueConstraint(
             "snapshot_id", "component_type", name="uq_inventory_component_snapshot_type"
+        ),
+        Index(
+            "uq_inventory_component_id_snapshot",
+            "id",
+            "snapshot_id",
+            unique=True,
         ),
         CheckConstraint(
             "(component_type = 'operating_system' AND presence_state IN ('present', 'unknown')) "
