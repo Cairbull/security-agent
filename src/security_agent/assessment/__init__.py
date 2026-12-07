@@ -2,6 +2,7 @@
 
 from security_agent.assessment.assessment_aggregator import (
     AssessmentAggregationInput,
+    AssessmentAggregator,
     AssessmentEvaluationResult,
 )
 from security_agent.assessment.claim_evaluation import (
@@ -149,6 +150,7 @@ __all__ = [
     "AffectedProductExtractionInputDraft",
     "AssessmentData",
     "AssessmentAggregationInput",
+    "AssessmentAggregator",
     "AssessmentEvaluationResult",
     "AssessmentStatus",
     "AssessmentDraft",

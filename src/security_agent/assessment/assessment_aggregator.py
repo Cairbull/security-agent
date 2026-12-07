@@ -7,6 +7,7 @@ from typing import TypeVar, cast
 from security_agent.assessment.claim_selection import ClaimSelectionResult
 from security_agent.assessment.product_evaluation import (
     ProductEvaluationResult,
+    ProductEvaluationStatus,
 )
 from security_agent.assessment.selection import SelectedClaim
 from security_agent.assessment.selection_coverage import (
@@ -22,7 +23,7 @@ _T = TypeVar("_T")
 
 @dataclass(frozen=True)
 class AssessmentAggregationInput:
-    """Validated, snapshot-scoped inputs for a future pure Aggregator."""
+    """Validated, snapshot-scoped inputs for pure Assessment aggregation."""
 
     vulnerability_id: int
     inventory_snapshot_id: int
@@ -77,7 +78,7 @@ class AssessmentAggregationInput:
 
 @dataclass(frozen=True)
 class AssessmentEvaluationResult:
-    """Immutable, auditable result shape; this DTO does not compute its status."""
+    """Immutable, auditable output of Assessment aggregation."""
 
     vulnerability_id: int
     inventory_snapshot_id: int
@@ -110,6 +111,71 @@ class AssessmentEvaluationResult:
         )
         object.__setattr__(self, "product_results", validated.product_results)
         object.__setattr__(self, "claim_selection_results", validated.claim_selection_results)
+
+
+class AssessmentAggregator:
+    """Aggregate ready component evaluations without re-evaluating their inputs."""
+
+    def aggregate(
+        self,
+        data: AssessmentAggregationInput,
+    ) -> AssessmentEvaluationResult:
+        if not isinstance(data, AssessmentAggregationInput):
+            raise TypeError("data must be an AssessmentAggregationInput.")
+
+        statuses = tuple(result.status for result in data.product_results)
+        if ProductEvaluationStatus.AFFECTED in statuses:
+            status = AssessmentStatus.AFFECTED
+            reason_code = "component_affected"
+            summary = "At least one component is affected."
+            explanation = "At least one ProductEvaluationResult has status AFFECTED."
+        elif ProductEvaluationStatus.NEEDS_REVIEW in statuses:
+            status = AssessmentStatus.NEEDS_REVIEW
+            reason_code = "component_needs_review"
+            summary = "At least one component needs review."
+            explanation = "At least one ProductEvaluationResult has status NEEDS_REVIEW."
+        elif not data.selection_coverage.has_current_claims:
+            status = AssessmentStatus.UNKNOWN
+            reason_code = "no_current_claims"
+            summary = "Current product evidence is unavailable."
+            explanation = "Selection Coverage contains no current Claims."
+        elif not data.product_results:
+            status = AssessmentStatus.UNKNOWN
+            reason_code = "no_product_results"
+            summary = "No component evaluations are available."
+            explanation = "No ProductEvaluationResult values were provided."
+        elif not data.selection_coverage.coverage_complete:
+            status = AssessmentStatus.UNKNOWN
+            reason_code = "selection_coverage_incomplete"
+            summary = "Source coverage is incomplete."
+            explanation = "Selection Coverage is incomplete, so a complete negative conclusion cannot be made."
+        elif ProductEvaluationStatus.UNKNOWN in statuses:
+            status = AssessmentStatus.UNKNOWN
+            reason_code = "component_unknown"
+            summary = "At least one component has an unknown result."
+            explanation = "At least one ProductEvaluationResult has status UNKNOWN."
+        elif all(item is ProductEvaluationStatus.NOT_AFFECTED for item in statuses):
+            status = AssessmentStatus.NOT_AFFECTED
+            reason_code = "all_components_not_affected"
+            summary = "All evaluated components are not affected."
+            explanation = "Every ProductEvaluationResult is NOT_AFFECTED and Selection Coverage is complete."
+        else:
+            status = AssessmentStatus.UNKNOWN
+            reason_code = "insufficient_aggregation_evidence"
+            summary = "The overall result is unknown."
+            explanation = "The component results do not establish another supported overall status."
+
+        return AssessmentEvaluationResult(
+            vulnerability_id=data.vulnerability_id,
+            inventory_snapshot_id=data.inventory_snapshot_id,
+            status=status,
+            product_results=data.product_results,
+            claim_selection_results=data.claim_selection_results,
+            selection_coverage=data.selection_coverage,
+            reason_codes=(reason_code,),
+            summary=summary,
+            explanation=explanation,
+        )
 
 
 def _validate_selection_results(
@@ -298,4 +364,8 @@ def _require_text(value: object, name: str) -> None:
         raise ValueError("{} must be non-empty text.".format(name))
 
 
-__all__ = ["AssessmentAggregationInput", "AssessmentEvaluationResult"]
+__all__ = [
+    "AssessmentAggregationInput",
+    "AssessmentAggregator",
+    "AssessmentEvaluationResult",
+]
