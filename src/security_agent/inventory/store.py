@@ -31,6 +31,14 @@ class InventoryDraftExistsError(RuntimeError):
         )
 
 
+class InventorySnapshotNotFoundError(LookupError):
+    """Raised when a requested Inventory snapshot does not exist."""
+
+
+class InventorySnapshotNotSealedError(LookupError):
+    """Raised when a requested Inventory snapshot is still a mutable draft."""
+
+
 _COMPONENT_FIELDS = (
     "component_type",
     "presence_state",
@@ -327,6 +335,61 @@ def get_current_inventory(engine: Engine) -> Optional[Dict[str, Any]]:
         "created_at": snapshot["created_at"],
         "is_complete": kinds == {"operating_system", "nginx"},
         "components": component_rows,
+    }
+
+
+def get_sealed_inventory_snapshot(
+    engine: Engine, inventory_snapshot_id: int
+) -> Dict[str, Any]:
+    """Load one exact sealed snapshot without dropping component provenance."""
+    if type(inventory_snapshot_id) is not int or inventory_snapshot_id <= 0:
+        raise ValueError("inventory_snapshot_id must be a positive integer.")
+
+    snapshot_table = InventorySnapshot.__table__
+    seal_table = InventorySnapshotSeal.__table__
+    component_table = InventoryComponent.__table__
+    with engine.connect() as connection:
+        snapshot = connection.execute(
+            select(snapshot_table).where(snapshot_table.c.id == inventory_snapshot_id)
+        ).mappings().first()
+        if snapshot is None:
+            raise InventorySnapshotNotFoundError(
+                "Inventory snapshot {} does not exist.".format(inventory_snapshot_id)
+            )
+
+        sealed_at = connection.execute(
+            select(seal_table.c.sealed_at).where(
+                seal_table.c.snapshot_id == inventory_snapshot_id
+            )
+        ).scalar_one_or_none()
+        if sealed_at is None:
+            raise InventorySnapshotNotSealedError(
+                "Inventory snapshot {} is not sealed.".format(inventory_snapshot_id)
+            )
+
+        rows = connection.execute(
+            select(component_table)
+            .where(component_table.c.snapshot_id == inventory_snapshot_id)
+            .order_by(component_table.c.component_type)
+        ).mappings().all()
+
+    components = [
+        {
+            "component_id": row["id"],
+            "inventory_snapshot_id": row["snapshot_id"],
+            **{field: row[field] for field in _COMPONENT_FIELDS},
+        }
+        for row in rows
+    ]
+    return {
+        "inventory_snapshot_id": snapshot["id"],
+        "asset_id": snapshot["asset_id"],
+        "revision": snapshot["revision"],
+        "created_at": snapshot["created_at"],
+        "sealed_at": sealed_at,
+        "is_complete": {item["component_type"] for item in components}
+        == {"operating_system", "nginx"},
+        "components": components,
     }
 
 

@@ -11,6 +11,7 @@ from typing import ClassVar, TypeAlias
 from uuid import UUID
 
 from security_agent.assessment.exceptions import AssessmentInputValidationError
+from security_agent.assessment.status import AssessmentStatus
 
 
 JSONScalar: TypeAlias = None | bool | int | float | str | Decimal | datetime | date | UUID | Enum
@@ -18,7 +19,7 @@ FrozenJSONValue: TypeAlias = (
     JSONScalar | tuple["FrozenJSONValue", ...] | Mapping[str, "FrozenJSONValue"]
 )
 
-ASSESSMENT_STATUSES = frozenset({"affected", "not_affected", "unknown", "needs_review"})
+ASSESSMENT_STATUSES = frozenset(status.value for status in AssessmentStatus)
 EVIDENCE_TYPES = frozenset(
     {"inventory_state", "affected_product_claim", "source_revision", "assessment_context"}
 )

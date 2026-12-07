@@ -142,7 +142,7 @@ def _component(
     distribution_version=None,
 ):
     return InventoryComponentData(
-        InventoryComponentRef(component_id, component_type, virtual),
+        InventoryComponentRef(component_id, component_type, virtual, 1),
         presence,
         InventoryProductIdentity(
             component_type,
@@ -270,7 +270,7 @@ def test_claim_identity_is_derived_from_selected_claim_without_separate_mismatch
 def test_inventory_identity_component_type_mismatch_is_rejected():
     with pytest.raises(ValueError, match="component_type"):
         InventoryComponentData(
-            InventoryComponentRef(44, "nginx", False), InventoryPresence.PRESENT,
+            InventoryComponentRef(44, "nginx", False, 1), InventoryPresence.PRESENT,
             InventoryProductIdentity("operating_system", distribution_name="Ubuntu"),
         )
 
@@ -280,17 +280,25 @@ def test_component_id_type_and_virtual_flag_are_both_preserved():
     assert result.component.component_id is None
     assert result.component.component_type == "nginx"
     assert result.component.is_virtual is True
+    assert result.component.inventory_snapshot_id == 1
+
+
+def test_component_ref_requires_positive_snapshot_id_and_rejects_bool():
+    with pytest.raises(ValueError, match="inventory_snapshot_id"):
+        InventoryComponentRef(44, "nginx", False, 0)
+    with pytest.raises(ValueError, match="inventory_snapshot_id"):
+        InventoryComponentRef(44, "nginx", False, True)
 
 
 def test_component_ref_rejects_ambiguous_none_id_without_virtual_flag():
     with pytest.raises(ValueError, match="virtual components"):
-        InventoryComponentRef(None, "nginx", False)
+        InventoryComponentRef(None, "nginx", False, 1)
 
 
 def test_missing_presence_requires_virtual_slot_marker():
     with pytest.raises(ValueError, match="virtual component slot"):
         InventoryComponentData(
-            InventoryComponentRef(44, "nginx", False),
+            InventoryComponentRef(44, "nginx", False, 1),
             InventoryPresence.MISSING,
             InventoryProductIdentity("nginx"),
         )

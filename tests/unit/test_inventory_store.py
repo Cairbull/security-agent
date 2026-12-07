@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.dml import Insert
 
+from security_agent.assessment.claim_evaluation import InventoryComponentRef
 from security_agent.inventory.models import (
     InventoryComponent,
     InventorySnapshot,
@@ -14,9 +15,12 @@ from security_agent.inventory.models import (
 )
 from security_agent.inventory.store import (
     InventoryDraftExistsError,
+    InventorySnapshotNotFoundError,
+    InventorySnapshotNotSealedError,
     InventoryValidationError,
     get_current_inventory,
     get_inventory_history,
+    get_sealed_inventory_snapshot,
     set_nginx,
     set_os,
 )
@@ -174,6 +178,91 @@ def test_unknown_states_are_explicit_and_count_towards_snapshot_coverage(
 
     assert current["is_complete"] is True
     assert {item["presence_state"] for item in current["components"]} == {"unknown"}
+
+
+def test_exact_sealed_snapshot_loader_preserves_component_provenance(inventory_engine):
+    set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="test-linux",
+        distribution_version="release-a",
+    )
+    set_nginx(inventory_engine, presence="unknown")
+    with inventory_engine.connect() as connection:
+        snapshot_id = connection.execute(
+            select(InventorySnapshot.id).where(InventorySnapshot.revision == 2)
+        ).scalar_one()
+
+    loaded = get_sealed_inventory_snapshot(inventory_engine, snapshot_id)
+
+    assert loaded["inventory_snapshot_id"] == snapshot_id
+    assert loaded["sealed_at"]
+    assert len(loaded["components"]) == 2
+    assert all(
+        item["inventory_snapshot_id"] == snapshot_id
+        and isinstance(item["component_id"], int)
+        for item in loaded["components"]
+    )
+    component_row = loaded["components"][0]
+    component_ref = InventoryComponentRef(
+        component_id=component_row["component_id"],
+        component_type=component_row["component_type"],
+        is_virtual=False,
+        inventory_snapshot_id=component_row["inventory_snapshot_id"],
+    )
+    assert component_ref.inventory_snapshot_id == loaded["inventory_snapshot_id"]
+
+
+def test_exact_sealed_snapshot_loader_can_load_history_after_newer_revision(
+    inventory_engine,
+):
+    set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="test-linux",
+        distribution_version="release-a",
+    )
+    set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="test-linux",
+        distribution_version="release-b",
+    )
+    with inventory_engine.connect() as connection:
+        old_snapshot_id = connection.execute(
+            select(InventorySnapshot.id).where(InventorySnapshot.revision == 1)
+        ).scalar_one()
+
+    historical = get_sealed_inventory_snapshot(inventory_engine, old_snapshot_id)
+    current = get_current_inventory(inventory_engine)
+
+    assert historical["inventory_snapshot_id"] == old_snapshot_id
+    assert historical["revision"] == 1
+    assert historical["components"][0]["distribution_version"] == "release-a"
+    assert current["revision"] == 2
+
+
+def test_exact_sealed_snapshot_loader_rejects_missing_and_unsealed_snapshots(
+    inventory_engine,
+):
+    with pytest.raises(InventorySnapshotNotFoundError):
+        get_sealed_inventory_snapshot(inventory_engine, 999)
+
+    set_os(inventory_engine, presence="unknown")
+    with inventory_engine.begin() as connection:
+        asset_id = connection.execute(
+            select(InventorySnapshot.asset_id).limit(1)
+        ).scalar_one()
+        draft_id = connection.execute(
+            text(
+                "INSERT INTO inventory_snapshot (asset_id, revision, created_at) "
+                "VALUES (:asset_id, 2, 'draft') RETURNING id"
+            ),
+            {"asset_id": asset_id},
+        ).scalar_one()
+
+    with pytest.raises(InventorySnapshotNotSealedError):
+        get_sealed_inventory_snapshot(inventory_engine, draft_id)
 
 
 def test_nginx_absence_is_distinct_from_unknown(inventory_engine):

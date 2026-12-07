@@ -1,5 +1,9 @@
 """Persistence primitives for vulnerability assessments."""
 
+from security_agent.assessment.assessment_aggregator import (
+    AssessmentAggregationInput,
+    AssessmentEvaluationResult,
+)
 from security_agent.assessment.claim_evaluation import (
     ApplicabilityTruth,
     ClaimApplicabilityEvaluator,
@@ -107,6 +111,7 @@ from security_agent.assessment.product_evaluation import (
     ProductEvaluator,
     ProductRelevance,
 )
+from security_agent.assessment.status import AssessmentStatus
 
 __all__ = [
     "ApplicabilityTruth",
@@ -143,6 +148,9 @@ __all__ = [
     "AffectedProductClaimInputDraft",
     "AffectedProductExtractionInputDraft",
     "AssessmentData",
+    "AssessmentAggregationInput",
+    "AssessmentEvaluationResult",
+    "AssessmentStatus",
     "AssessmentDraft",
     "AssessmentEvidenceDraft",
     "AssessmentFingerprintService",

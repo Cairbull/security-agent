@@ -36,6 +36,7 @@ class ProductRelevance(StrEnum):
 @dataclass(frozen=True)
 class ProductEvaluationInput:
     vulnerability_id: int
+    inventory_snapshot_id: int
     component: InventoryComponentRef
     claim_results: tuple[ClaimEvaluationResult, ...]
     source_contexts: tuple[ClaimSourceContext, ...]
@@ -45,7 +46,10 @@ class ProductEvaluationInput:
 
     def __post_init__(self) -> None:
         _positive(self.vulnerability_id, "vulnerability_id")
+        _positive(self.inventory_snapshot_id, "inventory_snapshot_id")
         if not isinstance(self.component, InventoryComponentRef): raise TypeError("component must be InventoryComponentRef.")
+        if self.component.inventory_snapshot_id != self.inventory_snapshot_id:
+            raise ValueError("component InventorySnapshot does not match input inventory_snapshot_id.")
         for attr, expected in (("claim_results", ClaimEvaluationResult), ("source_contexts", ClaimSourceContext), ("version_scopes", ClaimVersionScope)):
             values = tuple(getattr(self, attr))
             if any(not isinstance(item, expected) for item in values): raise TypeError("{} contains invalid values.".format(attr))
@@ -189,7 +193,7 @@ class ProductEvaluationResult:
     status: ProductEvaluationStatus
     claim_dispositions: tuple[ClaimDisposition, ...]
     pairwise_interactions: tuple[ClaimPairInteraction, ...]
-    coverage_summary: ProductCoverageSummary
+    selection_coverage: SelectionCoverage
     reason_codes: tuple[str, ...]
     explanation: str
     assessment_policy_version: str
@@ -197,7 +201,11 @@ class ProductEvaluationResult:
     def __post_init__(self) -> None:
         _positive(self.vulnerability_id, "vulnerability_id")
         if not isinstance(self.component, InventoryComponentRef) or not isinstance(self.status, ProductEvaluationStatus): raise TypeError("invalid ProductEvaluationResult identity/status.")
-        if not isinstance(self.coverage_summary, ProductCoverageSummary): raise TypeError("coverage_summary must be typed.")
+        if not isinstance(self.selection_coverage, SelectionCoverage): raise TypeError("selection_coverage must be SelectionCoverage.")
+        if self.selection_coverage.vulnerability_id != self.vulnerability_id:
+            raise ValueError("SelectionCoverage Vulnerability must match ProductEvaluationResult.")
+        if self.selection_coverage.assessment_policy_version != self.assessment_policy_version:
+            raise ValueError("SelectionCoverage policy version must match ProductEvaluationResult.")
         dispositions = tuple(self.claim_dispositions); interactions = tuple(self.pairwise_interactions); codes = tuple(self.reason_codes)
         if any(not isinstance(d, ClaimDisposition) for d in dispositions) or any(not isinstance(i, ClaimPairInteraction) for i in interactions): raise TypeError("result collections contain invalid values.")
         if len({d.claim_id for d in dispositions}) != len(dispositions): raise ValueError("Claim dispositions must be unique.")
@@ -206,6 +214,17 @@ class ProductEvaluationResult:
         if any(not isinstance(code, str) or not code.strip() for code in codes) or codes != tuple(sorted(set(codes))): raise ValueError("reason_codes must be sorted unique non-empty strings.")
         object.__setattr__(self, "claim_dispositions", dispositions); object.__setattr__(self, "pairwise_interactions", interactions); object.__setattr__(self, "reason_codes", codes)
         _text(self.explanation, "explanation"); _text(self.assessment_policy_version, "assessment_policy_version")
+
+    @property
+    def coverage_summary(self) -> ProductCoverageSummary:
+        """Return the summary derived from the exact SelectionCoverage used."""
+        coverage = self.selection_coverage
+        return ProductCoverageSummary(
+            coverage.coverage_complete,
+            coverage.has_current_claims,
+            coverage.significant_applicability_gap,
+            len(coverage.entries),
+        )
 
 
 class ProductEvaluator:
@@ -243,8 +262,17 @@ class ProductEvaluator:
         interactions = self._interactions(dispositions)
         coverage = data.selection_coverage
         status, reasons = _aggregate(dispositions, interactions, coverage)
-        summary = ProductCoverageSummary(coverage.coverage_complete, coverage.has_current_claims, coverage.significant_applicability_gap, len(coverage.entries))
-        return ProductEvaluationResult(data.vulnerability_id, data.component, status, tuple(dispositions), tuple(interactions), summary, tuple(sorted(set(reasons))), _explain(status, reasons), data.assessment_policy_version)
+        return ProductEvaluationResult(
+            vulnerability_id=data.vulnerability_id,
+            component=data.component,
+            status=status,
+            claim_dispositions=tuple(dispositions),
+            pairwise_interactions=tuple(interactions),
+            selection_coverage=coverage,
+            reason_codes=tuple(sorted(set(reasons))),
+            explanation=_explain(status, reasons),
+            assessment_policy_version=data.assessment_policy_version,
+        )
 
     def _interactions(self, dispositions):
         result = []

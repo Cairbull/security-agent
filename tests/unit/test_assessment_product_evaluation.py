@@ -34,7 +34,7 @@ def _case(claim_id, outcome=ClaimOutcome.AFFECTED, *, match=ProductMatchOutcome.
     draft = AffectedProductClaimDraft("vendor", "product", True, None, None, None, "test", None, None, None, None, None, None, ClaimParserStatus.PARSED, "/claims/{}".format(claim_id), {})
     revision_id, extraction_id = source_id + 10, source_id + 20
     selected = SelectedClaim(claim_id, 1, source_id, revision_id, extraction_id, draft)
-    ref = InventoryComponentRef(44, "nginx", False)
+    ref = InventoryComponentRef(44, "nginx", False, 1)
     match_reason = {ProductMatchOutcome.MATCH: ProductMatchReason.MATCH_EXPLICIT_ALIAS,
                     ProductMatchOutcome.NO_MATCH: ProductMatchReason.NO_MATCH_CONFIRMED_DISTINCT_PRODUCTS,
                     ProductMatchOutcome.AMBIGUOUS: ProductMatchReason.AMBIGUOUS_NO_MATCH_RULE}[match]
@@ -65,7 +65,7 @@ def _input(cases):
     from dataclasses import replace
     entries = tuple(replace(c[3].entries[0], selected_claims=(c[0].applicability.claim.selected_claim,)) for c in cases)
     coverage = SelectionCoverage(1, "policy", entries, all(e.selection_complete for e in entries), bool(entries))
-    return ProductEvaluationInput(1, first[0].applicability.component, tuple(c[0] for c in cases), tuple(c[1] for c in cases), tuple(c[2] for c in cases), coverage, "policy")
+    return ProductEvaluationInput(1, 1, first[0].applicability.component, tuple(c[0] for c in cases), tuple(c[1] for c in cases), tuple(c[2] for c in cases), coverage, "policy")
 
 
 def test_single_confirmed_affected_claim_is_affected_and_input_order_is_stable():
@@ -95,8 +95,64 @@ def test_zero_current_claims_is_unknown_even_when_coverage_is_complete():
                     selected_extraction_id=30, selected_claims=(), selection_complete=True,
                     significance=CoverageSignificance.NONE)
     coverage = replace(result[3], entries=(entry,), coverage_complete=True, has_current_claims=False)
-    data = ProductEvaluationInput(1, result[0].applicability.component, (), (), (), coverage, "policy")
+    data = ProductEvaluationInput(1, 1, result[0].applicability.component, (), (), (), coverage, "policy")
     assert ProductEvaluator(VersionScopeCompatibilityRegistry()).evaluate(data).status is ProductEvaluationStatus.UNKNOWN
+
+
+@pytest.mark.parametrize("snapshot_id", [0, -1, True])
+def test_product_evaluation_input_rejects_invalid_snapshot_ids(snapshot_id):
+    from dataclasses import replace
+
+    data = _input([_case(101)])
+    with pytest.raises(ValueError, match="inventory_snapshot_id"):
+        replace(data, inventory_snapshot_id=snapshot_id)
+
+
+def test_product_evaluation_input_rejects_snapshot_mismatch_before_claim_evaluation():
+    from dataclasses import replace
+
+    data = _input([_case(101)])
+    with pytest.raises(ValueError, match="does not match"):
+        replace(data, inventory_snapshot_id=2)
+
+
+def test_product_result_retains_exact_full_coverage_and_derives_summary():
+    data = _input([_case(101)])
+    original_entries = data.selection_coverage.entries
+
+    result = ProductEvaluator(VersionScopeCompatibilityRegistry()).evaluate(data)
+
+    assert result.component.inventory_snapshot_id == data.inventory_snapshot_id == 1
+    assert result.selection_coverage is data.selection_coverage
+    assert result.selection_coverage.entries == original_entries
+    assert result.selection_coverage.entries[0].expectation.semantic_role is ClaimSemanticRole.PRODUCT_VERSION_APPLICABILITY_ASSERTION
+    assert result.selection_coverage.entries[0].expectation.applicability is ExtractorApplicability.APPLICABLE
+    assert result.selection_coverage.entries[0].selection_status is SelectionCoverageStatus.SELECTED
+    assert result.coverage_summary.coverage_complete is data.selection_coverage.coverage_complete
+    assert result.coverage_summary.has_current_claims is data.selection_coverage.has_current_claims
+    assert result.coverage_summary.significant_applicability_gap is data.selection_coverage.significant_applicability_gap
+    assert result.coverage_summary.entry_count == len(data.selection_coverage.entries)
+
+
+def test_product_evaluator_preserves_snapshot_id_for_virtual_component():
+    from dataclasses import replace
+    from security_agent.assessment.claim_evaluation import InventoryComponentRef
+
+    case = _case(101)
+    empty_entry = replace(
+        case[3].entries[0],
+        selection_status=SelectionCoverageStatus.COMPLETED_EMPTY,
+        selected_claims=(),
+    )
+    coverage = SelectionCoverage(1, "policy", (empty_entry,), True, False)
+    component = InventoryComponentRef(None, "nginx", True, 1)
+    data = ProductEvaluationInput(1, 1, component, (), (), (), coverage, "policy")
+
+    result = ProductEvaluator(VersionScopeCompatibilityRegistry()).evaluate(data)
+
+    assert result.component == component
+    assert result.component.is_virtual is True
+    assert result.component.inventory_snapshot_id == 1
 
 
 def test_affected_plus_material_unknown_is_unknown():
@@ -135,7 +191,7 @@ def test_missing_contextual_extraction_does_not_cancel_confirmed_affected():
     expectation = SourceExtractorExpectation(12, "context_source", 22, 1, ExtractorApplicability.APPLICABLE, "context-extractor", "1", ClaimSemanticRole.CONTEXTUAL_EVIDENCE)
     missing = ExtractorCoverageResult(expectation, SelectionCoverageStatus.MISSING_EXTRACTION, None, (), False, CoverageSignificance.CONTEXTUAL_GAP)
     coverage = replace(coverage, entries=coverage.entries + (missing,), coverage_complete=False)
-    data = ProductEvaluationInput(1, case[0].applicability.component, (case[0],), (case[1],), (case[2],), coverage, "policy")
+    data = ProductEvaluationInput(1, 1, case[0].applicability.component, (case[0],), (case[1],), (case[2],), coverage, "policy")
     assert ProductEvaluator(VersionScopeCompatibilityRegistry()).evaluate(data).status is ProductEvaluationStatus.AFFECTED
 
 
@@ -146,7 +202,7 @@ def test_missing_applicability_extraction_is_a_significant_gap():
     expectation = SourceExtractorExpectation(12, "missing_source", 22, 1, ExtractorApplicability.APPLICABLE, "missing-extractor", "1", ClaimSemanticRole.PRODUCT_VERSION_APPLICABILITY_ASSERTION)
     missing = ExtractorCoverageResult(expectation, SelectionCoverageStatus.MISSING_EXTRACTION, None, (), False, CoverageSignificance.SIGNIFICANT_APPLICABILITY_GAP)
     coverage = replace(coverage, entries=coverage.entries + (missing,), coverage_complete=False)
-    data = ProductEvaluationInput(1, case[0].applicability.component, (case[0],), (case[1],), (case[2],), coverage, "policy")
+    data = ProductEvaluationInput(1, 1, case[0].applicability.component, (case[0],), (case[1],), (case[2],), coverage, "policy")
     assert ProductEvaluator(VersionScopeCompatibilityRegistry()).evaluate(data).status is ProductEvaluationStatus.UNKNOWN
 
 
@@ -167,10 +223,10 @@ def test_provenance_and_policy_mismatches_are_contract_errors():
     case = _case(101)
     wrong_scope = replace(case[2], extraction_id=999)
     with pytest.raises(ValueError, match="provenance"):
-        ProductEvaluationInput(1, case[0].applicability.component, (case[0],), (case[1],), (wrong_scope,), case[3], "policy")
+        ProductEvaluationInput(1, 1, case[0].applicability.component, (case[0],), (case[1],), (wrong_scope,), case[3], "policy")
     wrong_policy = replace(case[2], policy_version="other")
     with pytest.raises(ValueError, match="policy"):
-        ProductEvaluationInput(1, case[0].applicability.component, (case[0],), (case[1],), (wrong_policy,), case[3], "policy")
+        ProductEvaluationInput(1, 1, case[0].applicability.component, (case[0],), (case[1],), (wrong_policy,), case[3], "policy")
 
 
 @pytest.mark.parametrize(
@@ -187,7 +243,7 @@ def test_source_context_provenance_must_match_exact_coverage_expectation(field, 
     case = _case(101)
     invalid_context = replace(case[1], **{field: value})
     with pytest.raises(ValueError, match="exact SelectionCoverage expectation"):
-        ProductEvaluationInput(1, case[0].applicability.component, (case[0],),
+        ProductEvaluationInput(1, 1, case[0].applicability.component, (case[0],),
             (invalid_context,), (case[2],), case[3], "policy")
 
 
@@ -196,7 +252,7 @@ def test_version_scope_locator_must_match_selected_claim():
     case = _case(101)
     invalid_scope = replace(case[2], source_locator="/different/locator")
     with pytest.raises(ValueError, match="source_locator"):
-        ProductEvaluationInput(1, case[0].applicability.component, (case[0],),
+        ProductEvaluationInput(1, 1, case[0].applicability.component, (case[0],),
             (case[1],), (invalid_scope,), case[3], "policy")
 
 
@@ -258,7 +314,7 @@ def test_duplicate_claim_ids_are_rejected():
 def test_every_current_coverage_claim_must_have_an_evaluation_result():
     case = _case(101)
     with pytest.raises(ValueError, match="every current selected Claim"):
-        ProductEvaluationInput(1, case[0].applicability.component, (), (), (), case[3], "policy")
+        ProductEvaluationInput(1, 1, case[0].applicability.component, (), (), (), case[3], "policy")
 
 
 def test_pair_guard_preserves_disjoint_opposition_without_invalid_public_dtos():

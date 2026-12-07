@@ -77,10 +77,12 @@ class InventoryComponentRef:
     component_id: int | None
     component_type: str
     is_virtual: bool
+    inventory_snapshot_id: int
 
     def __post_init__(self) -> None:
         if self.component_id is not None and (type(self.component_id) is not int or self.component_id <= 0):
             raise ValueError("component_id must be a positive integer or None.")
+        _require_positive_id(self.inventory_snapshot_id, "inventory_snapshot_id")
         _require_text(self.component_type, "component_type")
         if type(self.is_virtual) is not bool:
             raise TypeError("is_virtual must be bool.")

@@ -39,7 +39,7 @@ from security_agent.assessment.claim_evaluation import (
 )
 
 
-COMPONENT = InventoryComponentRef(55, "nginx", False)
+COMPONENT = InventoryComponentRef(55, "nginx", False, 1)
 
 
 def _field(value=None, *, present=True, valid=True):
@@ -502,7 +502,7 @@ def test_missing_or_null_cpe_match_index_cannot_confirm_localization(context_val
 
 def test_claim_applicability_from_another_component_is_rejected():
     selected = _selected(101, "/configurations/0/nodes/0/cpeMatch/0")
-    other_ref = InventoryComponentRef(56, "nginx", False)
+    other_ref = InventoryComponentRef(56, "nginx", False, 1)
     result = ClaimApplicabilityResult(
         selected.claim, other_ref, 10, 20, 30, selected.source_locator,
         selected.product_match, selected.version_evaluation, selected.truth,
