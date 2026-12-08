@@ -56,8 +56,10 @@ from security_agent.assessment.exceptions import (
     AssessmentInputValidationError,
     AssessmentIntegrityError,
     AssessmentPersistenceError,
+    AssessmentReadTransactionError,
     AssessmentTransactionError,
 )
+from security_agent.assessment.read_transaction import assessment_read_transaction
 from security_agent.assessment.fingerprint import AssessmentFingerprintService
 from security_agent.assessment.hashing import CanonicalJSON, InputContentHasher
 from security_agent.assessment.claim_selection import (
@@ -160,8 +162,10 @@ __all__ = [
     "AssessmentInputValidationError",
     "AssessmentIntegrityError",
     "AssessmentPersistenceError",
+    "AssessmentReadTransactionError",
     "AssessmentPersistenceService",
     "AssessmentTransactionError",
+    "assessment_read_transaction",
     "ClaimSemanticRole",
     "ClaimSourceContext",
     "ClaimVersionScope",

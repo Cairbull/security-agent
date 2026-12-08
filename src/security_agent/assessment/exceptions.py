@@ -9,6 +9,10 @@ class AssessmentTransactionError(AssessmentPersistenceError):
     """The caller did not provide an active physical SQLite transaction."""
 
 
+class AssessmentReadTransactionError(RuntimeError):
+    """An Assessment physical SQLite read transaction could not be opened."""
+
+
 class AssessmentInputValidationError(AssessmentPersistenceError, ValueError):
     """An Assessment draft or one of its inputs is invalid."""
 
