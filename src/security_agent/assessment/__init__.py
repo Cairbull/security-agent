@@ -90,6 +90,7 @@ from security_agent.assessment.claim_context_preparation import (
     PreparedClaimComponentContext,
     VersionSourceKey,
 )
+from security_agent.assessment.nvd_condition_input import NvdConditionInputBuilder
 from security_agent.assessment.claim_version_scope import (
     ClaimVersionScope,
     ClaimVersionScopeBuilder,
@@ -185,6 +186,7 @@ __all__ = [
     "ClaimContextPreparer",
     "PreparedClaimComponentContext",
     "VersionSourceKey",
+    "NvdConditionInputBuilder",
     "ClaimVersionScope",
     "ClaimVersionScopeBuilder",
     "ClaimVersionScopeInput",
