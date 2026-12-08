@@ -156,7 +156,7 @@ class SelectionCoverage:
         object.__setattr__(self, "entries", entries)
         if type(self.coverage_complete) is not bool or type(self.has_current_claims) is not bool:
             raise TypeError("coverage_complete and has_current_claims must be bools.")
-        if self.coverage_complete != all(entry.selection_complete for entry in entries):
+        if self.coverage_complete != _coverage_is_complete(entries):
             raise ValueError("coverage_complete must agree with entry completeness.")
         if self.has_current_claims != any(entry.selected_claims for entry in entries):
             raise ValueError("has_current_claims must agree with selected Claims.")
@@ -277,7 +277,7 @@ def build_selection_coverage(
         vulnerability_id=vulnerability_id,
         assessment_policy_version=assessment_policy_version,
         entries=tuple(entries),
-        coverage_complete=all(item.selection_complete for item in entries),
+        coverage_complete=_coverage_is_complete(entries),
         has_current_claims=any(item.selected_claims for item in entries),
     )
 
@@ -332,6 +332,10 @@ def _entry_sort_key(entry: ExtractorCoverageResult) -> tuple[int, str, str]:
         expectation.extractor_code or "",
         expectation.extractor_version or "",
     )
+
+
+def _coverage_is_complete(entries: Sequence[ExtractorCoverageResult]) -> bool:
+    return bool(entries) and all(entry.selection_complete for entry in entries)
 
 
 def _positive(value: object, field: str) -> None:

@@ -14,6 +14,7 @@ from security_agent.assessment.selection_coverage import (
     ClaimSemanticRole,
     CoverageSignificance,
     ExtractorApplicability,
+    SelectionCoverage,
     SelectionCoverageStatus,
     SourceExtractorExpectation,
     build_selection_coverage,
@@ -223,6 +224,64 @@ def test_completed_empty_applicability_does_not_prove_not_affected():
     assert coverage.has_current_claims is False
     assert coverage.entries[0].significance is CoverageSignificance.NONE
     assert coverage.apply_missing_extraction_policy(ClaimOutcome.UNKNOWN) is ClaimOutcome.UNKNOWN
+
+
+def test_empty_selection_coverage_cannot_be_marked_complete():
+    coverage = SelectionCoverage(
+        vulnerability_id=10,
+        assessment_policy_version="assessment-policy-v1",
+        entries=(),
+        coverage_complete=False,
+        has_current_claims=False,
+    )
+
+    assert coverage.coverage_complete is False
+    assert coverage.has_current_claims is False
+
+    with pytest.raises(ValueError, match="coverage_complete"):
+        SelectionCoverage(
+            vulnerability_id=10,
+            assessment_policy_version="assessment-policy-v1",
+            entries=(),
+            coverage_complete=True,
+            has_current_claims=False,
+        )
+
+
+def test_empty_expectations_build_incomplete_coverage():
+    coverage = _coverage((), ())
+
+    assert coverage.entries == ()
+    assert coverage.coverage_complete is False
+    assert coverage.has_current_claims is False
+
+
+def test_completed_empty_is_a_complete_selection_coverage_entry():
+    coverage = _coverage(
+        (_expectation(),),
+        (_selection(20, 30, 2, "nvd-cpe", "1", status=SelectionStatus.COMPLETED_EMPTY),),
+    )
+
+    assert coverage.coverage_complete is True
+    assert coverage.has_current_claims is False
+    assert coverage.entries[0].selection_status is SelectionCoverageStatus.COMPLETED_EMPTY
+
+
+def test_missing_extraction_makes_selection_coverage_incomplete():
+    coverage = _coverage(
+        (_expectation(),),
+        (_selection(20, 30, 2, "nvd-cpe", "1", status=SelectionStatus.MISSING_EXTRACTION),),
+    )
+
+    assert coverage.coverage_complete is False
+    assert coverage.entries[0].selection_status is SelectionCoverageStatus.MISSING_EXTRACTION
+
+
+def test_unresolved_expectation_makes_selection_coverage_incomplete():
+    coverage = _coverage((_unresolved_expectation(20),), ())
+
+    assert coverage.coverage_complete is False
+    assert coverage.entries[0].selection_status is SelectionCoverageStatus.INCOMPLETE
 
 
 def test_multiple_extractors_for_one_source_remain_separate_and_order_independent():
