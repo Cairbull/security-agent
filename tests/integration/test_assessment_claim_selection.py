@@ -198,6 +198,14 @@ def test_selects_highest_revision_number_even_when_its_id_is_lower(inventory_eng
             extraction_id=current_extraction,
             locator="/current",
         )
+        # The correlation link records the Revision that supplied identifier
+        # evidence. Claim Selection independently selects the latest Revision.
+        linked_revision_id = connection.execute(
+            select(VulnerabilitySourceRecord.source_record_revision_id).where(
+                VulnerabilitySourceRecord.source_record_id == record_id
+            )
+        ).scalar_one()
+        assert linked_revision_id == revisions[1]
 
     result = _select(inventory_engine, vulnerability_id)
     selected = result.source_records[0]
