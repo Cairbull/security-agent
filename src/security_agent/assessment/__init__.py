@@ -60,6 +60,9 @@ from security_agent.assessment.exceptions import (
     AssessmentTransactionError,
 )
 from security_agent.assessment.read_transaction import assessment_read_transaction
+from security_agent.assessment.revision_payload_loader import (
+    SourceRecordRevisionPayloadLoader,
+)
 from security_agent.assessment.fingerprint import AssessmentFingerprintService
 from security_agent.assessment.hashing import CanonicalJSON, InputContentHasher
 from security_agent.assessment.claim_selection import (
@@ -190,6 +193,7 @@ __all__ = [
     "ScopeKind",
     "SourceExtractorExpectation",
     "SourceRecordSelectionResult",
+    "SourceRecordRevisionPayloadLoader",
     "SourceRecordRevisionInputDraft",
     "VulnerabilitySourceRecordInputDraft",
     "VersionDomain",
