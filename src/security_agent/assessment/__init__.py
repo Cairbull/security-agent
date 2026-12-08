@@ -85,6 +85,11 @@ from security_agent.assessment.persistence import (
     PersistedAssessment,
 )
 from security_agent.assessment.claim_source_context import ClaimSourceContext
+from security_agent.assessment.claim_context_preparation import (
+    ClaimContextPreparer,
+    PreparedClaimComponentContext,
+    VersionSourceKey,
+)
 from security_agent.assessment.claim_version_scope import (
     ClaimVersionScope,
     ClaimVersionScopeBuilder,
@@ -177,6 +182,9 @@ __all__ = [
     "assessment_read_transaction",
     "ClaimSemanticRole",
     "ClaimSourceContext",
+    "ClaimContextPreparer",
+    "PreparedClaimComponentContext",
+    "VersionSourceKey",
     "ClaimVersionScope",
     "ClaimVersionScopeBuilder",
     "ClaimVersionScopeInput",
