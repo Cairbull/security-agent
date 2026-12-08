@@ -53,6 +53,7 @@ from security_agent.assessment.dto import (
 )
 from security_agent.assessment.exceptions import (
     AssessmentHashError,
+    AssessmentInventoryVersionSchemeError,
     AssessmentInputValidationError,
     AssessmentIntegrityError,
     AssessmentPersistenceError,
@@ -62,6 +63,9 @@ from security_agent.assessment.exceptions import (
 from security_agent.assessment.read_transaction import assessment_read_transaction
 from security_agent.assessment.revision_payload_loader import (
     SourceRecordRevisionPayloadLoader,
+)
+from security_agent.assessment.inventory_snapshot_loader import (
+    InventorySnapshotLoader,
 )
 from security_agent.assessment.fingerprint import AssessmentFingerprintService
 from security_agent.assessment.hashing import CanonicalJSON, InputContentHasher
@@ -144,6 +148,7 @@ __all__ = [
     "InventoryPresence",
     "InventoryComponentData",
     "InventoryComponentRef",
+    "InventorySnapshotLoader",
     "InventoryVersionSource",
     "LeafConditionInput",
     "LogicalOperator",
@@ -162,6 +167,7 @@ __all__ = [
     "AssessmentEvidenceDraft",
     "AssessmentFingerprintService",
     "AssessmentHashError",
+    "AssessmentInventoryVersionSchemeError",
     "AssessmentInputValidationError",
     "AssessmentIntegrityError",
     "AssessmentPersistenceError",

@@ -21,5 +21,9 @@ class AssessmentIntegrityError(AssessmentPersistenceError):
     """Persisted references violate the requested Assessment scope."""
 
 
+class AssessmentInventoryVersionSchemeError(AssessmentInputValidationError):
+    """A stored Inventory version has no explicitly configured scheme."""
+
+
 class AssessmentHashError(AssessmentPersistenceError, ValueError):
     """A value cannot be normalized or hashed under the declared scheme."""
