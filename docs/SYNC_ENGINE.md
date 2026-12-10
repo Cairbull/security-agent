@@ -1,28 +1,28 @@
-# Sync Engine Runtime — архитектурная спецификация
+# Sync Engine Runtime
 
-Статус: согласованная целевая архитектура Session Lifecycle. Она отделяет уже существующую функциональность от целевого поведения; описание целевого поведения не означает, что оно реализовано.
+Status: approved target architecture for Session Lifecycle. It separates existing functionality from target behavior; describing target behavior does not mean it is implemented.
 
-## 1. Назначение и границы
+## 1. Purpose and boundaries
 
-Синхронизация разделена на планирование и исполнение. `SyncScheduler` выбирает источник, режим синхронизации и момент запуска по `SyncPolicy` и checkpoint состояния. `SyncEngine` исполняет выбранный запуск: управляет lease/fencing, `SourceRun`, логической сессией, `SyncContext`, страницами, транзакциями и checkpoint. Scheduler не выполняет сбор страниц и не меняет данные источника; Collector не выбирает режим или окно и не работает с БД.
+Synchronization is split into planning and execution. `SyncScheduler` selects the source, sync mode and start time from `SyncPolicy` and checkpoint state. `SyncEngine` executes the selected run: lease/fencing, `SourceRun`, logical session, `SyncContext`, pages, transactions and checkpoints. The Scheduler does not fetch pages or change source data; a Collector does not choose a mode or window and does not touch the database.
 
-| Компонент | Ответственность |
+| Component | Responsibility |
 |---|---|
-| Settings и SyncPolicy | Settings загружает конфигурацию; из Settings явно строится неизменяемый `SyncPolicy`, передаваемый Scheduler/Engine. Поток конфигурации: `.env → Settings → SyncPolicy`. |
-| SyncScheduler | Определяет, какой режим синхронизации наступил по расписанию и отдельным checkpoint incremental/reconciliation; передаёт выбранную работу Engine. |
-| SyncEngine | Выполняет SourceRun и SyncSession, lease/fencing, транзакции, cursor и session checkpoint, watermark, ограниченные повторы и контролируемую финализацию. |
-| Collector | Получает страницу, проверяет ответ источника и преобразует его в `CollectorPage`/`RawSourceRecord`; stateless, без БД, SourceRun, SourceSyncState и Storage. |
-| Source Registry | Хранит идентичность источника, `enabled`, историю SourceRun и SourceSyncState. |
-| Source Record Storage | Хранит идентичность исходной записи, канонизацию, hash, ревизии и проверку размера. |
-| Notification Service | Независимо доставляет уведомления. Сбой канала, включая Telegram, не меняет результат синхронизации. |
+| Settings and SyncPolicy | Settings loads configuration; an immutable `SyncPolicy` is built explicitly from Settings and passed to Scheduler/Engine. Flow: `.env → Settings → SyncPolicy`. |
+| SyncScheduler | Decides which sync mode is due from schedule and separate incremental/reconciliation checkpoints; passes the selected work to Engine. |
+| SyncEngine | Executes SourceRun and SyncSession, lease/fencing, transactions, cursor and session checkpoint, watermark, bounded retries and controlled finalization. |
+| Collector | Fetches one page, validates the source response and returns `CollectorPage`/`RawSourceRecord`; stateless, with no DB, SourceRun, SourceSyncState or Storage. |
+| Source Registry | Stores source identity, `enabled`, SourceRun history and SourceSyncState. |
+| Source Record Storage | Stores source record identity, canonicalization, hash, revisions and size checks. |
+| Notification Service | Delivers notifications independently. Channel failure, including Telegram, does not change sync result. |
 
-Session Lifecycle и специализированный Collector поддерживают NVD; общий Sync Engine также выполняет full snapshot для CISA KEV и NGINX Security. Для NVD, CISA KEV и NGINX предусмотрены source-specific correlation и Affected Products extraction там, где подтверждён CVE. Сетевые вызовы выполняются вне транзакций БД. Для NVD HTTP timeout не должен превышать 30 секунд. Lease длится 5 минут и продлевается после каждой успешно сохранённой страницы.
+Session Lifecycle and a specialized Collector support NVD; the shared Sync Engine also runs full snapshots for CISA KEV and NGINX Security. NVD, CISA KEV and NGINX have source-specific correlation and Affected Products extraction where a CVE is confirmed. Network calls run outside DB transactions. For NVD, HTTP timeout must not exceed 30 seconds. A lease lasts 5 minutes and is renewed after each successfully persisted page.
 
-## 2. Конфигурация и контракты
+## 2. Configuration and contracts
 
-Конфигурация строится явно: `.env → Settings → SyncPolicy`. Scheduler и Engine получают `SyncPolicy` как зависимость; они не читают окружение напрямую. Все параметры политики должны валидироваться при построении Settings/Policy. Состав и значения параметров, кроме явно заданных в разделе 9, не следует считать утверждёнными по умолчанию.
+Configuration is built explicitly: `.env → Settings → SyncPolicy`. Scheduler and Engine receive `SyncPolicy` as a dependency and do not read the environment directly. All policy parameters are validated when Settings/Policy are built. Parameter values not explicitly fixed in section 9 are not approved defaults.
 
-Целевой Collector получает неизменяемый контекст текущего запроса:
+The target Collector receives an immutable context for the current request:
 
 ```python
 from dataclasses import dataclass
@@ -49,30 +49,30 @@ class SyncContext:
     initial_session_started_at: datetime | None = None
 ```
 
-Контракт Collector: `fetch_page(cursor: str | None = None, context: SyncContext | None = None) -> CollectorPage`. Scheduled execution всегда вызывает его с positional cursor и непустым контекстом, построенным из сохранённого `ActiveSyncSession`; перед Fetch Engine fenced-транзакцией проверяет lease, enabled, `needs_review`, сессию и cursor. Legacy execution без сессии вызывает старый однопараметричный `fetch_page(cursor)` и не создаёт фиктивный контекст. Все даты контекста — timezone-aware UTC. Внутренние интервалы всегда полуоткрытые: `[start, end)`. Контекст описывает неизменные границы текущего окна и не содержит Engine/DB объектов, SourceRun, SourceSyncState или секретов. Cursor хранит только версионированную позицию Collector, включая NVD `startIndex`; границы окна в cursor не дублируются.
+Collector contract: `fetch_page(cursor: str | None = None, context: SyncContext | None = None) -> CollectorPage`. Scheduled execution always calls it with a positional cursor and a non-empty context built from the stored `ActiveSyncSession`; before Fetch, Engine checks lease, enabled, `needs_review`, session and cursor in a fenced transaction. Legacy execution without a session calls the old one-argument `fetch_page(cursor)` and creates no synthetic context. All context datetimes are timezone-aware UTC. Internal intervals are always half-open: `[start, end)`. The context describes fixed bounds of the current window and contains no Engine/DB objects, SourceRun, SourceSyncState or secrets. The cursor stores only a versioned Collector position, including NVD `startIndex`; window bounds are not duplicated in the cursor.
 
-Для сравнения NVD `totalResults` Collector должен получить зафиксированное значение текущего окна при каждом Fetch. Текущий `SyncContext` в этом документе такого поля не содержит; `CollectorPage` также пока не описывает возврат `totalResults`. Будущий контракт должен передавать ожидаемое значение Collector и возвращать Engine полученное значение и признак расхождения (либо эквивалентные данные через явно определённый механизм). Это требование к будущему контракту, а не описание существующих полей.
+To compare NVD `totalResults`, the Collector must receive the fixed value for the current window on every Fetch. The current `SyncContext` has no such field, and `CollectorPage` does not describe returning `totalResults`. A future contract must pass the expected value to the Collector and return the observed value plus a mismatch flag (or equivalent data through an explicitly defined mechanism). This is a future-contract requirement, not a description of existing fields.
 
-`CollectorPage.has_more` и `SyncResult.more_pages` означают, что существует следующая страница **в текущем контексте и окне**. `more_pages=False` завершает пагинацию этого окна; это само по себе не означает завершение логической сессии. `SyncResult.session_pending` означает, что SyncSession остаётся незавершённой после данного SourceRun. Например, при bounded остановке сессия pending; после последней страницы окна она также может оставаться pending, если есть следующее окно/фаза. Cursor/`next_cursor` требуется, когда `more_pages=True`; `session_pending` не подменяет это правило.
+`CollectorPage.has_more` and `SyncResult.more_pages` mean a next page exists **in the current context and window**. `more_pages=False` ends pagination for that window; it does not by itself end the logical session. `SyncResult.session_pending` means SyncSession remains unfinished after this SourceRun. For example, a bounded stop leaves it pending; after the last page of a window it may still be pending if another window/phase exists. Cursor/`next_cursor` is required when `more_pages=True`; `session_pending` does not replace this rule.
 
-Для initial session `created_at` — фиксированное время её начала. Engine копирует его в `initial_session_started_at`; в фазе catch-up сохраняется инвариант `catchup_start == created_at`. Engine строит каждый `SyncContext` из сохранённой сессии, а не из последнего времени запуска. Collector не кэширует контекст и не хранит состояние между вызовами.
+For an initial session, `created_at` is the fixed start time. Engine copies it to `initial_session_started_at`; during catch-up the invariant `catchup_start == created_at` holds. Engine builds every `SyncContext` from the stored session, not from the latest run time. The Collector neither caches context nor keeps state between calls.
 
-## 3. SourceRun, SyncSession и checkpoint
+## 3. SourceRun, SyncSession and checkpoint
 
-`SourceRun` — один технический запуск Engine с собственным lease и результатом. `SyncSession` — полная логическая синхронизация, которая может продолжаться в нескольких SourceRun. Отдельная таблица SyncSession не нужна: текущая активная сессия хранится в nullable `SourceSyncState.active_sync_session`; `NULL` означает, что активной сессии нет. Отдельное session status table не создаётся.
+`SourceRun` is one technical Engine run with its own lease and result. `SyncSession` is a complete logical synchronization that can span several SourceRuns. No separate SyncSession table is needed: the active session is stored in nullable `SourceSyncState.active_sync_session`; `NULL` means no active session. No separate session status table is created.
 
-`SourceSyncState` хранит состояние источника, cursor, lease, ошибки и checkpoint. Раздельные checkpoint расписания:
+`SourceSyncState` stores source state, cursor, lease, errors and checkpoints. Schedule checkpoints are separate:
 
-| Поле | Назначение |
+| Field | Purpose |
 |---|---|
-| `data_watermark` | Верхняя граница завершённого основного потока, используемая для incremental планирования. |
-| `last_reconciliation_upper_bound` | Верхняя граница последней завершённой reconciliation-сессии, используемая отдельно для reconciliation планирования. |
-| `active_sync_session` | Версионированный неизменяемый план незавершённой сессии и её текущая фаза/окно. |
-| `cursor` | Collector-owned позиция страницы в текущем окне. |
+| `data_watermark` | Upper bound of the completed main stream, used for incremental scheduling. |
+| `last_reconciliation_upper_bound` | Upper bound of the last completed reconciliation session, used separately for reconciliation scheduling. |
+| `active_sync_session` | Versioned immutable plan of the unfinished session and its current phase/window. |
+| `cursor` | Collector-owned page position in the current window. |
 
-Checkpoint не взаимозаменяемы. `last_success_at` остаётся временем успешного SourceRun, а не watermark данных. Scheduler определяет due отдельно для incremental и reconciliation по их checkpoint и политике расписания.
+Checkpoints are not interchangeable. `last_success_at` remains the time of a successful SourceRun, not a data watermark. Scheduler decides due separately for incremental and reconciliation from their checkpoints and schedule policy.
 
-`active_sync_session` содержит как минимум версию формата, `session_id`, mode/phase, `window_index`, `window_start`, `window_end`, `created_at` и фиксированные границы/параметры соответствующего плана. Поля, не относящиеся к режиму, могут быть `null`. Пример initial history session:
+`active_sync_session` contains at least format version, `session_id`, mode/phase, `window_index`, `window_start`, `window_end`, `created_at`, and fixed bounds/parameters of the relevant plan. Fields unrelated to the mode may be `null`. Initial history example:
 
 ```json
 {
@@ -97,129 +97,129 @@ Checkpoint не взаимозаменяемы. `last_success_at` остаётс
 }
 ```
 
-Пример показывает состояние `initial_history`: catch-up поля остаются `null`, пока сессия в этой фазе. При переходе к `initial_catchup` Engine устанавливает `catchup_start == created_at` и фиксирует `catchup_upper_bound`. Пример иллюстрирует формат `ActiveSyncSession` в текущем дереве, а не гарантию, что Engine уже сохраняет или исполняет его. Для incremental план сохраняет вычисленные `incremental_start`, `target_watermark` и применённое перекрытие. Для reconciliation сохраняются `reconciliation_start`, `reconciliation_upper_bound`, окно и применённое перекрытие. Resume использует сохранённые значения и не вычисляет границы заново из текущих настроек.
+The example shows the `initial_history` state: catch-up fields stay `null` until the session reaches that phase. On transition to `initial_catchup`, Engine sets `catchup_start == created_at` and fixes `catchup_upper_bound`. The example illustrates the `ActiveSyncSession` format in the current tree, not a guarantee that Engine already stores or executes it. For incremental, the plan stores computed `incremental_start`, `target_watermark` and the applied overlap. For reconciliation, it stores `reconciliation_start`, `reconciliation_upper_bound`, the window and the applied overlap. Resume uses stored values and does not recompute bounds from current settings.
 
-Расширенная сверка baseline `totalResults` и отметка окна для reconciliation остаются возможным будущим расширением активной сессии. Текущий NVD Collector перечитывает `totalResults` на каждом ответе, не сохраняет baseline и не требует изменения контракта/состояния сессии.
+Extending the active session with a `totalResults` baseline and a reconciliation window marker remains a possible future extension. The current NVD Collector re-reads `totalResults` on every response, stores no baseline, and needs no contract/state change.
 
-## 4. Watermark и завершение checkpoint
+## 4. Watermark and finalization
 
-`data_watermark` — фиксированная верхняя граница NVD `lastModified`, до которой полностью обработаны основной поток и все запланированные окна/фазы соответствующей сессии. Он не равен `last_success_at`, `SourceRun.finished_at`, времени HTTP-запроса или получения ответа.
+`data_watermark` is the fixed NVD `lastModified` upper bound up to which the main stream and all planned windows/phases of the session are fully processed. It is not `last_success_at`, `SourceRun.finished_at`, HTTP request time or response receipt time.
 
-Watermark соответствующего checkpoint продвигается только при полной успешной финализации соответствующей логической сессии. Для initial sync `data_watermark` остаётся `NULL` до окончания истории и catch-up. Incremental сессия обновляет основной `data_watermark`; reconciliation обновляет только `last_reconciliation_upper_bound` и не изменяет основной watermark. Bounded/failed run, ошибка страницы, потеря lease или частичная сессия не продвигают checkpoint.
+A checkpoint watermark advances only after full successful finalization of the corresponding logical session. For initial sync, `data_watermark` remains `NULL` until history and catch-up finish. An incremental session updates the main `data_watermark`; reconciliation updates only `last_reconciliation_upper_bound` and does not change the main watermark. Bounded/failed runs, page errors, lease loss or a partial session do not advance the checkpoint.
 
-Плановая reconciliation ограничена lookback диапазоном и не доказывает обработку всех более ранних дат. При пропуске расписания её диапазон может расширяться по отдельному checkpoint согласно правилам раздела 6.3.
+Scheduled reconciliation is limited to a lookback range and does not prove all earlier dates were processed. If a schedule is missed, its range may expand from a separate checkpoint under section 6.3 rules.
 
 ## 5. NVD session flows
 
-NVD CVE API 2.0 использует offset pagination `startIndex`/`resultsPerPage`, фильтры дат и ограничение диапазона запроса. Окна фиксируются Engine до первого Fetch и имеют внутренние полуоткрытые границы `[start, end)`. Внешняя API-семантика дат должна быть проверена до реализации адаптации границ. См. [официальную документацию NVD CVE API](https://nvd.nist.gov/developers/vulnerabilities).
+NVD CVE API 2.0 uses offset pagination `startIndex`/`resultsPerPage`, date filters and a request-range limit. Engine fixes windows before the first Fetch; internal bounds are half-open `[start, end)`. External API date semantics must be verified before boundary adaptation is implemented. See the [official NVD CVE API documentation](https://nvd.nist.gov/developers/vulnerabilities).
 
-### 5.1. Initial historical load
+### 5.1 Initial historical load
 
-1. Если `data_watermark IS NULL` и активной сессии нет, Scheduler выбирает initial sync, а Engine создаёт initial session.
-2. При создании фиксируются начало истории и `history_upper_bound` для фазы.
-3. `initial_history` запрашивает CVE по последовательным окнам публикации, не превышающим лимит NVD API.
-4. При переходе к `initial_catchup` Engine устанавливает `catchup_start` равным времени создания initial session (`created_at`) и фиксирует `catchup_upper_bound`. Используется `lastModified`, диапазон разбивается на окна.
-5. После всех catch-up окон Engine одной fenced транзакцией фиксирует соответствующий watermark, очищает cursor и `active_sync_session`, завершает SourceRun и освобождает lease.
+1. If `data_watermark IS NULL` and no session is active, Scheduler selects initial sync and Engine creates an initial session.
+2. On creation, fix the start of history and the phase `history_upper_bound`.
+3. `initial_history` requests CVEs over consecutive publication windows no longer than the NVD API limit.
+4. On transition to `initial_catchup`, Engine sets `catchup_start` to the initial session creation time (`created_at`) and fixes `catchup_upper_bound`. It uses `lastModified` and splits the range into windows.
+5. After all catch-up windows, Engine uses one fenced transaction to fix the watermark, clear cursor and `active_sync_session`, finish SourceRun and release the lease.
 
-Catch-up предназначен для получения CVE, изменившихся во время длительной истории. Он не гарантирует обнаружение исторической CVE, пропущенной из-за изменения offset в publication window и не менявшейся во время catch-up. Reconciliation уменьшает этот риск только для покрываемого диапазона.
+Catch-up collects CVEs changed during a long history load. It does not guarantee detection of a historical CVE missed because of offset changes in a publication window and unchanged during catch-up. Reconciliation reduces this risk only for its covered range.
 
-### 5.2. Incremental session
+### 5.2 Incremental session
 
-1. После initial session Scheduler использует `data_watermark = W` и политику incremental расписания.
-2. При создании сессии Engine фиксирует `target_watermark = U`, `incremental_start = W - overlap_days` и применённое перекрытие. Предварительное начальное перекрытие — 7 дней; оно конфигурируется.
-3. Фаза запрашивает `lastModified` в последовательных окнах до `target_watermark`.
-4. Только по полной финализации сессии `data_watermark` становится `U`.
+1. After the initial session, Scheduler uses `data_watermark = W` and the incremental schedule policy.
+2. On session creation, Engine fixes `target_watermark = U`, `incremental_start = W - overlap_days` and the applied overlap. The preliminary initial overlap is 7 days and is configurable.
+3. The phase requests `lastModified` in consecutive windows up to `target_watermark`.
+4. Only full session finalization sets `data_watermark = U`.
 
-При первом incremental запуске после initial sync начало запроса с перекрытием намеренно повторяет часть данных; Storage дедуплицирует одинаковые ревизии.
+The first incremental run after initial sync intentionally repeats data through the overlap; Storage deduplicates identical revisions.
 
-### 5.3. Reconciliation session
+### 5.3 Reconciliation session
 
-Reconciliation — отдельная сессия по `lastModified`, ограниченная lookback диапазоном. Предварительный первый lookback — 30 дней; точная периодичность запуска остаётся открытой. Для первой сессии, когда `last_reconciliation_upper_bound IS NULL`, начало — зафиксированный верхний предел минус lookback. Для последующих сессий пусть `C` — предыдущий завершённый reconciliation checkpoint, `U` — новый зафиксированный upper bound, `L` — lookback, `O` — настраиваемый overlap. Начало выбирается так, чтобы покрыть пропущенное расписание и перекрытие: более раннее из `C - O` и `U - L`. Если диапазон расширился, он режется на последовательные окна.
+Reconciliation is a separate `lastModified` session limited to a lookback range. The preliminary first lookback is 30 days; the exact run frequency remains open. For the first session, when `last_reconciliation_upper_bound IS NULL`, start is the fixed upper bound minus lookback. For later sessions, let `C` be the previous completed reconciliation checkpoint, `U` the new fixed upper bound, `L` the lookback and `O` the configurable overlap. Start at `min(C - O, U - L)` so missed schedules and overlap are covered. An expanded range is split into consecutive windows.
 
-При завершении всех окон записывается `last_reconciliation_upper_bound = U`; bounded/failed run сохраняет старый checkpoint и текущую сессию. Reconciliation не меняет `data_watermark`.
+After all windows, write `last_reconciliation_upper_bound = U`; a bounded/failed run keeps the old checkpoint and current session. Reconciliation does not change `data_watermark`.
 
-## 6. NVD pagination, интервалы и полнота
+## 6. NVD pagination, intervals and completeness
 
-### 6.1. Границы интервалов
+### 6.1 Interval boundaries
 
-Внутренние интервалы Engine имеют семантику `[start, end)` и сохраняются без изменения. NVD Collector передаёт ISO 8601 UTC с миллисекундами: начало округляется вниз, конец вверх. Таким образом, представление запроса не сужает исходный диапазон; точные миллисекундные границы остаются прежними. В проверенном эксперименте NVD включал обе границы, поэтому соседние API-запросы могут пересекаться в общей граничной точке. Дубликаты CVE безопасны для хранения благодаря дедупликации по CVE ID и hash исходного payload; изменение payload создаёт новую редакцию. Не следует трактовать это перекрытие как изменение внутренней семантики окон.
+Engine intervals have `[start, end)` semantics and are stored unchanged. The NVD Collector sends ISO 8601 UTC with milliseconds: start rounds down, end rounds up. The request representation therefore does not narrow the source range; exact millisecond boundaries remain unchanged. In the verified experiment, NVD included both boundaries, so adjacent API requests can overlap at a shared boundary point. CVE duplicates are safe to store because of deduplication by CVE ID and source payload hash; a changed payload creates a new revision. This overlap must not be treated as a change to internal window semantics.
 
-Если NVD возвращает пустую страницу при `startIndex < totalResults`, Collector сообщает ошибку парсинга вместо завершения окна. Пустая страница принимается как последняя, если `startIndex >= totalResults`. Ответы HTTP 500, 502, 503 и 504 маппятся на `CollectorNetworkError` и могут попасть в существующие ограниченные повторы Sync Engine; 404 остаётся `CollectorResponseError`.
+If NVD returns an empty page while `startIndex < totalResults`, the Collector raises a parsing error instead of ending the window. An empty page is accepted as last when `startIndex >= totalResults`. HTTP 500, 502, 503 and 504 map to `CollectorNetworkError` and may use existing bounded Sync Engine retries; 404 remains `CollectorResponseError`.
 
-### 6.2. `totalResults` по окну
+### 6.2 `totalResults` per window
 
-Текущий NVD Collector использует `totalResults` ответа для решения о наличии следующей страницы и перечитывает его на каждом запросе; значение не сохраняется в `active_sync_session`. Поскольку состав выборки может измениться, результат сравнения не трактуется как snapshot-гарантия. Изменение offset-позиций может привести к пропуску или повторной выдаче записей.
+The current NVD Collector uses the response `totalResults` to decide whether another page exists and re-reads it on every request; the value is not stored in `active_sync_session`. Because the result set can change, the comparison is not a snapshot guarantee. Shifting offset positions can skip or repeat records.
 
-`SyncContext`, `ActiveSyncSession` и `CollectorPage` не содержат baseline `totalResults` и не требуют изменения общего контракта для текущего поведения.
+`SyncContext`, `ActiveSyncSession` and `CollectorPage` contain no `totalResults` baseline and need no shared-contract change for current behavior.
 
-### 6.3. Ограничения полноты
+### 6.3 Completeness limits
 
-Offset pagination не имеет установленной здесь гарантии snapshot isolation или стабильных offset-позиций между запросами. Изменение набора результатов может привести к дублям или пропускам; архитектура не заявляет, что offset pagination lossless.
+Offset pagination has no established snapshot-isolation or stable-offset guarantee between requests here. A changing result set can cause duplicates or gaps; the architecture does not claim lossless offset pagination.
 
-Фиксированные окна, upper boundary, cursor resume, incremental overlap, reconciliation, повторное чтение `totalResults` и дедупликация уменьшают отдельные риски, но не гарантируют отсутствие пропусков. Reconciliation ограничена своим диапазоном и не является полной исторической сверкой. Нельзя заявлять exactly-once или отсутствие пропусков.
+Fixed windows, upper bounds, cursor resume, incremental overlap, reconciliation, re-reading `totalResults` and deduplication reduce individual risks but do not guarantee zero gaps. Reconciliation is bounded and is not a full historical comparison. Do not claim exactly-once or zero gaps.
 
-## 7. Планирование и исполнение SourceRun
+## 7. Scheduling and SourceRun execution
 
-### 7.1. Выбор работы Scheduler
+### 7.1 Scheduler work selection
 
-Scheduler вычисляет due отдельно для incremental и reconciliation по `SyncPolicy` и их checkpoint. Initial выбирается, если основной watermark отсутствует и активной сессии нет. Если активная сессия существует, она имеет приоритет и продолжается независимо от того, что другое расписание стало due. Если одновременно due и incremental, и reconciliation, incremental выбирается первым; reconciliation может быть выбрана при следующем запуске, если остаётся due. Это правило выбора не переносит ответственность за планирование в Engine.
+Scheduler computes due separately for incremental and reconciliation from `SyncPolicy` and their checkpoints. Initial is selected when the main watermark is absent and no session is active. An active session takes priority and continues regardless of other schedules becoming due. If incremental and reconciliation are both due, incremental is selected first; reconciliation may be selected on the next run if still due. This selection rule does not move scheduling responsibility into Engine.
 
-### 7.2. Создание и resume SourceRun
+### 7.2 SourceRun creation and resume
 
-Engine в короткой транзакции SQLite `BEGIN IMMEDIATE`:
+Engine performs a short SQLite `BEGIN IMMEDIATE` transaction:
 
-1. Находит включённый Source и проверяет активное владение.
-2. При действующем lease отклоняет параллельный запуск.
-3. При истёкшем lease закрывает прежний running SourceRun как `RUN_INTERRUPTED`, учитывает отказ один раз и сохраняет ранее committed cursor/session/checkpoint.
-4. Создаёт новый SourceRun и lease, читает checkpoint и активную сессию.
-5. При наличии валидной активной сессии продолжает её неизменённый план; при отсутствии создаёт выбранный Scheduler режим.
-6. Строит `SyncContext` и вызывает Collector.
+1. Find an enabled Source and verify active ownership.
+2. Reject a parallel run while a valid lease exists.
+3. For an expired lease, close the previous running SourceRun as `RUN_INTERRUPTED`, count the failure once and keep previously committed cursor/session/checkpoint.
+4. Create a new SourceRun and lease; read checkpoint and active session.
+5. If a valid active session exists, continue its unchanged plan; otherwise create the mode selected by Scheduler.
+6. Build `SyncContext` and call the Collector.
 
-Ни один watermark не меняется вне проверки текущего `active_run_id`, running SourceRun и действующего lease.
+No watermark changes outside verification of the current `active_run_id`, running SourceRun and valid lease.
 
-### 7.3. Планирование окон и страниц
+### 7.3 Window and page planning
 
-Окна рассчитывает Engine или его чистая доменная функция, не Collector и не cursor parser. До первого Fetch Engine сохраняет `window_index=0`, `window_start`, `window_end` и фиксированные границы всей фазы в `active_sync_session`. Максимальная длительность NVD date-filter окна определяется ограничением API. После полной пагинации окна Engine атомарно сохраняет следующее окно/фазу и начальный cursor. После последнего окна Engine переходит к следующей фазе либо завершает логическую сессию.
+Engine or its pure domain function computes windows, not the Collector or cursor parser. Before the first Fetch, Engine stores `window_index=0`, `window_start`, `window_end` and the fixed bounds of the whole phase in `active_sync_session`. Maximum NVD date-filter window length is set by the API limit. After fully paginating a window, Engine atomically stores the next window/phase and initial cursor. After the last window, Engine moves to the next phase or finishes the logical session.
 
-На resume Engine загружает сохранённые границы и не пересчитывает их. Для новой страницы того же окна передаёт сохранённый cursor; для нового окна Collector получает начальную позицию. `more_pages` отражает только наличие страницы в этом окне, а `session_pending` — незавершённость полной SyncSession.
+On resume, Engine loads stored bounds and does not recompute them. For a new page in the same window it passes the stored cursor; for a new window the Collector receives the initial position. `more_pages` reflects only a page in this window; `session_pending` reflects an unfinished full SyncSession.
 
-### 7.4. Транзакции и bounded runs
+### 7.4 Transactions and bounded runs
 
-HTTP выполняется вне транзакции. Перед Fetch и перед сохранением Engine проверяет enabled, lease и fencing. В одной транзакции сохраняются записи страницы, correlation, результаты Affected Products extraction/persistence, cursor/checkpoint страницы, счётчики SourceRun и продление lease.
+HTTP runs outside a transaction. Before Fetch and before persistence, Engine checks enabled, lease and fencing. One transaction stores page records, correlation, Affected Products extraction/persistence results, page cursor/checkpoint, SourceRun counters and lease renewal.
 
-Финальная страница полной сессии, её записи, очистка cursor/session, продвижение соответствующего watermark/checkpoint, успешное завершение SourceRun/SourceSyncState и освобождение lease фиксируются атомарно.
+The final page of a full session, its records, cursor/session clearing, the corresponding watermark/checkpoint advance, successful SourceRun/SourceSyncState completion and lease release are committed atomically.
 
-`max_pages` ограничивает число сохранённых страниц одного SourceRun. При достижении лимита SourceRun успешно завершается, lease освобождается, активная сессия и checkpoint продолжения сохраняются. Результат имеет `session_pending=True`; `more_pages` определяется наличием следующей страницы текущего окна. Следующий SourceRun продолжает эту же сессию с новым lease. Частичный прогресс не считается завершением сессии.
+`max_pages` limits persisted pages per SourceRun. At the limit, SourceRun succeeds, the lease is released, and the active session and continuation checkpoint are kept. The result has `session_pending=True`; `more_pages` reflects whether the current window has another page. The next SourceRun continues the same session with a new lease. Partial progress is not session completion.
 
-### 7.5. Ошибки, crash и takeover
+### 7.5 Errors, crash and takeover
 
-- Ошибка до commit страницы откатывает данные и checkpoint этой страницы; следующий запуск повторяет её с последней сохранённой позиции.
-- Crash после commit страницы оставляет записи и cursor согласованными.
-- Ошибка после нескольких committed страниц сохраняет эти данные, cursor и активную сессию; watermark не продвигается.
-- При истечении lease во время Fetch прежний владелец отбрасывает ответ при проверке fencing; новый владелец продолжает с последнего committed состояния.
-- Поздний сбой не продвигает watermark, пока все окна и фазы соответствующей сессии не завершены.
-- Некорректный cursor, JSON сессии или противоречивый checkpoint приводят к fail closed; автоматический сброс состояния запрещён.
+- An error before page commit rolls back that page's data and checkpoint; the next run repeats it from the last persisted position.
+- A crash after page commit leaves records and cursor consistent.
+- An error after several committed pages keeps that data, cursor and active session; the watermark does not advance.
+- If the lease expires during Fetch, the old owner discards the response during fencing; the new owner continues from the last committed state.
+- A late failure does not advance the watermark until all windows and phases of the session finish.
+- An invalid cursor, session JSON or contradictory checkpoint fails closed; automatic state reset is forbidden.
 
-## 8. Восстановление и ошибки целостности
+## 8. Recovery and integrity errors
 
-Legacy cursor без валидной соответствующей активной сессии не интерпретируется как checkpoint для новой модели. Engine fail closed и не сбрасывает cursor/session автоматически.
+A legacy cursor without a valid matching active session is not interpreted as a checkpoint for the new model. Engine fails closed and does not reset cursor/session automatically.
 
-Recovery CLI предоставляет оператору явный выбор с подтверждением:
+Recovery CLI gives the operator an explicit, confirmed choice:
 
-- **resume** — продолжить существующую валидную сессию без изменения её фиксированных границ;
-- **reset** — контролируемо закрыть старую сессию и создать новую сессию с начальной позицией выбранного режима.
+- **resume** — continue an existing valid session without changing fixed bounds;
+- **reset** — controllably close the old session and create a new one at the initial position of the selected mode.
 
-Recovery выполняется транзакционно с проверкой lease/fencing. Для `needs_review` восстановление также требует явного подтверждения оператора. Обычное завершение SourceRun не сбрасывает счётчик ошибок парсинга страницы. При malformed session JSON или inconsistent checkpoint Engine останавливается без попытки починить состояние автоматически.
+Recovery runs transactionally with lease/fencing checks. For `needs_review`, recovery also requires explicit operator confirmation. Normal SourceRun completion does not reset the page parsing error counter. On malformed session JSON or an inconsistent checkpoint, Engine stops without attempting automatic repair.
 
-## 9. Политика ошибок и уведомлений
+## 9. Error and notification policy
 
-### 9.1. Сетевые ошибки и ограничение SourceRun
+### 9.1 Network errors and SourceRun limit
 
-Временные сетевые ошибки получают ограниченные retries внутри SourceRun, затем ожидают следующего планового запуска. Начальные настраиваемые значения: 3 HTTP-вызова всего, включая первый; задержки между тремя попытками — 10 и 30 секунд; 60 секунд — настраиваемый максимальный backoff для будущих retry sequences, а не третья задержка в этой последовательности. Общий лимит времени SourceRun — настраиваемые 5 минут. После исчерпания retries сессия/checkpoint сохраняются для продолжения по расписанию.
+Transient network errors get bounded retries within SourceRun, then wait for the next scheduled run. Initial configurable values: 3 HTTP calls total including the first; delays between the three attempts are 10 and 30 seconds; 60 seconds is the configurable maximum backoff for future retry sequences, not the third delay here. The total SourceRun time limit is configurable at 5 minutes. After retries are exhausted, session/checkpoint are kept for continuation on schedule.
 
-### 9.2. Ошибки парсинга и `needs_review`
+### 9.2 Parsing errors and `needs_review`
 
-Ошибки парсинга учитываются для конкретной проблемной страницы внутри одной SyncSession и сохраняются между SourceRun. Идентификатор страницы определяется так:
+Parsing errors are counted per problematic page within one SyncSession and persist across SourceRuns. Page identity:
 
 ```text
 cursor_fingerprint = SHA256("cursor:null")                         # cursor is null
@@ -227,49 +227,49 @@ cursor_fingerprint = SHA256("cursor:text:" + UTF8(cursor))          # cursor is 
 page_error_key = SHA256(UTF8(JSON([session_id, phase, window_index, cursor_fingerprint])))
 ```
 
-JSON сериализуется компактно, без пробелов и с `ensure_ascii=False`; итоговые хеши записываются строчными hex-символами. `cursor_fingerprint` — криптографический хеш текущего cursor; исходный cursor не сохраняется как идентификатор ошибки. Отдельный префикс для `null` отличает начальную страницу от пустой текстовой строки. Счётчик относится к одной странице в одной SyncSession; переход к другой фазе или окну даёт другой ключ. Ключ и соответствующая страница должны распознаваться между разными SourceRun.
+JSON is serialized compactly, without spaces and with `ensure_ascii=False`; final hashes are lowercase hex. `cursor_fingerprint` is a cryptographic hash of the current cursor; the raw cursor is not stored as the error identifier. The distinct `null` prefix separates the initial page from an empty text string. The counter applies to one page in one SyncSession; another phase or window produces another key. The key and page must be recognized across SourceRuns.
 
-Первая ошибка планирует повтор через 15 минут. Вторая ошибка той же страницы переводит NVD в `needs_review`. Счётчик не сбрасывается при обычном завершении SourceRun.
+The first error schedules a retry in 15 minutes. A second error on the same page moves NVD to `needs_review`. The counter is not reset by normal SourceRun completion.
 
-Модель и миграция `0007_scheduler_state` задают `SyncPageError` для идентификации проблемной страницы и хранения retry metadata; `0008_source_run_diagnostic_context` добавляет безопасный diagnostic context к SourceRun. Полный lifecycle накопления page-error counters и операторского recovery остаётся отдельной незавершённой частью.
+Model and migration `0007_scheduler_state` define `SyncPageError` for page identity and retry metadata; `0008_source_run_diagnostic_context` adds safe diagnostic context to SourceRun. The full page-error counter lifecycle and operator recovery remain unfinished.
 
-`needs_review` хранится в SourceSyncState и блокирует создание новых NVD-сессий; другие источники продолжают работать. Выход из `needs_review` требует явного подтверждения оператора через recovery CLI. Для него доступны подтверждённые оператором resume существующей сессии или controlled reset с созданием новой сессии. Политика не предполагает автоматического сброса счётчика.
+`needs_review` is stored in SourceSyncState and blocks new NVD sessions; other sources keep running. Leaving `needs_review` requires explicit operator confirmation through recovery CLI: confirmed resume of the existing session or a controlled reset with a new session. No automatic counter reset is assumed.
 
-### 9.3. Контролируемые ошибки и уведомления
+### 9.3 Controlled errors and notifications
 
-Текущие классы Collector ошибок отображаются в контролируемые коды: `COLLECTOR_NETWORK_ERROR`, `COLLECTOR_TIMEOUT_ERROR`, `COLLECTOR_RATE_LIMIT_ERROR`, `COLLECTOR_RESPONSE_ERROR`, `COLLECTOR_PARSING_ERROR`, `COLLECTOR_CURSOR_ERROR`. Некорректный DTO — `INVALID_COLLECTOR_PAGE`, некорректный payload — `SOURCE_RECORD_INVALID`. Ошибки извлечения или сохранения Affected Products получают source-specific коды `NVD_EXTRACTION_ERROR`, `NGINX_EXTRACTION_ERROR` и `CISA_EXTRACTION_ERROR`; SQLAlchemy ошибки классифицируются как `DATABASE_ERROR`. Цикл cursor — `CURSOR_CYCLE`; неизвестное исключение — `SYNC_INTERNAL_ERROR`.
+Collector error classes map to controlled codes: `COLLECTOR_NETWORK_ERROR`, `COLLECTOR_TIMEOUT_ERROR`, `COLLECTOR_RATE_LIMIT_ERROR`, `COLLECTOR_RESPONSE_ERROR`, `COLLECTOR_PARSING_ERROR`, `COLLECTOR_CURSOR_ERROR`. Invalid DTO is `INVALID_COLLECTOR_PAGE`; invalid payload is `SOURCE_RECORD_INVALID`. Affected Products extraction/persistence errors get source-specific `NVD_EXTRACTION_ERROR`, `NGINX_EXTRACTION_ERROR` and `CISA_EXTRACTION_ERROR`; SQLAlchemy errors are `DATABASE_ERROR`. Cursor cycle is `CURSOR_CYCLE`; unknown exceptions are `SYNC_INTERNAL_ERROR`.
 
-Notification Service отделён от SyncEngine. Временные ошибки группируются с cooldown; ошибки парсинга и сохранения вызывают уведомление; критические ошибки целостности и checkpoint уведомляются немедленно. Недоступность Telegram или другого транспорта не меняет итог синхронизации и не должна терять состояние её checkpoint.
+Notification Service is separate from SyncEngine. Transient errors are grouped with cooldown; parsing and persistence errors notify; critical integrity and checkpoint errors notify immediately. Telegram or another transport being unavailable does not change the sync result and must not lose checkpoint state.
 
-## 10. Схема, миграции и совместимость
+## 10. Schema, migrations and compatibility
 
-Существующие миграции не редактируются. В текущем рабочем дереве уже присутствует отдельная migration `0006_source_sync_session_state`, добавляющая nullable `data_watermark`, `active_sync_session` и `last_reconciliation_upper_bound` в `source_sync_state`; модель `SourceSyncState` содержит соответствующие поля. Наличие файлов в рабочем дереве не означает, что миграция применена к любой существующей базе.
+Existing migrations are not edited. The current working tree already contains migration `0006_source_sync_session_state`, which adds nullable `data_watermark`, `active_sync_session` and `last_reconciliation_upper_bound` to `source_sync_state`; the `SourceSyncState` model has the corresponding fields. Files in the working tree do not mean the migration is applied to any existing database.
 
-Миграция 0006 оставляет новые поля существующих источников пустыми и не меняет cursor автоматически, не пересчитывает `last_success_at` и не утверждает полноту прежних сборов. Перед использованием нового NVD session lifecycle старый cursor без валидной сессии требует explicit recovery; автоматический reset запрещён.
+Migration 0006 leaves new fields of existing sources empty and does not change the cursor automatically, recompute `last_success_at` or assert completeness of prior collections. Before using the new NVD session lifecycle, an old cursor without a valid session requires explicit recovery; automatic reset is forbidden.
 
-`SourceRun.status` остаётся `running`, `succeeded` или `failed`; отдельный статус `partial` и отдельная SyncSession таблица не добавляются. `SourceSyncState.status` ограничен значениями `never_run`, `running`, `succeeded`, `failed`; `needs_review` хранится отдельным boolean-флагом состояния.
+`SourceRun.status` remains `running`, `succeeded` or `failed`; no separate `partial` status or SyncSession table is added. `SourceSyncState.status` is limited to `never_run`, `running`, `succeeded`, `failed`; `needs_review` is a separate boolean state flag.
 
-Схема `SyncPageError` введена migration `0007_scheduler_state`; migration `0008_source_run_diagnostic_context` добавляет диагностический контекст к SourceRun. Полный lifecycle page-error counters и recovery не реализован. NVD `totalResults` baseline и reconciliation window flag не сохраняются: Collector перечитывает `totalResults` в каждом ответе, а полнота offset pagination ограничена описанным выше поведением. Source Record Storage для этого не менялся.
+The `SyncPageError` schema is introduced by migration `0007_scheduler_state`; migration `0008_source_run_diagnostic_context` adds diagnostic context to SourceRun. The full page-error counter lifecycle and recovery are not implemented. NVD `totalResults` baseline and reconciliation window flag are not stored: the Collector re-reads `totalResults` on every response, and offset-pagination completeness is limited as described above. Source Record Storage was not changed for this.
 
-## 11. Открытые вопросы
+## 11. Open questions
 
-Следующие вопросы остаются открытыми и не разрешаются этой спецификацией:
+Not resolved by this specification:
 
-1. Подтверждённая API семантика включительности/точности границ NVD, необходимая для перевода `[start, end)` без дыр. Доменное начало Initial History агента зафиксировано как `1999-01-01T00:00:00Z`; это не утверждение о полноте NVD с этой даты.
-2. Точная периодичность запуска reconciliation; формула покрытия диапазона при задержке или пропуске расписания задана в разделе 5.3.
-3. Нужны ли `session_id` и дополнительные session audit поля в SourceRun; в MVP их можно получить из `active_sync_session`.
-4. Официальные фактические NVD rate limits, API key policy и безопасный темп запросов; эти значения необходимо проверить до NVD Collector.
-5. Поддерживает ли NVD API стабильный порядок или snapshot для выборки; гарантия snapshot pagination здесь не установлена.
-6. Как recovery CLI идентифицирует конкретную проблемную страницу для resume после parsing error, если Collector не может выдать следующий cursor. Реализация должна соответствовать утверждённому per-page счётчику и не сбрасывать его молча.
+1. Confirmed NVD API inclusivity/precision of boundaries needed to map `[start, end)` without gaps. The agent's initial-history start is fixed at `1999-01-01T00:00:00Z`; this is not a claim that NVD is complete from that date.
+2. Exact reconciliation run frequency; the range-coverage formula for delayed or missed schedules is defined in section 5.3.
+3. Whether `session_id` and additional session audit fields are needed in SourceRun; in MVP they can be read from `active_sync_session`.
+4. Official actual NVD rate limits, API key policy and safe request pace; verify before the NVD Collector is finalized.
+5. Whether the NVD API supports stable ordering or a snapshot for a query; snapshot pagination is not established here.
+6. How recovery CLI identifies the specific problem page for resume after a parsing error when the Collector cannot produce the next cursor. Implementation must follow the approved per-page counter and must not silently reset it.
 
-## 12. Текущая реализация и границы целевой архитектуры
+## 12. Current implementation and target boundaries
 
-В текущем дереве есть SourceRun, SourceSyncState, SQLite lease/fencing, транзакционное сохранение страниц и cursor, `SyncContext` DTO, versioned `ActiveSyncSession` JSON codec, `SyncPolicy`, Clock/Sleeper, SyncScheduler, `SqliteSchedulerRepository`, `run_scheduled_sync()` и `SyncStaleDecisionError`. Миграции 0006–0008 добавляют session/checkpoint и диагностику ошибок страниц; наличие миграций не означает, что они применены к каждой базе.
+The current tree contains SourceRun, SourceSyncState, SQLite lease/fencing, transactional page and cursor persistence, `SyncContext` DTO, versioned `ActiveSyncSession` JSON codec, `SyncPolicy`, Clock/Sleeper, SyncScheduler, `SqliteSchedulerRepository`, `run_scheduled_sync()` and `SyncStaleDecisionError`. Migrations 0006–0008 add session/checkpoint and page-error diagnostics; their presence does not mean they are applied to every database.
 
-Для scheduled `run_source_sync` создание новой ActiveSyncSession и восстановление существующей выполняются при захвате lease. Проверка решения, создание SourceRun, lease и сохранение нового session plan атомарны; новый план сохраняется до Fetch. Initial History использует постоянную нижнюю границу `1999-01-01T00:00:00Z`. При resume Engine проверяет JSON/version и session ID, сохраняет границы плана и cursor; cursor без сессии приводит к fail closed. Перед каждым scheduled Fetch Engine повторно проверяет lease/fencing, enabled, `needs_review`, сохранённый план и ожидаемый cursor в fenced-транзакции и формирует SyncContext из прочитанного плана. Прямой legacy-вызов `run_source_sync` без ScheduleDecision сохраняет прежнее поведение без создания SyncSession и вызывает Collector только с cursor. `SyncResult.session_pending` отражает наличие незавершённой логической сессии независимо от `more_pages`, который относится к текущему окну.
+For scheduled `run_source_sync`, creating a new ActiveSyncSession and restoring an existing one happen while acquiring the lease. Decision validation, SourceRun/lease creation and new session plan persistence are atomic; the plan is stored before Fetch. Initial History uses the fixed lower bound `1999-01-01T00:00:00Z`. On resume, Engine validates JSON/version and session ID, keeps plan bounds and cursor; a cursor without a session fails closed. Before every scheduled Fetch, Engine rechecks lease/fencing, enabled, `needs_review`, the stored plan and expected cursor in a fenced transaction, then builds SyncContext from the read plan. Direct legacy `run_source_sync` without ScheduleDecision keeps prior behavior, creates no SyncSession and calls the Collector with cursor only. `SyncResult.session_pending` reflects an unfinished logical session independently of `more_pages`, which applies to the current window.
 
-Session Lifecycle реализован для Initial, Incremental и Reconciliation. Terminal finalization incremental session атомарно продвигает `data_watermark` и `last_incremental_completed_at`; reconciliation finalization обновляет `last_reconciliation_upper_bound` и `last_reconciliation_completed_at`, не меняя основной watermark. Terminal-транзакция сохраняет финальную страницу, очищает сессию и cursor, завершает SourceRun/SourceSyncState и освобождает lease. После неё `session_pending=False`; bounded остановка до неё сохраняет сессию и checkpoint продолжения для resume.
+Session Lifecycle is implemented for Initial, Incremental and Reconciliation. Incremental terminal finalization atomically advances `data_watermark` and `last_incremental_completed_at`; reconciliation finalization updates `last_reconciliation_upper_bound` and `last_reconciliation_completed_at` without changing the main watermark. The terminal transaction persists the final page, clears session and cursor, finishes SourceRun/SourceSyncState and releases the lease. Afterwards `session_pending=False`; a bounded stop before that keeps the session and continuation checkpoint for resume.
 
-Ограничения текущей фазы: deadline проверяется после возврата из Fetch и после сохранения страницы; если после сохранения остаются страницы, SourceRun завершается с сохранённым cursor до следующего Fetch. Deadline не может прервать уже выполняющийся блокирующий `Collector.fetch_page()`. Recovery CLI и полный lifecycle parsing-счётчика ещё не реализованы; передача NVD `totalResults` между Fetch и Notification Service также отсутствует. `SyncContext` и `ActiveSyncSession` не хранят `totalResults`.
+Current phase limits: deadline is checked after Fetch returns and after page persistence; if pages remain after persistence, SourceRun ends with the saved cursor until the next Fetch. Deadline cannot interrupt an already blocking `Collector.fetch_page()`. Recovery CLI and the full parsing-counter lifecycle are not implemented; NVD `totalResults` transfer between Fetch and Notification Service is also absent. `SyncContext` and `ActiveSyncSession` do not store `totalResults`.
 
-Этот документ описывает утверждённое целевое поведение и отдельно отмечает реализованные компоненты; само наличие целевого контракта не означает, что он уже доступен в runtime.
+This document defines approved target behavior and separately marks implemented components; the existence of a target contract does not mean it is available at runtime.

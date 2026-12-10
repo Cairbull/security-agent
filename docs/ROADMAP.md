@@ -1,146 +1,146 @@
 # Roadmap
 
-Подготовительное исследование предшествует семи этапам реализации. Этапы выполняются последовательно; переход дальше — после проверки критериев завершения. MVP включает глобальный мониторинг и оценку потенциальной применимости к вручную заданному inventory собственного VPS. Автоматический сбор с VPS отложен до этапа 6.
+Preparation precedes seven implementation stages. Stages run sequentially; move on only after checking completion criteria. MVP includes global monitoring and potential-applicability assessment against a manually specified inventory of the owner's VPS. Automated VPS collection is deferred to Stage 6.
 
-## Подготовка. Исследование и решения MVP (вне семи этапов)
+## Preparation — research and MVP decisions (outside the seven stages)
 
-**Цель:** закрыть необходимые архитектурные и источниковые решения до реализации.
+**Goal:** close required architecture and source decisions before implementation.
 
-**Задачи:**
-- заполнить Source Registry для NVD, CISA KEV, NGINX Security и кандидатов на официальные advisories Linux-дистрибутивов;
-- исследовать форматы, IDs, обновления, исторические данные, rate limits, атрибуцию и качество affected-version данных;
-- определить компоненты inventory MVP: обязательно OS и Nginx, добавочные компоненты — только после отдельного утверждения;
-- выбрать конкретный Linux-дистрибутив для оценки пакетных advisories; до этого решения целевая ОС остаётся открытой;
-- определить поля ручного inventory, provenance, evidence, статусы оценки и правила обработки конфликта upstream/vendor;
-- зафиксировать минимальные HTTP/security limits и сценарии Outbox/SQLite/backup.
+**Tasks:**
+- Fill the Source Registry for NVD, CISA KEV, NGINX Security and candidate official Linux distribution advisories.
+- Research formats, IDs, updates, historical data, rate limits, attribution and affected-version data quality.
+- Define MVP inventory components: OS and Nginx required; additional components only after separate approval.
+- Select the Linux distribution for package advisory assessment; until then the target OS remains open.
+- Define manual inventory fields, provenance, evidence, assessment statuses and upstream/vendor conflict rules.
+- Fix minimum HTTP/security limits and Outbox/SQLite/backup scenarios.
 
-**Результат:** спецификация MVP, заполненный реестр источников с решениями и список явно открытых вопросов.
+**Result:** MVP specification, populated source registry with decisions, and a list of explicitly open questions.
 
-**Критерии завершения:** для каждого источника MVP подтверждены официальный интерфейс и устойчивый ID либо источник отложен; выбор конкретного Linux-дистрибутива зафиксирован как решение этой фазы; неизвестные характеристики не представлены как факты.
+**Completion criteria:** for every MVP source, the official interface and stable ID are confirmed or the source is deferred; the Linux distribution choice is recorded as a decision of this phase; unknown characteristics are not presented as facts.
 
-**Зависимости:** нет.
+**Dependencies:** none.
 
-## Этап 1. Core, SQLite и ручной inventory CLI
+## Stage 1 — Core, SQLite and manual inventory CLI
 
-**Цель:** создать минимальную локальную основу и позволить оператору описать обязательные компоненты VPS.
+**Goal:** create a minimal local foundation and let the operator describe required VPS components.
 
-**Задачи:**
-- создать каркас Python Modular Monolith, конфигурацию и безопасное логирование;
-- определить/создать схему для Source, исходных записей/редакций, Advisory, Vulnerability, claims и provenance;
-- добавить Asset, InventorySnapshot и Component для ОС/дистрибутива и Nginx;
-- реализовать CLI-команды ручного добавления, просмотра и обновления inventory;
-- подготовить миграции SQLite и локальную структуру настроек без секретов в Git.
+**Tasks:**
+- Create the Python modular-monolith skeleton, configuration and safe logging.
+- Define/create schema for Source, source records/revisions, Advisory, Vulnerability, claims and provenance.
+- Add Asset, InventorySnapshot and Component for OS/distribution and Nginx.
+- Implement CLI commands to add, view and update inventory manually.
+- Prepare SQLite migrations and local settings without secrets in Git.
 
-**Результат:** воспроизводимая локальная база с ручным inventory и прослеживаемыми исходными записями.
+**Result:** reproducible local database with manual inventory and traceable source records.
 
-**Критерии завершения:** повторный ввод не создаёт дублей; версии пакета и upstream хранятся раздельно; snapshot показывает время и полноту; миграции работают на временной тестовой БД.
+**Completion criteria:** repeated input creates no duplicates; package and upstream versions are stored separately; the snapshot shows time and completeness; migrations work on a temporary test database.
 
-**Зависимости:** подготовительное исследование.
+**Dependencies:** preparation.
 
-## Этап 2. Collectors и нормализация
+## Stage 2 — Collectors and normalization
 
-**Цель:** собирать выбранные официальные источники с сохранением provenance и изменений.
+**Goal:** collect selected official sources while preserving provenance and changes.
 
-**Задачи:**
-- реализовать collectors только для источников, утверждённых фазой 0 (NVD, CISA KEV и NGINX Security используют общий Sync Engine с source-specific lifecycle);
-- валидировать ответы, соблюдать timeouts, redirects, размер, rate limits и пагинацию;
-- сохранять source record/revision, даты источника, время получения и обновлять checkpoint только после полного успешного участка;
-- нормализовать связи Advisory/Vulnerability и затронутые продуктовые утверждения.
+**Tasks:**
+- Implement collectors only for sources approved in Phase 0 (NVD, CISA KEV and NGINX Security use the shared Sync Engine with source-specific lifecycle).
+- Validate responses and respect timeouts, redirects, size, rate limits and pagination.
+- Store source record/revision, source dates and fetch time; update checkpoint only after a fully successful segment.
+- Normalize Advisory/Vulnerability links and affected-product statements.
 
-**Результат:** идемпотентное локальное обновление источников без потери контекста происхождения.
+**Result:** idempotent local source updates without losing origin context.
 
-**Критерии завершения:** повторный сбор не создаёт дублей; сбой/неполный ответ не продвигает checkpoint; изменения исходной записи обнаруживаются; обычная проверка использует fixtures/mock HTTP, а не реальные API.
+**Completion criteria:** repeated collection creates no duplicates; a failure/incomplete response does not advance the checkpoint; source record changes are detected; normal checks use fixtures/mock HTTP, not real APIs.
 
-**Зависимости:** подготовительное исследование и этап 1.
+**Dependencies:** preparation and Stage 1.
 
-## Этап 3. Vulnerability Intelligence
+## Stage 3 — Vulnerability Intelligence
 
-**Статус:** завершён.
+**Status:** completed.
 
-**Цель:** собирать и сохранять сведения об уязвимостях и исходные утверждения о затронутых продуктах с проверяемой корреляцией и provenance.
+**Goal:** collect and store vulnerability data and source affected-product statements with verifiable correlation and provenance.
 
-**Завершённые компоненты:**
-- источники NVD, CISA KEV и NGINX Security Advisories;
-- Vulnerability correlation и связь исходных записей с подтверждёнными идентификаторами;
-- извлечение Affected Products для поддержанных форматов источников и общее persistence с привязкой к source revision;
-- интеграция source-specific extraction в Sync Engine.
+**Completed components:**
+- NVD, CISA KEV and NGINX Security Advisories sources;
+- vulnerability correlation and linking source records to confirmed identifiers;
+- Affected Products extraction for supported source formats and shared persistence tied to the source revision;
+- source-specific extraction integration in Sync Engine.
 
-**Граница этапа:** сохранённые claims являются исходными утверждениями источников; они не являются оценкой применимости к установленному inventory.
+**Stage boundary:** stored claims are source statements; they are not an assessment of applicability to the installed inventory.
 
-**Зависимости:** этапы 1–2.
+**Dependencies:** Stages 1–2.
 
-## Этап 4. Vulnerability Assessment & Evidence
+## Stage 4 — Vulnerability Assessment & Evidence
 
-**Цель:** объяснимо оценивать уязвимости относительно ручного inventory.
+**Goal:** explainably assess vulnerabilities against the manual inventory.
 
-**Задачи:**
-- реализовать product/version matching с учётом источника, платформы и формата версий;
-- сохранять Evidence и основания статусов `affected`, `not_affected`, `unknown`, `needs_review`;
-- учитывать официальные advisories дистрибутива и security backports для Nginx/OS packages;
-- формировать события о новых/изменённых уязвимостях и потенциально затронутых компонентах;
-- определить значимость изменений для дедупликации и уведомлений.
+**Tasks:**
+- Implement product/version matching accounting for source, platform and version format.
+- Store Evidence and the basis for `affected`, `not_affected`, `unknown` and `needs_review`.
+- Account for official distribution advisories and security backports for Nginx/OS packages.
+- Generate events for new/changed vulnerabilities and potentially affected components.
+- Define change significance for deduplication and notifications.
 
-**Результат:** Assessment связан с исходными утверждениями и inventory snapshot и объясняет результат.
+**Result:** Assessment linked to source statements and an inventory snapshot, with an explained result.
 
-**Критерии завершения:** неизвестная версия, неполный inventory и неразрешённый конфликт не дают ложный `not_affected`; тестовые fixtures покрывают границы диапазонов, пакетные версии и backport uncertainty.
+**Completion criteria:** an unknown version, incomplete inventory or unresolved conflict does not produce a false `not_affected`; test fixtures cover range boundaries, package versions and backport uncertainty.
 
-**Зависимости:** этапы 1–3.
+**Dependencies:** Stages 1–3.
 
-## Этап 5. Telegram и Outbox
+## Stage 5 — Telegram and Outbox
 
-**Цель:** доставлять значимые события с сохранением очереди при временных сбоях.
+**Goal:** deliver significant events while preserving the queue across transient failures.
 
-**Задачи:**
-- реализовать форматирование уведомлений с безопасным экранированием;
-- реализовать Telegram notifier и transactional Outbox в SQLite;
-- добавить ограниченные повторы, backoff, jitter, учёт постоянных ошибок и ключи идемпотентности;
-- добавить безопасный mock/dry-run режим.
+**Tasks:**
+- Implement notification formatting with safe escaping.
+- Implement the Telegram notifier and transactional Outbox in SQLite.
+- Add bounded retries, backoff, jitter, permanent-error tracking and idempotency keys.
+- Add a safe mock/dry-run mode.
 
-**Результат:** наблюдаемая at-least-once доставка без потери локальной записи события.
+**Result:** observable at-least-once delivery without losing the local event record.
 
-**Критерии завершения:** тесты показывают восстановление после временной ошибки и возможный повтор после неопределённого результата; повторный запуск не создаёт дублирующие локальные сообщения; реальные Telegram-сообщения в тестах не отправляются.
+**Completion criteria:** tests show recovery after a transient error and a possible repeat after an uncertain result; a rerun creates no duplicate local messages; tests send no real Telegram messages.
 
-**Зависимости:** этап 4.
+**Dependencies:** Stage 4.
 
-## Этап 6. Автоматизированная инвентаризация VPS
+## Stage 6 — Automated VPS inventory
 
-**Цель:** автоматизировать обновление сведений об ОС, дистрибутиве, Nginx и отдельно утверждённых компонентах.
+**Goal:** automate updates for OS, distribution, Nginx and separately approved components.
 
-**Задачи:**
-- отдельно утвердить механизм сбора, целевой VPS, права и границы выполняемых операций;
-- реализовать только чтение нужных сведений о пакетах и ОС минимально привилегированным способом;
-- сохранять время, полноту и источник каждой автоматической inventory snapshot;
-- повторно запускать Assessment при изменении inventory.
+**Tasks:**
+- Separately approve the collection mechanism, target VPS, permissions and operation boundaries.
+- Read required package/OS facts read-only with least privilege.
+- Store time, completeness and source of each automated inventory snapshot.
+- Rerun Assessment when inventory changes.
 
-**Результат:** автоматизированный inventory, сопоставимый с ручным и имеющий provenance.
+**Result:** automated inventory comparable to manual inventory and carrying provenance.
 
-**Критерии завершения:** неполный/устаревший snapshot виден; сбор не меняет конфигурацию или пакеты; неопределённые версии/backports остаются `unknown`/`needs_review`.
+**Completion criteria:** an incomplete/stale snapshot is visible; collection changes no configuration or packages; uncertain versions/backports remain `unknown`/`needs_review`.
 
-**Зависимости:** этап 4; конкретный способ доступа требует отдельного решения и разрешения до реализации.
+**Dependencies:** Stage 4; the access mechanism requires a separate decision and permission before implementation.
 
-## Этап 7. Эксплуатация и восстановление
+## Stage 7 — Operations and recovery
 
-**Цель:** обеспечить предсказуемые расписание, диагностику и восстановление локальной базы.
+**Goal:** provide predictable scheduling, diagnostics and local database recovery.
 
-**Задачи:**
-- настроить CLI + Systemd Timer и защиту от перекрытия одинаковых задач;
-- добавить status/health сводку для collectors, inventory, assessments и Outbox;
-- документировать согласованное резервирование SQLite, права хранения и восстановление;
-- определить и проверить политику хранения backup и целевые RPO/RTO;
-- подготовить эксплуатационные инструкции.
+**Tasks:**
+- Configure CLI + Systemd Timer and prevent overlapping identical jobs.
+- Add a status/health summary for collectors, inventory, assessments and Outbox.
+- Document consistent SQLite backup, storage permissions and restore.
+- Define and verify backup retention and RPO/RTO targets.
+- Prepare operational instructions.
 
-**Результат:** понятные процедуры запуска, диагностики и восстановления.
+**Result:** clear run, diagnostic and recovery procedures.
 
-**Критерии завершения:** параллельные запуски не повреждают состояние; backup восстановлен на отдельной копии и проверен; ошибки и устаревшие данные обнаружимы.
+**Completion criteria:** parallel runs do not corrupt state; a backup is restored on a separate copy and verified; errors and stale data are detectable.
 
-**Зависимости:** этапы 1–6.
+**Dependencies:** Stages 1–6.
 
-## За пределами MVP
+## Out of MVP
 
-- Автоматическая установка обновлений или исправлений.
-- Эксплуатация CVE, proof-of-concept проверки или массовое сканирование.
-- Автоматическое изменение конфигурации VPS.
-- Полноценный аудит конфигурации Nginx, включая директивы, модули и фактическую экспозицию. Это возможное будущее направление с отдельным scope и анализом безопасности.
-- Микросервисы, брокеры сообщений, Kubernetes, обязательный Docker или сложная web-панель.
+- Automatic installation of updates or fixes.
+- CVE exploitation, proof-of-concept checks or mass scanning.
+- Automatic VPS configuration changes.
+- Full Nginx configuration audit, including directives, modules and actual exposure. This is a possible future direction with separate scope and security analysis.
+- Microservices, message brokers, Kubernetes, mandatory Docker or a complex web panel.
 
-Любое расширение scope требует отдельного решения.
+Any scope expansion requires a separate decision.

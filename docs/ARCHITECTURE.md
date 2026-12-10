@@ -1,41 +1,45 @@
-# Архитектура
+# Architecture
 
-## Архитектурный стиль и стек
+Canonical source for module boundaries, the logical data model, applicability rules and deployment constraints. Sync mechanics are defined in [SYNC_ENGINE.md](SYNC_ENGINE.md); source-specific contracts in [SOURCES.md](SOURCES.md); trust boundaries in [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
-MVP строится как Modular Monolith: одно развёртываемое приложение с внутренними модулями и явными границами. Основной кандидат на язык — Python.
+## Style and stack
 
-| Область | Предварительное решение для MVP |
+Modular monolith: one deployable application with internal modules and explicit boundaries.
+
+| Area | Choice |
 |---|---|
-| HTTP-клиент | httpx |
-| Валидация данных на границах | Pydantic |
-| ORM и миграции | SQLAlchemy и Alembic |
-| Хранилище | SQLite |
-| Запуск | CLI + Systemd Timer; Docker не обязателен |
-| Уведомления | Telegram Bot API |
-| Тестирование | pytest (предварительный выбор) |
+| Language | Python >= 3.11 |
+| HTTP client | `httpx` |
+| ORM and migrations | SQLAlchemy 2 and Alembic |
+| Storage | SQLite |
+| Boundary validation | Pydantic (planned; not a current dependency) |
+| Run model | CLI + Systemd Timer; Docker optional |
+| Notifications | Telegram Bot API |
+| Tests | pytest |
 
-Перед реализацией проверь совместимость и принятые в репозитории команды. Не устанавливай зависимости без подтверждения.
+Check compatibility and repository commands before implementation. Do not install dependencies without approval.
 
-## Модули и поток данных
+## Modules and data flow
 
-- `collectors` получает исходные записи, соблюдая формат, ограничения и правила конкретного источника.
-- `normalization` проверяет форму данных и создаёт нормализованные утверждения с provenance.
-- `inventory` хранит ручной inventory, который в MVP редактируется через CLI; автоматизированный probe планируется позднее.
-- Vulnerability Intelligence нормализует Vulnerability, связывает source records с идентификаторами и сохраняет исходные Affected Product claims. Оценка применимости относится к следующему этапу.
-- `events` определяет значимые изменения и устойчивые ключи дедупликации.
-- `outbox` хранит задания на доставку в той же SQLite базе и обеспечивает at-least-once попытки.
-- `notifications` форматирует и отправляет сообщения через Telegram.
-- `cli` предоставляет команды сбора, ручного ввода inventory, диагностики и обработки Outbox.
+- `collectors` fetch raw source data under source-specific format and limits. They are stateless.
+- `normalization` validates data shape and produces normalized statements with provenance.
+- `inventory` stores the manual inventory, edited through the CLI in MVP; automated probes are later.
+- Vulnerability Intelligence normalizes `Vulnerability`, links source records to identifiers and stores source Affected Product claims. Applicability assessment is a separate stage.
+- `events` defines significant changes and stable deduplication keys (planned).
+- `outbox` stores delivery tasks in the same SQLite database and provides at-least-once attempts (planned).
+- `notifications` formats and sends Telegram messages (planned).
+- `cli` exposes collection, inventory, diagnostics and Outbox commands.
 
-### Направления уведомлений и доменные события
+### Notification categories and domain events
 
-Уведомления делятся на две логические категории, использующие те же модули и инфраструктуру:
-- **Global Intelligence** — новые значимые глобальные уязвимости.
-- **Infrastructure Alerts** — уязвимости, потенциально затрагивающие компонент собственного VPS по Assessment.
+Two logical notification categories use the same modules and infrastructure:
 
-Infrastructure Alerts имеют более высокий приоритет доставки и отображения. При конкуренции за обработку Outbox сначала выбираются Infrastructure Alerts; приоритет не меняет порядок и надёжность хранения событий. Отдельные сервисы или инфраструктурные компоненты для категорий не добавляются.
+- **Global Intelligence** — new significant global vulnerabilities.
+- **Infrastructure Alerts** — vulnerabilities potentially affecting a VPS component according to Assessment.
 
-Категорию уведомления не следует путать с типом доменного события. `NEW_VULNERABILITY` и `VULNERABILITY_UPDATED` описывают изменения глобальных данных и могут давать уведомление Global Intelligence, если изменение признано значимым. `INFRASTRUCTURE_AFFECTED` описывает результат сопоставления и может давать Infrastructure Alert. Дедупликация выполняется по событию/устойчивому ключу, а категория и приоритет определяются политикой уведомлений.
+Infrastructure Alerts have higher delivery and display priority. When competing for Outbox processing, Infrastructure Alerts are selected first; priority does not change event storage order or durability. No separate services or infrastructure are introduced for the categories.
+
+A notification category is not a domain event type. `NEW_VULNERABILITY` and `VULNERABILITY_UPDATED` describe changes in global data and may produce a Global Intelligence notification when the change is significant. `INFRASTRUCTURE_AFFECTED` describes an assessment result and may produce an Infrastructure Alert. Deduplication uses the event or a stable key; category and priority are decided by notification policy.
 
 ```text
 Official sources -> Collectors -> Source records / revisions
@@ -50,66 +54,67 @@ Manual inventory via CLI -> SQLite -> [Stage 4: Assessment + Evidence]
                               Events -> Outbox -> Telegram
 ```
 
-## Логическая модель данных
+## Logical data model
 
-**Статус реализации:** Vulnerability Intelligence (Roadmap Stage 3) реализован для NVD, CISA KEV и NGINX Security Advisories, включая correlation, Affected Products extraction и persistence. Vulnerability Assessment & Evidence (Stage 4) ещё не реализован: текущие claims не являются вердиктами о применимости к Inventory.
+Implementation status: Vulnerability Intelligence (Stage 3) is implemented for NVD, CISA KEV and NGINX Security Advisories, including correlation, Affected Products extraction and persistence. Assessment and Evidence (Stage 4) are not complete; stored claims are not applicability verdicts.
 
-Модель минимальна по реализации: логические понятия могут быть представлены таблицами/связями без отдельной таблицы для каждой строки ниже, если это не ухудшает аудит и целостность.
+The model is minimal by implementation: logical concepts may be represented by tables or relationships without a separate table per item, provided auditability and integrity are preserved.
 
-- `Source` — владелец, официальный адрес, формат и ограничения источника.
-- `SourceRecord` — стабильная идентичность исходной записи, уникальная по паре источник + внешний ID.
-- `SourceRecordRevision` — append-only история JSON одной записи: номер редакции, SHA-256, схема канонизации, source timestamps, URL, время получения, `SourceRun` и исходный payload. Идентичный повтор не создаёт редакцию; изменение содержимого или значимых исходных metadata создаёт следующую. Возврат к прежнему содержимому также является новой редакцией.
-- `Advisory` — публикация/бюллетень. Один advisory может ссылаться на несколько уязвимостей; одна уязвимость может быть описана несколькими advisory.
-- `Vulnerability` — нормализованная уязвимость. CVE — предпочтительный устойчивый идентификатор, когда он есть, но отсутствие CVE не запрещает хранить advisory.
-- `AffectedProductClaim` — исходное утверждение о продукте, платформе/дистрибутиве и затронутых или исправленных версиях. Каждое утверждение ссылается на источник и редакцию, откуда оно получено.
-- `Asset` — разрешённый VPS.
-- `InventorySnapshot` — ручной снимок инвентаря с временем, способом ввода и оценкой полноты; обязательные компоненты MVP — OS и Nginx.
-- `Component` — ОС, системный пакет или приложение в конкретном снимке. Для системного пакета сохраняются идентификатор/имя пакета, дистрибутив и его версия, версия установленного пакета и upstream-версия, когда она доступна. Для Nginx эти значения не сводятся к одному номеру версии.
-- `Assessment` — оценка пары `Vulnerability` и `Component`, её статус и время вычисления.
-- `Evidence` — ссылки на claims и inventory, использованные правило/сравнение и пояснение; конфликтующие доказательства сохраняются, а не скрываются.
-- `CollectionRun` — результат цикла источника, включая полноту, checkpoint, время и классифицированную ошибку.
-- `Event` / `OutboxMessage` — доменное событие и состояние его доставки по каналу.
+- `Source` — owner, official address, format and source limits.
+- `SourceRecord` — stable identity of a source record, unique by source + external ID.
+- `SourceRecordRevision` — append-only JSON history of one record: revision number, SHA-256, canonicalization scheme, source timestamps, URL, fetch time, `SourceRun` and original payload. An identical repeat creates no revision; changed content or significant source metadata creates the next one. Returning to previous content is also a new revision.
+- `Advisory` — publication or bulletin. One advisory may reference several vulnerabilities; one vulnerability may be described by several advisories.
+- `Vulnerability` — normalized vulnerability. CVE is the preferred stable identifier when present, but a missing CVE does not prevent storing an advisory.
+- `AffectedProductClaim` — source statement about a product, platform/distribution and affected or fixed versions. Each claim references the source and revision it came from.
+- `Asset` — an authorized VPS.
+- `InventorySnapshot` — manual inventory snapshot with time, input method and completeness assessment; OS and Nginx are mandatory MVP components.
+- `Component` — OS, system package or application in a snapshot. For a system package, store package identifier/name, distribution and version, installed package version and upstream version when available. Nginx values are not reduced to one version number.
+- `Assessment` — evaluation of a `Vulnerability` and `Component` pair, its status and computation time.
+- `Evidence` — references to claims and inventory, the rule/comparison used and an explanation. Conflicting evidence is retained, not hidden.
+- `CollectionRun` — result of a source cycle, including completeness, checkpoint, time and classified error.
+- `Event` / `OutboxMessage` — domain event and its per-channel delivery state.
 
-История исходных утверждений должна позволять понять, на какой редакции источника основан Assessment и почему он изменился. Хранение полного payload определяется условиями источника и необходимостью аудита; неизвестное заранее ограничение не заменяется предположением.
+Source statement history must show which source revision an Assessment is based on and why it changed. Full payload retention depends on source terms and audit needs; an unknown limit is not replaced by an assumption.
 
-Для JSON-записей `json-canonical-v1` означает UTF-8, рекурсивную сортировку ключей объектов, compact separators, `ensure_ascii=False`, сохранение порядка массивов и отказ от duplicate keys, NaN и Infinity. SHA-256 считается по каноническому JSON одной записи, не по полному HTTP response. Размер JSON-записи ограничен 2 MiB. `source_published_at` и `source_updated_at` нормализуются из timezone-aware ISO 8601 в UTC; неразбираемые или лишённые timezone значения сохраняются как `NULL`, а исходные значения остаются в payload. Метаданные этих дат и `source_url` участвуют в сравнении редакций; `observed_at` и `source_run_id` фиксируют provenance, но не создают редакцию сами по себе. HTML-источники требуют отдельных правил хранения и канонизации.
+For JSON records, `json-canonical-v1` means UTF-8, recursive object key sorting, compact separators, `ensure_ascii=False`, preserved array order, and rejection of duplicate keys, NaN and Infinity. SHA-256 is computed over one record's canonical JSON, not the full HTTP response. One JSON record is limited to 2 MiB. `source_published_at` and `source_updated_at` are normalized from timezone-aware ISO 8601 to UTC; unparseable or timezone-less values are stored as `NULL`, and the original values remain in the payload. These timestamps and `source_url` participate in revision comparison; `observed_at` and `source_run_id` record provenance but do not create a revision by themselves. HTML sources need separate storage and canonicalization rules.
 
-`SourceRecord.source_id` и `external_record_id` неизменяемы после создания. Триггер защищает только source_id и external_record_id; остальные поля таблицы не входят в это ограничение
+`SourceRecord.source_id` and `external_record_id` are immutable after creation. A trigger protects only these fields; other columns are not covered.
 
-Сохранение идентичности, новой редакции и checkpoint Sync Engine выполняется одной короткой транзакцией страницы. Составные внешние ключи гарантируют, что `SourceRecord` и `SourceRun`, связанные с редакцией, относятся к одному `Source`. Редакции защищены SQLite triggers от изменения и удаления; политика retention не включена.
+Identity, a new revision and the Sync Engine checkpoint are saved in one short page transaction. Composite foreign keys ensure that the `SourceRecord` and `SourceRun` linked to a revision belong to the same `Source`. SQLite triggers protect revisions from update and deletion; retention policy is not enabled.
 
-## Применимость и версии
+## Applicability and versions
 
-Статусы Assessment:
-- `affected` — надёжные утверждения и inventory поддерживают попадание версии/пакета в затронутый диапазон.
-- `not_affected` — имеются достаточные положительные данные, что конкретная версия/пакет не затронут; отсутствие совпадения или данных недостаточно.
-- `unknown` — версия, платформа, диапазон или качество источника не позволяют надёжный вывод.
-- `needs_review` — источники конфликтуют, обнаружен неоднозначный пакет/backport или нужна ручная проверка.
+Assessment statuses:
 
-Assessment хранит основание и Evidence, а не только итоговый статус. Сравнение версий выполняется с учётом конкретного формата продукта/источника; нельзя применять простое лексикографическое сравнение или общий парсер ко всем версиям.
+- `affected` — reliable statements and inventory support the version/package falling inside the affected range.
+- `not_affected` — sufficient positive data shows the specific version/package is not affected; absence of a match or insufficient data is not enough.
+- `unknown` — version, platform, range or source quality prevents a reliable conclusion.
+- `needs_review` — sources conflict, an ambiguous package/backport is found, or manual review is required.
 
-Для Nginx и других системных пакетов учитываются upstream advisories и security advisories соответствующего дистрибутива, если они применимы. Дистрибутив может backport-ить исправление без изменения upstream-версии. Если нет надёжных данных, связывающих идентификатор пакета и установленную пакетную версию с исправленным/уязвимым состоянием, результат — `unknown` или `needs_review`, а не вывод только по upstream-номеру. Конкретный Linux-дистрибутив не задан и выбирается как решение фазы 0.
+Assessment stores its basis and Evidence, not only the final status. Version comparison follows the specific product/source format; a single lexical comparison or one parser must not be applied to all versions.
 
-## Идемпотентность, дедупликация и обновления
+For Nginx and other system packages, consider upstream advisories and the applicable distribution security advisories. A distribution may backport a fix without changing the upstream version. Without reliable data linking the package identifier and installed package version to the vulnerable/fixed state, the result is `unknown` or `needs_review`, not a conclusion from the upstream number alone. The target Linux distribution is unspecified; it is a Phase 0 decision.
 
-- Исходная запись дедуплицируется по паре источник + стабильный ID; хэш/версия помогает обнаружить изменение.
-- Уязвимость связывается по CVE или иному устойчивому идентификатору с сохранением исходных ID advisories.
-- Claims и Assessments обновляются/версионируются так, чтобы повторный сбор не создавал ложные изменения.
-- Ключ события строится из типа события и устойчивых идентификаторов затронутых объектов/редакции; правила для существенного изменения фиксируются до включения уведомлений.
-- Повторный запуск должен безопасно продолжать незавершённую работу; checkpoint продвигается только после полного успешного чтения соответствующей порции.
+## Idempotency, deduplication and updates
 
-## SQLite, планирование и Outbox
+- A source record is deduplicated by source + stable ID; hash/version detects content changes.
+- A vulnerability is linked by CVE or another stable identifier while preserving source advisory IDs.
+- Claims and Assessments are versioned so repeated collection does not create false changes.
+- An event key is built from event type and stable identifiers of affected objects/revisions; rules for significant change are fixed before notifications are enabled.
+- A rerun safely continues unfinished work; a checkpoint advances only after the corresponding batch is fully read and persisted.
 
-SQLite подходит для небольшого однопользовательского MVP при ограниченной конкуренции. Systemd Timer/CLI должны предотвращать перекрытие одинаковых задач; запись в БД сериализуется, сетевые запросы не выполняются внутри долгих транзакций. Режим journal, таймаут блокировок и механизм блокировки процесса остаются деталями реализации, проверяемыми на целевой схеме запуска. При появлении доказанной высокой параллельной записи пересмотр хранилища — отдельное решение.
+## SQLite, scheduling and Outbox
 
-Событие и запись Outbox сохраняются одной транзакцией. Отправитель выбирает ожидающие сообщения, фиксирует попытки и время следующей попытки; временные ошибки повторяются с ограниченным exponential backoff и jitter, постоянные ошибки остаются видимыми для ручной диагностики.
+SQLite fits a small single-user MVP with limited concurrency. Systemd Timer/CLI must prevent overlapping identical jobs; database writes are serialized and network requests do not run inside long transactions. Journal mode, lock timeout and the process-lock mechanism are implementation details verified against the target run model. If high concurrent writes are proven, revisiting storage is a separate decision.
 
-Гарантия Outbox — at-least-once: сообщение не теряется из-за локального сбоя при условии сохранности БД, но повтор возможен, если удалённая сторона приняла запрос, а подтверждение не было зафиксировано локально. Дедупликация предотвращает повторное создание одной и той же локальной задачи, но не обещает exactly-once на стороне Telegram.
+An event and its Outbox record are saved in one transaction. The sender selects pending messages and records attempts and the next attempt time. Transient errors retry with bounded exponential backoff and jitter; permanent errors remain visible for manual diagnosis.
 
-## Backup и Restore
+The Outbox guarantee is at-least-once: a message is not lost on local failure while the database survives, but a retry can occur if the remote side accepted a request before local acknowledgment. Deduplication prevents duplicate local tasks; it does not promise exactly-once delivery on the Telegram side.
 
-Для SQLite должны быть документированы резервирование согласованной копии, место/права хранения, периодичность и процедура восстановления. Копирование активного файла должно использовать безопасный механизм SQLite для согласованного snapshot либо выполняться в допустимом остановленном состоянии. Восстановление проверяется на отдельной копии с проверкой целостности и доступности основных данных. Срок хранения и целевые RPO/RTO остаются открытыми эксплуатационными решениями.
+## Backup and restore
 
-## Развёртывание
+Document a consistent SQLite backup, storage location and permissions, schedule, and restore procedure. Copying an active file must use a safe SQLite snapshot mechanism or a permitted stopped state. Verify restore on a separate copy, including integrity and access to primary data. Retention and RPO/RTO targets remain open operational decisions.
 
-Для MVP предпочтительны один VPS, Python environment и Systemd Timer. Docker не является обязательным. Точные требования к ОС, пользователю процесса, каталогам и развёртыванию определяются отдельно. Реальный VPS не подключать и не менять без отдельного разрешения.
+## Deployment
+
+MVP prefers one VPS, a Python environment and a Systemd Timer. Docker is not required. Exact OS, process user, directories and deployment steps are defined separately. Do not connect to or change a real VPS without explicit permission.

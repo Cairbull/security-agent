@@ -1,90 +1,93 @@
-# Источники данных
+# Sources
 
-## Реестр Source Registry Core
+Canonical source for Source Registry, collectors, source record storage and provenance.
 
-Registry Core хранит метаданные источника и состояние будущей синхронизации. Он не выполняет сетевые запросы, не разбирает данные, не создаёт уязвимости и не изменяет Inventory.
+## Source Registry Core
 
-В миграции `0002_source_registry` регистрируются `nvd`, `cisa_kev` и `nginx_security`. Все они первоначально выключены (`enabled=false`); для каждого создаётся `SourceSyncState` со статусом `never_run`. Повторная регистрация по стабильному коду не должна сбрасывать настройки и состояние. Поле `reference_url` предназначено для официальной справочной страницы, а не для API endpoint. Источник NGINX Security подтверждён как официальный XML-каталог сайта NGINX; его source-specific lifecycle использует общий `full_snapshot`.
+Registry Core stores source metadata and future synchronization state. It performs no network requests, parses no data, creates no vulnerabilities and does not modify Inventory.
 
-`source_type` описывает семантическую роль: `vulnerability_database`, `exploitation_catalog` или `vendor_advisory`. Транспортный формат и параметры получения данных относятся к будущим Collectors. Registry хранит только контролируемый `error_code`, не произвольный текст ошибки.
+Migration `0002_source_registry` registers `nvd`, `cisa_kev` and `nginx_security`. All are initially disabled (`enabled=false`); each gets a `SourceSyncState` with status `never_run`. Re-registering by stable code must not reset settings or state. `reference_url` is the official reference page, not an API endpoint. NGINX Security is confirmed as the official XML catalog on the NGINX site; its source-specific lifecycle uses the shared `full_snapshot`.
 
-### NVD CVE API 2.0 Collector
+`source_type` is the semantic role: `vulnerability_database`, `exploitation_catalog` or `vendor_advisory`. Transport format and fetch parameters belong to collectors. The registry stores only a controlled `error_code`, never arbitrary error text.
 
-`NvdCollector` запрашивает `https://services.nvd.nist.gov/rest/json/cves/2.0` страницами до 2000 CVE. Для `initial_history` применяются `pubStartDate`/`pubEndDate`; для `initial_catchup`, `incremental` и `reconciliation` — `lastModStartDate`/`lastModEndDate`. Cursor — JSON версии 1 с `startIndex`; Engine продолжает хранить его как непрозрачную строку. `totalResults` проверяется заново на каждом ответе и не сохраняется как baseline.
+## NVD CVE API 2.0 collector
 
-Окна Engine остаются полуоткрытыми `[start, end)`. Для API Collector форматирует начало вниз, а конец вверх до ближайшей миллисекунды; точные миллисекундные значения не сдвигаются. Это округление наружу гарантирует, что сериализация не сузит диапазон, и не меняет сохранённые границы Engine. NVD включает обе границы, поэтому соседние окна могут запросить общую граничную точку. Это допустимое перекрытие: одинаковый CVE ID и одинаковый payload hash не создают повторную редакцию; изменившийся payload сохраняет новую редакцию.
+`NvdCollector` requests `https://services.nvd.nist.gov/rest/json/cves/2.0` in pages of up to 2000 CVEs. `initial_history` uses `pubStartDate`/`pubEndDate`; `initial_catchup`, `incremental` and `reconciliation` use `lastModStartDate`/`lastModEndDate`. The cursor is JSON version 1 with `startIndex`; the Engine stores it as an opaque string. `totalResults` is rechecked on every response and is not stored as a baseline.
 
-Если API вернул пустой `vulnerabilities` при `startIndex < totalResults`, Collector считает ответ противоречивым и выдаёт parsing error. Пустая страница терминальна, когда `startIndex >= totalResults`. Временные HTTP 500, 502, 503 и 504 классифицируются как сетевые ошибки для retry Sync Engine; HTTP 404 и прочие неуказанные статусы остаются ошибками ответа.
+Engine windows remain half-open `[start, end)`. For the API, the collector rounds the start down and the end up to the nearest millisecond; exact millisecond values are not shifted. This outward rounding prevents serialization from narrowing the range and does not change stored Engine bounds. NVD includes both boundaries, so adjacent windows may request a shared boundary point. This overlap is acceptable: the same CVE ID and payload hash create no new revision; changed payload creates one.
 
-Offset pagination не обеспечивает здесь доказанной стабильности при изменении состава результатов. Переоценка `totalResults` на каждой странице предотвращает использование устаревшего общего числа, но не гарантирует отсутствие пропусков/повторов при сдвиге offset. Необязательный API key конфигурируется через `NVD_API_KEY`; при интеграции HTTP-клиент передаёт его в заголовке `apiKey`. Реальный ключ не хранится в Git.
+If the API returns an empty `vulnerabilities` list while `startIndex < totalResults`, the collector treats the response as contradictory and raises a parsing error. An empty page is terminal when `startIndex >= totalResults`. HTTP 500, 502, 503 and 504 are network errors for Sync Engine retry; HTTP 404 and unspecified statuses remain response errors.
 
-### CISA KEV full snapshot Collector
+Offset pagination has no proven stability when the result set changes. Rechecking `totalResults` per page prevents stale totals but does not guarantee no gaps or repeats when offsets shift. The optional API key is configured through `NVD_API_KEY` and sent by the HTTP client in the `apiKey` header. A real key is never stored in Git.
 
-`CisaKevCollector` загружает официальный [JSON-каталог CISA KEV](https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json). Он проверяет метаданные каталога, равенство `count` числу объектов и обязательные поля каждой записи; идентификатором служит CVE из `cveID`. В `payload_json` сохраняется полный JSON отдельной KEV-записи, а `source_url` указывает на [страницу каталога](https://www.cisa.gov/known-exploited-vulnerabilities-catalog). Даты `dateAdded` и `dueDate` остаются в исходном payload, поскольку это календарные даты без времени и timezone.
+## CISA KEV full snapshot collector
 
-Первый запуск использует фазу `full_snapshot`; Collector получает весь JSON за один запрос и Engine сохраняет каталог одной терминальной страницей. Записи, отсутствующие в следующем snapshot, не удаляются и не помечаются удалёнными. Поэтому сохранение исторической записи не подтверждает её присутствие в каждом последующем или текущем snapshot. Повторный импорт одинакового содержимого не создаёт новую revision. Успешные snapshot синхронизации планируются по `last_success_at`; интервал задаётся `SECURITY_AGENT_CISA_KEV_SYNC_INTERVAL_SECONDS` в секундах и по умолчанию равен 86400. Ошибка не передвигает время последнего успешного запуска. Каталог и schema публикуются CISA в её [репозитории KEV data](https://github.com/CISAGov/kev-data#readme).
+`CisaKevCollector` loads the official [CISA KEV JSON catalog](https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json). It validates catalog metadata, that `count` equals the number of objects, and required fields on each record; the identifier is the CVE from `cveID`. `payload_json` stores the full JSON of the individual KEV record, and `source_url` points to the [catalog page](https://www.cisa.gov/known-exploited-vulnerabilities-catalog). `dateAdded` and `dueDate` remain in the original payload because they are calendar dates without time or timezone.
 
-### NGINX Security Advisories full snapshot Collector
+The first run uses `full_snapshot`; the collector fetches the whole JSON in one request and the Engine stores it as one terminal page. Records absent from a later snapshot are neither deleted nor marked deleted. A stored historical record therefore does not prove presence in every later or current snapshot. Re-importing identical content creates no revision. Successful snapshot syncs are scheduled from `last_success_at`; the interval is `SECURITY_AGENT_CISA_KEV_SYNC_INTERVAL_SECONDS` in seconds, default 86400. An error does not advance the last success time. CISA publishes the catalog and schema in its [KEV data repository](https://github.com/CISAGov/kev-data#readme).
 
-`NginxSecurityCollector` получает структурированный XML `xml/en/security_advisories.xml` из официального [репозитория сайта NGINX](https://github.com/nginx/nginx.org/blob/main/xml/en/security_advisories.xml). Это исходный XML, из которого формируется [страница advisories](https://nginx.org/en/security_advisories.html); HTML scraping и RSS не используются как основной формат. Collector проверяет XML envelope и полный список item до передачи терминальной страницы Sync Engine. Некорректный, пустой, усечённый или структурно неполный каталог считается ошибкой, поэтому частичный snapshot не сохраняется.
+## NGINX Security Advisories full snapshot collector
 
-Каждый XML item сохраняется как отдельный `RawSourceRecord`: атрибуты остаются в `payload.attributes`, вложенные patch-атрибуты — в `payload.patches`. Строки `vulnerable` и `good` хранятся без интерпретации. Основной ID — нормализованный CVE ID; для записей без CVE используются исходный `core` ID либо SHA-256 advisory/href URL. Название не участвует в fallback ID. Даты источника в каталоге не указаны. Ссылки advisory и patch остаются в исходных атрибутах payload, а `source_url` указывает на индекс каталога.
+`NginxSecurityCollector` fetches the structured XML `xml/en/security_advisories.xml` from the official [NGINX website repository](https://github.com/nginx/nginx.org/blob/main/xml/en/security_advisories.xml). This is the source XML for the [advisories page](https://nginx.org/en/security_advisories.html); HTML scraping and RSS are not the primary format. The collector validates the XML envelope and the full item list before handing the terminal page to Sync Engine. An invalid, empty, truncated or structurally incomplete catalog is an error, so no partial snapshot is stored.
 
-Первый запуск создаёт Initial full snapshot; следующие планируются от `last_success_at` с интервалом `SECURITY_AGENT_NGINX_SECURITY_SYNC_INTERVAL_SECONDS` (по умолчанию 86400 секунд). Изменённое содержимое создаёт новую SourceRecordRevision. Отсутствие записи в следующем снимке не удаляет её и не трактуется как отзыв advisory. Исходные upstream-диапазоны не определяют применимость к дистрибутивным пакетам: security backports требуют отдельного источника и оценки.
+Each XML item becomes a separate `RawSourceRecord`: attributes remain in `payload.attributes`, nested patch attributes in `payload.patches`. `vulnerable` and `good` lines are stored without interpretation. The primary ID is the normalized CVE ID; records without a CVE use the original `core` ID or the SHA-256 of the advisory/href URL. The name is not used for fallback. The catalog contains no source dates. Advisory and patch links stay in payload attributes; `source_url` points to the catalog index.
 
-### Source Record Storage
+The first run creates an Initial full snapshot; later runs are scheduled from `last_success_at` with `SECURITY_AGENT_NGINX_SECURITY_SYNC_INTERVAL_SECONDS` (default 86400 seconds). Changed content creates a new `SourceRecordRevision`. Absence from a later snapshot neither deletes the record nor revokes the advisory. Upstream ranges do not determine distribution package applicability: security backports require a separate source and assessment.
 
-`SourceRecord` задаёт идентичность по `(source_id, external_record_id)`. `SourceRecordRevision` хранит последовательные редакции JSON одной исходной записи, provenance запуска, source timestamps, ссылку, время получения, схему канонизации и SHA-256. Уникальность `(source_record_id, revision_number)` сохраняет последовательность, а одинаковая запись сравнивается с последней редакцией. Возврат к старому содержимому создаёт новую редакцию.
+## Source record storage
 
-Канонизация `json-canonical-v1` использует UTF-8, рекурсивную сортировку ключей, compact separators, `ensure_ascii=False`, сохраняет порядок массивов и отклоняет duplicate keys, NaN и Infinity. Хэшируется JSON одной записи, не полный HTTP response. Максимальный размер одной записи — 2 MiB. `source_published_at` и `source_updated_at` нормализуются из timezone-aware ISO 8601 в UTC; неразбираемые значения или значения без timezone становятся `NULL`, исходное представление остаётся в payload. Изменение нормализованной даты или `source_url` создаёт редакцию; `observed_at` и `source_run_id` сами по себе её не создают. `SourceRecord.source_id` и `external_record_id` защищены от изменения SQLite trigger.
+`SourceRecord` defines identity by `(source_id, external_record_id)`. `SourceRecordRevision` stores successive JSON revisions of one source record, run provenance, source timestamps, link, fetch time, canonicalization scheme and SHA-256. Uniqueness of `(source_record_id, revision_number)` preserves order; an identical record is compared with the latest revision. Returning to older content creates a new revision.
 
-Составные foreign keys в SQLite требуют совпадения Source у `SourceRecord` и `SourceRun`. Редакции append-only и защищены триггерами UPDATE/DELETE. Store API принимает уже открытую SQLAlchemy `Connection` внутри транзакции, чтобы вызывающий Sync Engine мог сохранить редакцию и checkpoint атомарно. HTML payload и его канонизация здесь не определяются; retention и удаление не реализуются.
+`json-canonical-v1` uses UTF-8, recursive key sorting, compact separators, `ensure_ascii=False`, preserves array order and rejects duplicate keys, NaN and Infinity. It hashes one record's JSON, not the full HTTP response. Maximum record size is 2 MiB. `source_published_at` and `source_updated_at` are normalized from timezone-aware ISO 8601 to UTC; unparseable or timezone-less values become `NULL`, with the original representation kept in the payload. A changed normalized date or `source_url` creates a revision; `observed_at` and `source_run_id` alone do not. `SourceRecord.source_id` and `external_record_id` are protected from update by a SQLite trigger.
 
-CLI предоставляет `sources list`, `show`, `enable`, `disable`, `status` и `history`. Команды не запускают синхронизацию и не создают, не изменяют и не удаляют записи Inventory. Доступны только состояния `never_run`, `running`, `succeeded` и `failed`; правила запуска и переходов будут определены вместе с Sync Engine.
+Composite SQLite foreign keys require the `SourceRecord` and `SourceRun` to share the same `Source`. Revisions are append-only and protected by UPDATE/DELETE triggers. The Store API accepts an already open SQLAlchemy `Connection` inside a transaction so the calling Sync Engine can persist a revision and checkpoint atomically. HTML payload canonicalization is not defined here; retention and deletion are not implemented.
 
-## Реестр источников
+CLI provides `sources list`, `show`, `enable`, `disable`, `status` and `history`. These commands do not start sync and do not create, change or delete Inventory records. Available states are `never_run`, `running`, `succeeded` and `failed`; run and transition rules are defined with Sync Engine.
 
-Ниже приведены кандидаты, а не подтверждённые интеграции. Фаза исследования должна заполнить неизвестные характеристики по официальной документации и зафиксировать решение до реализации collector.
+## Source registry
 
-| Источник / владелец | Кандидатный формат | Стабильный ID | Отслеживание обновлений | Rate limits | Исторические данные | Качество/роль данных | Решение для MVP |
+Candidates below are not automatically confirmed integrations. Research must fill unknown characteristics from official documentation before a collector is implemented.
+
+| Source / owner | Candidate format | Stable ID | Update tracking | Rate limits | Historical data | Data quality / role | MVP decision |
 |---|---|---|---|---|---|---|---|
-| NVD / NIST | CVE API 2.0 Collector и orchestration через application/Sync Engine реализованы; необязательный API key задаётся через `NVD_API_KEY` | CVE ID | Фазы publication и lastModified; offset pagination | Следует учитывать ограничения и текущую политику NVD | История доступна через date windows; полнота при изменяющейся выборке не гарантирована | Исходные CVE-данные и обогащение; не единственное доказательство применимости | Интеграция сбора реализована; ограничения offset pagination сохраняются |
-| CISA KEV / CISA | Официальный JSON snapshot; `CisaKevCollector` реализован | CVE ID из `cveID` | Полный каталог перечитывается целиком | HTTP retry policy проекта | Текущий snapshot; история каталога не загружается | Сигнал известной эксплуатации; сам по себе не доказывает затронутость установленной версии | Поддержан full snapshot lifecycle |
-| Nginx security advisories / F5 NGINX | Официальный XML исходник сайта NGINX; `NginxSecurityCollector` реализован | CVE ID; fallback — `core` ID или hash ссылки | Полный snapshot; изменения отслеживаются по SourceRecordRevision | HTTP retry policy проекта | Текущий каталог; источник изменений — XML в официальном репозитории сайта | Upstream-утверждения о Nginx; не отражают автоматически состояние дистрибутивного пакета | Поддержан full snapshot lifecycle |
-| Security advisories Linux-дистрибутивов / владелец и источник будут определены после выбора дистрибутива | Официальный API/feed/JSON или иной формат; определить в фазе 0 | ID advisory пакета; зависит от дистрибутива | Проверить в фазе 0 | Проверить для выбранного дистрибутива | Проверить в фазе 0 | Нужны для пакетных версий и security backports; качество и покрытие зависят от дистрибутива | Кандидат для MVP; целевой дистрибутив и конкретный источник остаются открытым решением фазы 0 |
-| Joomla Security Centre / проект Joomla | Официальные advisories; формат подтвердить | ID/URL advisory; подтвердить | Проверить | Подтвердить | Проверить | Vendor-specific affected versions | Кандидат; включение зависит от состава инвентаря и исследования |
-| PHP / PHP project | Официальные security announcements; формат подтвердить | ID/URL advisory; подтвердить | Проверить | Подтвердить | Проверить | Vendor-specific сведения о PHP; пакетная версия может отличаться | Кандидат; включение зависит от состава инвентаря и исследования |
-| MySQL / Oracle | Официальные security advisories; формат подтвердить | ID/URL advisory; подтвердить | Проверить | Подтвердить | Проверить | Vendor-specific данные о MySQL | Кандидат; включение зависит от состава инвентаря и исследования |
-| MariaDB Foundation / MariaDB | Официальные security advisories; формат подтвердить | ID/URL advisory; подтвердить | Проверить | Подтвердить | Проверить | Vendor-specific данные о MariaDB | Кандидат; включение зависит от состава инвентаря и исследования |
+| NVD / NIST | CVE API 2.0 collector and orchestration implemented; optional key via `NVD_API_KEY` | CVE ID | Publication and lastModified phases; offset pagination | Respect NVD limits and current policy | Date windows; completeness not guaranteed for a changing result set | Raw CVE data and enrichment; not sole proof of applicability | Collection implemented; offset-pagination limits remain |
+| CISA KEV / CISA | Official JSON snapshot; `CisaKevCollector` implemented | CVE ID from `cveID` | Full catalog re-read | Project HTTP retry policy | Current snapshot only | Known-exploitation signal; does not prove an installed version is affected | Full snapshot lifecycle supported |
+| NGINX Security Advisories / F5 NGINX | Official XML source; `NginxSecurityCollector` implemented | CVE ID; fallback `core` ID or link hash | Full snapshot; changes via `SourceRecordRevision` | Project HTTP retry policy | Current catalog; source changes in official XML repository | Upstream Nginx statements; do not reflect distribution package state automatically | Full snapshot lifecycle supported |
+| Linux distribution advisories / owner decided after distribution selection | Official API/feed/JSON or other format; decide in Phase 0 | Package advisory ID; depends on distribution | Verify in Phase 0 | Verify for selected distribution | Verify in Phase 0 | Needed for package versions and security backports; coverage varies | Candidate; target distribution and source remain open Phase 0 decisions |
+| Joomla Security Centre / Joomla project | Official advisories; format to confirm | Advisory ID/URL; confirm | Verify | Confirm | Verify | Vendor-specific affected versions | Candidate; depends on inventory scope and research |
+| PHP / PHP project | Official security announcements; format to confirm | Advisory ID/URL; confirm | Verify | Confirm | Verify | Vendor-specific PHP data; package version may differ | Candidate; depends on inventory scope and research |
+| MySQL / Oracle | Official security advisories; format to confirm | Advisory ID/URL; confirm | Verify | Confirm | Verify | Vendor-specific MySQL data | Candidate; depends on inventory scope and research |
+| MariaDB Foundation / MariaDB | Official security advisories; format to confirm | Advisory ID/URL; confirm | Verify | Confirm | Verify | Vendor-specific MariaDB data | Candidate; depends on inventory scope and research |
 
-Поддержанные источники MVP включают NVD, CISA KEV и официальные NGINX Security Advisories. Источник security advisories выбранного Linux-дистрибутива остаётся отдельной задачей фазы 0: его выбор и пригодность интерфейса не предполагаются заранее.
+Supported MVP sources are NVD, CISA KEV and official NGINX Security Advisories. Security advisories for the selected Linux distribution remain a Phase 0 task; interface choice and suitability are not assumed.
 
-### Vulnerability Intelligence и Affected Products
+### Vulnerability Intelligence and Affected Products
 
-NVD, CISA KEV и NGINX Security Advisories коррелируются с Vulnerability и сохраняются с provenance исходной редакции. Для подтверждённых записей Sync Engine запускает соответствующий Extractor и общий Affected Product persistence. Claims отражают только сведения, предоставленные источником: NGINX assertions не интерпретируются как диапазоны версии, а отсутствующие версии не выводятся. Это слой Vulnerability Intelligence, а не оценка применимости к Inventory.
+NVD, CISA KEV and NGINX Security Advisories are correlated with `Vulnerability` and stored with source revision provenance. For confirmed records, Sync Engine runs the matching extractor and shared Affected Product persistence. Claims reflect only source-provided data: NGINX assertions are not interpreted as version ranges, and missing versions are not inferred. This is the Vulnerability Intelligence layer, not assessment against Inventory.
 
-## Требования к исследованию источника
+## Source research requirements
 
-Для каждого выбранного источника нужно заполнить и подтвердить:
-- официальное название, владелец и URL;
-- API/RSS/JSON/HTML формат и необходимость аутентификации/API key;
-- стабильный ID записи и связь advisory с CVE/другими уязвимостями;
-- поля публикации/обновления, пагинацию, инкрементальное получение и механизм обнаружения исправлений;
-- rate limits, правила использования и обработку 429/временной недоступности;
-- доступность исторических данных и редакций;
-- известные ограничения точности и применимости, особенно для затронутых диапазонов и пакетных backports;
-- условия лицензирования, хранения исходных данных и атрибуции;
-- решение: включить в MVP, отложить или исключить — с причиной.
+For each selected source, confirm:
 
-## Достоверность и provenance
+- official name, owner and URL;
+- API/RSS/JSON/HTML format and authentication/API key needs;
+- stable record ID and advisory-to-CVE/other-vulnerability links;
+- publication/update fields, pagination, incremental retrieval and correction detection;
+- rate limits, terms of use, 429 and temporary-unavailability handling;
+- historical data and revision availability;
+- known accuracy limits, especially affected ranges and package backports;
+- licensing, raw-data retention and attribution terms;
+- decision: include in MVP, defer or exclude, with a reason.
 
-- Первоисточник имеет приоритет для утверждений своего продукта/пакета; NVD и KEV дают дополнительный контекст, а не безусловный вердикт о применимости.
-- CVE ID не доказывает, что установленный компонент затронут.
-- CVSS, severity, affected versions, исправленная версия и remediation должны храниться со ссылкой на источник и редакцию.
-- При расхождении upstream advisory и advisory дистрибутива сохраняй оба утверждения и отмечай конфликт; не своди пакетный статус к upstream-номеру версии.
-- Отсутствующие значения остаются неизвестными. Время получения хранится отдельно от времени источника.
-- Для аудита сохраняй исходный ID, ссылку, полученное время и исходную редакцию/хэш. Полный payload сохраняй только после проверки условий источника и необходимости хранения.
+## Provenance and reliability
 
-## Частота сбора
+- The original source has priority for claims about its product/package; NVD and KEV add context, not an unconditional applicability verdict.
+- A CVE ID does not prove the installed component is affected.
+- CVSS, severity, affected versions, fixed version and remediation are stored with source and revision references.
+- If upstream and distribution advisories conflict, retain both and mark the conflict; never reduce package status to the upstream version number.
+- Missing values stay unknown. Fetch time is stored separately from source time.
+- For audit, retain source ID, link, fetch time and source revision/hash. Keep the full payload only after checking source terms and storage needs.
 
-Интервалы для всех кандидатов остаются предварительными до изучения интерфейсов и лимитов. Расписание выбирается по поддерживаемому режиму инкрементального обновления и условиям источника; фиксированные частоты из старой версии не считать утверждёнными.
+## Collection frequency
+
+Intervals for all candidates remain provisional until interfaces and limits are studied. Schedules follow the supported incremental mode and source terms; fixed frequencies from older documentation are not approved.
