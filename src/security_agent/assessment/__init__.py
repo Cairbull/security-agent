@@ -127,6 +127,9 @@ from security_agent.assessment.product_evaluation import (
     ProductEvaluator,
     ProductRelevance,
 )
+from security_agent.assessment.product_evaluation_preparation import (
+    ProductEvaluationPreparer,
+)
 from security_agent.assessment.status import AssessmentStatus
 
 __all__ = [
@@ -225,6 +228,7 @@ __all__ = [
     "ClaimPairInteraction",
     "ProductCoverageSummary",
     "ProductEvaluationInput",
+    "ProductEvaluationPreparer",
     "ProductEvaluationResult",
     "ProductEvaluationStatus",
     "ProductEvaluator",

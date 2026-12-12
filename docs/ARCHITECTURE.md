@@ -1,120 +1,125 @@
 # Architecture
 
-Canonical source for module boundaries, the logical data model, applicability rules and deployment constraints. Sync mechanics are defined in [SYNC_ENGINE.md](SYNC_ENGINE.md); source-specific contracts in [SOURCES.md](SOURCES.md); trust boundaries in [SECURITY_MODEL.md](SECURITY_MODEL.md).
+Canonical for data model, applicability rules, events, Outbox and deployment. Stack and modules: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md). Sync: [SYNC_ENGINE.md](SYNC_ENGINE.md). Record storage rules: [SOURCES.md](SOURCES.md). Status: [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
-## Style and stack
+## Events and notifications
 
-Modular monolith: one deployable application with internal modules and explicit boundaries.
+Domain events (generation implemented only for `INFRASTRUCTURE_AFFECTED`; global events deferred):
+- `NEW_VULNERABILITY` — new normalized vulnerability.
+- `VULNERABILITY_UPDATED` — significant change to a vulnerability or its source claims.
+- `INFRASTRUCTURE_AFFECTED` — Assessment found potential applicability to an inventory component.
 
-| Area | Choice |
-|---|---|
-| Language | Python >= 3.11 |
-| HTTP client | `httpx` |
-| ORM and migrations | SQLAlchemy 2 and Alembic |
-| Storage | SQLite |
-| Boundary validation | Pydantic (planned; not a current dependency) |
-| Run model | CLI + Systemd Timer; Docker optional |
-| Notifications | Telegram Bot API |
-| Tests | pytest |
+Notification categories are chosen by notification policy, not event type; both share the CLI/Outbox/Telegram flow, no extra services:
+- **Global Intelligence** — significant global changes (first two events), regardless of inventory. Deferred: the MVP does not notify on global vulnerability changes.
+- **Infrastructure Alerts** — from `INFRASTRUCTURE_AFFECTED`; planned higher delivery/display priority, picked first from Outbox. Priority doesn't change event storage order or durability.
 
-Check compatibility and repository commands before implementation. Do not install dependencies without approval.
+Agreed MVP notification scope (generation, formatting, Assessment-to-Outbox persistence and delivery implemented; runtime wiring pending): one notification per Assessment; only Assessments with status `affected` or `needs_review` notify.
 
-## Modules and data flow
-
-- `collectors` fetch raw source data under source-specific format and limits. They are stateless.
-- `normalization` validates data shape and produces normalized statements with provenance.
-- `inventory` stores the manual inventory, edited through the CLI in MVP; automated probes are later.
-- Vulnerability Intelligence normalizes `Vulnerability`, links source records to identifiers and stores source Affected Product claims. Applicability assessment is a separate stage.
-- `events` defines significant changes and stable deduplication keys (planned).
-- `outbox` stores delivery tasks in the same SQLite database and provides at-least-once attempts (planned).
-- `notifications` formats and sends Telegram messages (planned).
-- `cli` exposes collection, inventory, diagnostics and Outbox commands.
-
-### Notification categories and domain events
-
-Two logical notification categories use the same modules and infrastructure:
-
-- **Global Intelligence** — new significant global vulnerabilities.
-- **Infrastructure Alerts** — vulnerabilities potentially affecting a VPS component according to Assessment.
-
-Infrastructure Alerts have higher delivery and display priority. When competing for Outbox processing, Infrastructure Alerts are selected first; priority does not change event storage order or durability. No separate services or infrastructure are introduced for the categories.
-
-A notification category is not a domain event type. `NEW_VULNERABILITY` and `VULNERABILITY_UPDATED` describe changes in global data and may produce a Global Intelligence notification when the change is significant. `INFRASTRUCTURE_AFFECTED` describes an assessment result and may produce an Infrastructure Alert. Deduplication uses the event or a stable key; category and priority are decided by notification policy.
-
-```text
-Official sources -> Collectors -> Source records / revisions
-                                      |
-                                      v
-                     Vulnerability Intelligence
-                 Vulnerabilities + Affected Product claims
-                                      |
-Manual inventory via CLI -> SQLite -> [Stage 4: Assessment + Evidence]
-                                      |
-                                      v
-                              Events -> Outbox -> Telegram
-```
+Dedup by event key. A notification shows source, component, assessment basis and inventory time without over-exposing infrastructure.
 
 ## Logical data model
 
-Implementation status: Vulnerability Intelligence (Stage 3) is implemented for NVD, CISA KEV and NGINX Security Advisories, including correlation, Affected Products extraction and persistence. Assessment and Evidence (Stage 4) are not complete; stored claims are not applicability verdicts.
+Concepts may share tables/relations if auditability and integrity hold.
 
-The model is minimal by implementation: logical concepts may be represented by tables or relationships without a separate table per item, provided auditability and integrity are preserved.
+- `Source` — owner, official address, format, limits.
+- `SourceRecord` / `SourceRecordRevision` — record identity and append-only revision history (rules in SOURCES.md).
+- `Advisory` — publication; many-to-many with Vulnerability.
+- `Vulnerability` — CVE preferred as stable ID; advisories without CVE allowed.
+- `AffectedProductClaim` — source statement on product, platform/distro, affected/fixed versions, referencing source and revision.
+- `Asset` — authorized VPS.
+- `InventorySnapshot` — manual snapshot: time, input method, completeness; OS and Nginx required.
+- `Component` — OS, package or app in a snapshot. Package: name/ID, distro and version, installed package version, upstream version if known. Nginx values are never collapsed into one number.
+- `Assessment` — Vulnerability × Component, status, computed time.
+- `Evidence` — claims and inventory used, rule/comparison, explanation; conflicts retained.
+- `CollectionRun` — source cycle result: completeness, checkpoint, time, classified error.
+- `Event` / `OutboxMessage` — domain event and per-channel delivery state. `OutboxMessage` storage exists as `outbox_message`; event storage does not.
 
-- `Source` — owner, official address, format and source limits.
-- `SourceRecord` — stable identity of a source record, unique by source + external ID.
-- `SourceRecordRevision` — append-only JSON history of one record: revision number, SHA-256, canonicalization scheme, source timestamps, URL, fetch time, `SourceRun` and original payload. An identical repeat creates no revision; changed content or significant source metadata creates the next one. Returning to previous content is also a new revision.
-- `Advisory` — publication or bulletin. One advisory may reference several vulnerabilities; one vulnerability may be described by several advisories.
-- `Vulnerability` — normalized vulnerability. CVE is the preferred stable identifier when present, but a missing CVE does not prevent storing an advisory.
-- `AffectedProductClaim` — source statement about a product, platform/distribution and affected or fixed versions. Each claim references the source and revision it came from.
-- `Asset` — an authorized VPS.
-- `InventorySnapshot` — manual inventory snapshot with time, input method and completeness assessment; OS and Nginx are mandatory MVP components.
-- `Component` — OS, system package or application in a snapshot. For a system package, store package identifier/name, distribution and version, installed package version and upstream version when available. Nginx values are not reduced to one version number.
-- `Assessment` — evaluation of a `Vulnerability` and `Component` pair, its status and computation time.
-- `Evidence` — references to claims and inventory, the rule/comparison used and an explanation. Conflicting evidence is retained, not hidden.
-- `CollectionRun` — result of a source cycle, including completeness, checkpoint, time and classified error.
-- `Event` / `OutboxMessage` — domain event and its per-channel delivery state.
-
-Source statement history must show which source revision an Assessment is based on and why it changed. Full payload retention depends on source terms and audit needs; an unknown limit is not replaced by an assumption.
-
-For JSON records, `json-canonical-v1` means UTF-8, recursive object key sorting, compact separators, `ensure_ascii=False`, preserved array order, and rejection of duplicate keys, NaN and Infinity. SHA-256 is computed over one record's canonical JSON, not the full HTTP response. One JSON record is limited to 2 MiB. `source_published_at` and `source_updated_at` are normalized from timezone-aware ISO 8601 to UTC; unparseable or timezone-less values are stored as `NULL`, and the original values remain in the payload. These timestamps and `source_url` participate in revision comparison; `observed_at` and `source_run_id` record provenance but do not create a revision by themselves. HTML sources need separate storage and canonicalization rules.
-
-`SourceRecord.source_id` and `external_record_id` are immutable after creation. A trigger protects only these fields; other columns are not covered.
-
-Identity, a new revision and the Sync Engine checkpoint are saved in one short page transaction. Composite foreign keys ensure that the `SourceRecord` and `SourceRun` linked to a revision belong to the same `Source`. SQLite triggers protect revisions from update and deletion; retention policy is not enabled.
+Claim history must show which source revision an Assessment used and why it changed. Full payload retention depends on source terms and audit needs; unknown limits are not assumed.
 
 ## Applicability and versions
 
-Assessment statuses:
+- `affected` — reliable claims and inventory place the version/package in the affected range.
+- `not_affected` — sufficient positive evidence; no match or missing data is not enough.
+- `unknown` — version, platform, range or source quality prevents a conclusion.
+- `needs_review` — conflicting sources, ambiguous package/backport, manual review needed.
 
-- `affected` — reliable statements and inventory support the version/package falling inside the affected range.
-- `not_affected` — sufficient positive data shows the specific version/package is not affected; absence of a match or insufficient data is not enough.
-- `unknown` — version, platform, range or source quality prevents a reliable conclusion.
-- `needs_review` — sources conflict, an ambiguous package/backport is found, or manual review is required.
+Store basis and Evidence, not just status. Compare versions per product/source format; never lexical comparison or one parser for all.
 
-Assessment stores its basis and Evidence, not only the final status. Version comparison follows the specific product/source format; a single lexical comparison or one parser must not be applied to all versions.
+For Nginx and OS packages use upstream and applicable distro advisories: distros backport fixes without changing upstream version. Without reliable data tying package ID and installed package version to vulnerable/fixed state → `unknown`/`needs_review`, never a verdict from the upstream number. Target distro is a Phase 0 decision.
 
-For Nginx and other system packages, consider upstream advisories and the applicable distribution security advisories. A distribution may backport a fix without changing the upstream version. Without reliable data linking the package identifier and installed package version to the vulnerable/fixed state, the result is `unknown` or `needs_review`, not a conclusion from the upstream number alone. The target Linux distribution is unspecified; it is a Phase 0 decision.
+## Idempotency and dedup
 
-## Idempotency, deduplication and updates
+- Source record: source + stable ID; hash detects change.
+- Vulnerability: CVE or other stable ID, keeping source advisory IDs.
+- Claims and Assessments versioned so reruns create no false changes.
+- Event key: `assessment-notification:v1:<vulnerability_id>:<inventory_snapshot_id>:<status>:<input_fingerprint>`; global event significance rules remain open.
+- Reruns resume safely; checkpoint advances only after a batch is fully read and persisted.
 
-- A source record is deduplicated by source + stable ID; hash/version detects content changes.
-- A vulnerability is linked by CVE or another stable identifier while preserving source advisory IDs.
-- Claims and Assessments are versioned so repeated collection does not create false changes.
-- An event key is built from event type and stable identifiers of affected objects/revisions; rules for significant change are fixed before notifications are enabled.
-- A rerun safely continues unfinished work; a checkpoint advances only after the corresponding batch is fully read and persisted.
+## SQLite, scheduling, Outbox
 
-## SQLite, scheduling and Outbox
+SQLite fits a single-user MVP with limited concurrency. Timer/CLI prevent overlapping identical jobs; writes serialized; no network inside long transactions. Journal mode, lock timeout and process lock are verified on the target run model. Changing storage requires proven high concurrent writes.
 
-SQLite fits a small single-user MVP with limited concurrency. Systemd Timer/CLI must prevent overlapping identical jobs; database writes are serialized and network requests do not run inside long transactions. Journal mode, lock timeout and the process-lock mechanism are implementation details verified against the target run model. If high concurrent writes are proven, revisiting storage is a separate decision.
+Implemented: `AssessmentNotificationIntegration` saves the Assessment and, when the event generator returns an event, its Outbox row in one caller-owned physical SQLite transaction. There is still no separate Event table. The Outbox storage layer enforces the caller-owned transaction. Delivery is implemented as a bounded loop (`notify run`): transient errors retry with exponential backoff plus jitter; permanent errors stay visible. At-least-once: a repeat is possible if Telegram accepted a request before local ack; exactly-once is not promised.
 
-An event and its Outbox record are saved in one transaction. The sender selects pending messages and records attempts and the next attempt time. Transient errors retry with bounded exponential backoff and jitter; permanent errors remain visible for manual diagnosis.
+### Outbox storage (implemented)
 
-The Outbox guarantee is at-least-once: a message is not lost on local failure while the database survives, but a retry can occur if the remote side accepted a request before local acknowledgment. Deduplication prevents duplicate local tasks; it does not promise exactly-once delivery on the Telegram side.
+Migration `0014_outbox` adds one table, `outbox_message`:
 
-## Backup and restore
+- Identity: `event_key` + `channel`, unique together. A repeated append is ignored, so reruns create no duplicate local messages.
+- Fields: `event_type`, `priority`, `payload_json` (JSON), `attempts`, `next_attempt_at`, `claimed_at`, `last_error_code`, `delivered_at`, `external_id`, `created_at`.
+- Delivery states: `pending`, `sending`, `delivered`, `failed_permanent`, `uncertain`.
+- Constraints: non-empty `event_key`/`channel`, `attempts >= 0`, canonical UTC timestamps; index `(status, next_attempt_at, id)` supports due-message lookup.
 
-Document a consistent SQLite backup, storage location and permissions, schedule, and restore procedure. Copying an active file must use a safe SQLite snapshot mechanism or a permitted stopped state. Verify restore on a separate copy, including integrity and access to primary data. Retention and RPO/RTO targets remain open operational decisions.
+`OutboxStore` provides `append` (idempotent per `(event_key, channel)`, returns the stored row), `get_by_id`, `claim_due(now, limit)`, `mark_delivered`, `schedule_retry`, `mark_permanent`, `mark_uncertain`, manual `requeue`, read helpers `list_messages`/`list_due` and stale-claim recovery `recover_expired_sending`.
 
-## Deployment
+Transaction contract: every write requires a caller-owned physical SQLite transaction (`BEGIN IMMEDIATE`); the store never opens, commits or rolls back a transaction. `claim_due` moves eligible `pending` rows (`next_attempt_at <= now`) to `sending` and increments `attempts` in the same transaction. Other transitions start only from `sending`, except explicit manual `requeue` from `uncertain` or `failed_permanent`.
 
-MVP prefers one VPS, a Python environment and a Systemd Timer. Docker is not required. Exact OS, process user, directories and deployment steps are defined separately. Do not connect to or change a real VPS without explicit permission.
+Not implemented at the storage layer: significance rules for global events and priority-based selection. Persistence of generated Assessment events is performed by the application-level integration below, not by a separate Event store.
+
+### Event generation and formatting (implemented)
+
+`events` builds one immutable `NotificationEvent` per Assessment without reading the database or rerunning evaluation:
+
+- Only `affected` and `needs_review` produce an event; `not_affected` and `unknown` produce `None`.
+- Event type: `INFRASTRUCTURE_AFFECTED`. Global `NEW_VULNERABILITY` and `VULNERABILITY_UPDATED` events are deferred.
+- Event key: `assessment-notification:v1:<vulnerability_id>:<inventory_snapshot_id>:<status>:<input_fingerprint>`. The fingerprint is the existing persisted Assessment input fingerprint; it is validated, not recomputed.
+- Required payload from `AssessmentData`: vulnerability ID, Inventory Snapshot ID, status, reason code, summary and evaluation time. CVE ID, source and Inventory Snapshot time are optional because the Assessment contract does not carry them.
+
+`notifications.formatting.format_notification` renders plain text with no HTML or Markdown escaping, labels every field and renders missing optional values as `unknown`. Messages of exactly 4096 characters are accepted; longer messages raise `NotificationMessageTooLongError` and are never truncated.
+
+### Assessment-to-Outbox integration (implemented)
+
+`AssessmentNotificationIntegration.persist` accepts a caller-owned physical SQLite `Connection`, an `AssessmentDraft`, an explicit channel and optional CVE ID, source and Inventory Snapshot time. It persists the Assessment with `AssessmentPersistenceService`, uses the returned input fingerprint to call `generate_notification_event`, serializes a generated event with payload schema v1 and appends it with `OutboxStore.append` on the same Connection.
+
+The service does not open, commit or roll back transactions; failures are propagated for the caller to roll back the outer transaction. `affected` and `needs_review` create an Outbox record; `not_affected` and `unknown` persist only the Assessment. Optional values are passed through unchanged and missing values remain missing. The integration does not query the database to infer optional values, change the event key, connect Sync Engine or CLI, or act as a runtime Orchestrator.
+
+### Telegram delivery (implemented)
+
+The Outbox payload is the strict versioned serialization of `NotificationEvent` (`notifications/payload.py`, schema v1): encoding and decoding validate required and unknown keys strictly, so a corrupt payload becomes a permanent delivery failure instead of a crash.
+
+`TelegramNotifier` (`notifications/telegram.py`) sends one message through Bot API `sendMessage` on an `httpx.Client` borrowed from the composition root, with explicit connect/read/write/pool timeouts and `disable_web_page_preview`. On success it returns the Telegram `message_id` as the Outbox `external_id`. Because the bot token is part of the request URL, neither the URL nor any `httpx` exception text is ever logged or printed; results carry only stable error codes.
+
+Failure classification:
+
+- 429 — retryable, with `retry_after` honoured when Telegram provides it (JSON body or `Retry-After` header).
+- 5xx — retryable.
+- Connect/Pool timeout or connect error before transmission — retryable.
+- Read/write timeout or other transport failure after transmission may have started — uncertain (a blind retry could duplicate).
+- 400/401/403/404 — permanent; other 4xx — permanent.
+- Unexpected non-2xx status, malformed body, missing `ok: true`, or missing/non-positive `message_id` — uncertain.
+
+`NotificationDispatcher.run_once` (`notifications/dispatcher.py`) performs one bounded batch per invocation, without starting a daemon:
+
+1. Recover stale claims: `sending` rows whose `claimed_at` predates the claim timeout (default 900s) become `uncertain` with `claim_expired`; they are never blindly resent.
+2. Claim up to `batch_size` (default 10) due `pending` rows in one short `BEGIN IMMEDIATE` transaction.
+3. Render the payload and perform HTTP entirely outside DB transactions; record each result in its own short transaction.
+4. Retry policy: at most 5 attempts (`claim_due` increments `attempts`); delay is `min(30 * 2^(attempts-1), 1800)` seconds plus up to 10% additive jitter (jitter never drops below the exponential base nor exceeds the cap); Telegram `retry_after` overrides the computed delay. When attempts are exhausted the row parks as `uncertain` with `retry_exhausted`.
+5. An unexpected notifier exception parks the row as `uncertain` rather than resending blindly.
+
+`failed_permanent` and `uncertain` rows are never retried automatically; recovery requires the explicit manual `requeue` (`notify retry`). Delivery is triggered by `notify run`, which processes one batch and exits.
+
+## Backup, restore, deployment
+
+Document consistent SQLite backup (safe snapshot mechanism or stopped state), location/permissions, schedule, and restore verified on a separate copy (integrity + data access). Retention and RPO/RTO are open.
+
+One VPS, Python environment, Systemd Timer; Docker not required. OS, process user, directories defined separately. Never connect to or change a real VPS without permission.

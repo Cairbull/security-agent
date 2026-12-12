@@ -11,7 +11,7 @@ from security_agent.db import create_sqlite_engine
 
 PROJECT_ROOT = Path(__file__).parents[2]
 PREVIOUS_REVISION = "0012_affected_product_claims"
-NEW_REVISION = "0013_assessment_and_evidence"
+NEW_REVISION = "0014_outbox"
 NOW = "2026-01-02T03:04:05.123456Z"
 
 
@@ -752,8 +752,10 @@ def test_downgrade_is_safe_and_refuses_any_assessment_data(tmp_path, populated_t
                 inspect(engine).get_table_names()
             )
             with engine.connect() as connection:
+                # The newer 0014 step is dropped first; 0013 then refuses and
+                # leaves the database at its own revision.
                 assert connection.execute(
                     text("SELECT version_num FROM alembic_version")
-                ).scalar_one() == NEW_REVISION
+                ).scalar_one() == "0013_assessment_and_evidence"
         finally:
             engine.dispose()

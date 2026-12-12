@@ -1,0 +1,58 @@
+{
+  "$schema": "https://opencode.ai",
+
+  // Основная модель по умолчанию (используется в build и остальных агентах, если не переопределено)
+  "model": "openrouter/qwen/qwen4-35b-a3b:floor",
+
+  // Настройка глубины размышлений для конкретной модели через OpenRouter
+  "providers": {
+    "openrouter": {
+      "models": {
+        "qwen/qwen4-35b-a3b:floor": {
+          // Базовый уровень для варианта "default" (экономия токенов при написании кода)
+          "body": {
+            "reasoning": { "effort": "medium" }
+          },
+          // Дополнительные варианты для ручного переключения или конкретных агентов
+          "variants": [
+            {
+              "id": "high",
+              "body": { "reasoning": { "effort": "high" } }
+            },
+            {
+              "id": "max",
+              "body": { "reasoning": { "effort": "xhigh" } }
+            }
+          ]
+        }
+      }
+    }
+  },
+
+  // Разделение режимов работы агентов
+  "agents": {
+    "plan": {
+      // В режиме планирования модель думает глубже
+      "model": "openrouter/qwen/qwen4-35b-a3b:floor#medium"
+    },
+    "build": {
+      // В режиме написания кода используется базовый "default" (effort: medium)
+      "model": "openrouter/qwen/qwen4-35b-a3b:floor"
+    },
+    // Замена устаревшего "small_model" для служебных задач (генерация заголовков и саммари)
+    "title": {
+      "model": "openrouter/qwen/qwen3.8-flash:floor"
+    },
+    "summary": {
+      "model": "openrouter/qwen/qwen3.8-flash:floor"
+    }
+  },
+
+  // Ваши настройки сжатия контекста
+  "compaction": {
+    "auto": true,
+    "background": false,
+    "keep": { "tokens": 8000 },
+    "buffer": "60%"
+  }
+}

@@ -28,6 +28,8 @@ class Settings:
     log_level: str
     sync_policy: SyncPolicy = field(default_factory=SyncPolicy)
     nvd_api_key: str | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
 
     @classmethod
     def from_env(
@@ -63,6 +65,8 @@ class Settings:
             log_level=log_level,
             sync_policy=sync_policy,
             nvd_api_key=nvd_api_key,
+            telegram_bot_token=_optional_env(values, "TELEGRAM_BOT_TOKEN"),
+            telegram_chat_id=_optional_env(values, "TELEGRAM_CHAT_ID"),
         )
 
 
@@ -178,6 +182,16 @@ def _sync_policy_from_env(values: Mapping[str, str]) -> SyncPolicy:
         raise ConfigurationError(
             "Invalid synchronization policy configuration: {}".format(error)
         ) from error
+
+
+def _optional_env(values: Mapping[str, str], name: str) -> str | None:
+    raw_value = values.get(name)
+    if raw_value is None:
+        return None
+    if not isinstance(raw_value, str):
+        raise ConfigurationError("{} must be text.".format(name))
+    normalized = raw_value.strip()
+    return normalized or None
 
 
 def _env_int(values: Mapping[str, str], name: str, default: int) -> int:

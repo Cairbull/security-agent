@@ -172,6 +172,43 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly confirm the target for non-interactive execution.",
     )
+
+    from security_agent.outbox.models import OUTBOX_STATUSES
+
+    notify_parser = commands.add_parser(
+        "notify", help="Inspect and deliver Outbox notifications."
+    )
+    notify_commands = notify_parser.add_subparsers(
+        dest="notify_command", required=True
+    )
+    notify_run = notify_commands.add_parser(
+        "run", help="Deliver due Outbox messages once."
+    )
+    notify_run.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Format due messages without sending or changing the database.",
+    )
+    notify_run.add_argument(
+        "--limit",
+        type=_positive_integer,
+        default=10,
+        help="Maximum due messages to process (default: 10).",
+    )
+    notify_list = notify_commands.add_parser(
+        "list", help="List recent Outbox messages."
+    )
+    notify_list.add_argument("--status", choices=OUTBOX_STATUSES)
+    notify_list.add_argument("--limit", type=_positive_integer, default=20)
+    notify_show = notify_commands.add_parser(
+        "show", help="Show one Outbox message and its formatted text."
+    )
+    notify_show.add_argument("message_id", type=_positive_integer)
+    notify_retry = notify_commands.add_parser(
+        "retry",
+        help="Manually requeue an uncertain or permanently failed message.",
+    )
+    notify_retry.add_argument("message_id", type=_positive_integer)
     return parser
 
 
@@ -989,6 +1026,212 @@ def _run_nginx_security_sync_command(
     return 0
 
 
+def _render_outbox_message(message) -> tuple[str | None, str | None]:
+    from security_agent.notifications.exceptions import (
+        NotificationFormattingError,
+        NotificationMessageTooLongError,
+        NotificationPayloadError,
+    )
+    from security_agent.notifications.payload import render_notification_payload
+
+    try:
+        return render_notification_payload(message.payload_json), None
+    except NotificationMessageTooLongError:
+        return None, "message_too_long"
+    except (NotificationFormattingError, NotificationPayloadError):
+        return None, "invalid_payload"
+
+
+def _run_notify_command(args: argparse.Namespace) -> int:
+    try:
+        settings = Settings.from_env()
+    except ConfigurationError:
+        print(
+            "Invalid application configuration; check the documented environment variables.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not settings.database_path.is_file():
+        print(
+            "Notification database is not initialized. Run the explicit db upgrade command first.",
+            file=sys.stderr,
+        )
+        return 2
+
+    from security_agent.db import create_sqlite_engine
+    from security_agent.outbox.exceptions import OutboxTransitionError
+    from security_agent.outbox.store import OutboxStore
+
+    engine = create_sqlite_engine(settings.database_path)
+    store = OutboxStore()
+    try:
+        if args.notify_command == "list":
+            with engine.connect() as connection:
+                messages = store.list_messages(
+                    connection, status=args.status, limit=args.limit
+                )
+            if not messages:
+                print("No Outbox messages.")
+                return 0
+            for message in messages:
+                print(
+                    "#{} {} {} attempts={} next={} error={} external={}".format(
+                        message.id,
+                        message.status,
+                        message.event_type,
+                        message.attempts,
+                        message.next_attempt_at,
+                        message.last_error_code or "-",
+                        message.external_id or "-",
+                    )
+                )
+            return 0
+
+        if args.notify_command == "show":
+            with engine.connect() as connection:
+                message = store.get_by_id(connection, args.message_id)
+            if message is None:
+                print("Outbox message not found.", file=sys.stderr)
+                return 1
+            print("Outbox message #{}".format(message.id))
+            print("Event key: {}".format(message.event_key))
+            print("Event type: {}".format(message.event_type))
+            print("Channel: {}".format(message.channel))
+            print("Status: {}".format(message.status))
+            print("Attempts: {}".format(message.attempts))
+            print("Next attempt: {}".format(message.next_attempt_at))
+            print("Claimed at: {}".format(message.claimed_at or "-"))
+            print("Last error: {}".format(message.last_error_code or "-"))
+            print("Delivered at: {}".format(message.delivered_at or "-"))
+            print("External ID: {}".format(message.external_id or "-"))
+            print("Created at: {}".format(message.created_at))
+            text, error_code = _render_outbox_message(message)
+            print()
+            if error_code is not None:
+                print("Message text unavailable: {}".format(error_code))
+            else:
+                print(text)
+            return 0
+
+        if args.notify_command == "retry":
+            connection = engine.connect()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                message = store.requeue(connection, args.message_id)
+                connection.commit()
+            except OutboxTransitionError:
+                connection.rollback()
+                print(
+                    "Outbox message cannot be requeued from its current state.",
+                    file=sys.stderr,
+                )
+                return 1
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+            print("Outbox message #{} requeued.".format(message.id))
+            return 0
+
+        if args.notify_command == "run":
+            from security_agent.inventory.models import utc_timestamp
+
+            if args.dry_run:
+                with engine.connect() as connection:
+                    messages = store.list_due(
+                        connection, now=utc_timestamp(), limit=args.limit
+                    )
+                if not messages:
+                    print("No due Outbox messages.")
+                    return 0
+                print("Due Outbox messages: {}".format(len(messages)))
+                for message in messages:
+                    print()
+                    print(
+                        "#{} {} (attempts={})".format(
+                            message.id, message.event_key, message.attempts
+                        )
+                    )
+                    text, error_code = _render_outbox_message(message)
+                    if error_code is not None:
+                        print("Message text unavailable: {}".format(error_code))
+                    else:
+                        print(text)
+                return 0
+
+            if not settings.telegram_bot_token or not settings.telegram_chat_id:
+                print(
+                    "Telegram delivery is not configured; set TELEGRAM_BOT_TOKEN "
+                    "and TELEGRAM_CHAT_ID.",
+                    file=sys.stderr,
+                )
+                return 2
+
+            import httpx
+
+            from security_agent.notifications.dispatcher import (
+                DispatchPolicy,
+                NotificationDispatcher,
+            )
+            from security_agent.notifications.exceptions import (
+                NotificationConfigurationError,
+            )
+            from security_agent.notifications.telegram import TelegramNotifier
+            from security_agent.sync.clock import SystemClock
+
+            try:
+                with httpx.Client() as client:
+                    notifier = TelegramNotifier(
+                        client,
+                        bot_token=settings.telegram_bot_token,
+                        chat_id=settings.telegram_chat_id,
+                    )
+                    summary = NotificationDispatcher(
+                        engine,
+                        store,
+                        notifier,
+                        SystemClock(),
+                        policy=DispatchPolicy(batch_size=args.limit),
+                    ).run_once()
+            except NotificationConfigurationError:
+                print(
+                    "Telegram delivery configuration is invalid.",
+                    file=sys.stderr,
+                )
+                return 2
+
+            print(
+                "Recovered: {}; delivered: {}; retried: {}; permanent: {}; "
+                "uncertain: {}; skipped: {}.".format(
+                    len(summary.recovered),
+                    len(summary.delivered),
+                    len(summary.retried),
+                    len(summary.permanent),
+                    len(summary.uncertain),
+                    len(summary.skipped),
+                )
+            )
+            return 0
+
+        return 0
+    except ImportError:
+        print(
+            "Notification dependencies are unavailable. Install the project dependencies first.",
+            file=sys.stderr,
+        )
+        return 2
+    except OSError:
+        print(
+            "Unable to access the configured local Notification database.",
+            file=sys.stderr,
+        )
+        return 2
+    finally:
+        engine.dispose()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1009,6 +1252,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "inventory":
         return _run_inventory_command(args)
+
+    if args.command == "notify":
+        return _run_notify_command(args)
 
     if args.command == "sources":
         return _run_sources_command(args)

@@ -1,48 +1,37 @@
 # Security Model
 
-Canonical source for trust boundaries, network safety, secret handling and result interpretation.
+Canonical for trust boundaries, network safety, secrets and logging. Applicability rules: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Purpose and trust boundaries
+## Trust boundaries
 
-The agent collects public vulnerability data and assesses a manually described inventory of the owner's VPS. External advisories, API responses, HTML and embedded links are untrusted data. The Telegram Bot API is an external service; its token is a secret. Inventory and logs can reveal sensitive infrastructure details.
+External advisories, API responses, HTML and embedded links are untrusted. Telegram Bot API is external; its token is a secret. Inventory and logs can reveal infrastructure details.
 
-MVP does not perform exploitation, mass scanning, automatic fix installation or a full Nginx configuration audit. Automated VPS inventory is a later phase and requires a separately chosen mechanism and explicit permission.
+## Network
 
-## Network requests
+- Finite connect/read/write/pool timeouts from config, validated per client/source.
+- Retries bounded in count and time, honor 429/`Retry-After`, backoff with jitter, never hide the final error.
+- Redirects off or capped at a small number; re-check scheme and hostname after each hop; reject unknown hosts.
+- Limit response size while streaming, not via `Content-Length`; oversized → incomplete/error.
+- Per-collector HTTPS hostname allowlist; Telegram endpoint fixed. Never auto-fetch URLs found in content (only the registry's documented source URL). Reject URLs with credentials, unexpected schemes, non-allowlisted hosts. No arbitrary target URLs in MVP; IP/private-network policy is undecided.
 
-- All HTTP requests use finite connect/read/write/pool timeouts. Values come from configuration and are validated per client/source.
-- Retries are bounded in count and time, respect rate limiting/`Retry-After`, use backoff with jitter, and do not hide the final error.
-- Redirects are disabled or limited to an explicitly small number. After each hop, re-check the scheme and allowed hostname; reject hops to unknown hosts.
-- Response size is limited during streaming. Do not rely only on `Content-Length`; an oversized response is terminated and marked incomplete/error.
-- Each collector has an allowlist of HTTPS hostnames. Arbitrary URLs found in advisory content are never fetched automatically. The Telegram endpoint is fixed by integration configuration.
-- Reject URLs containing credentials, unexpected schemes, and addresses outside the host allowlist. IP/private-network resolution policy for future integrations needs a separate decision; MVP does not accept arbitrary target URLs.
+Concrete timeout, size and redirect budgets are chosen at implementation, finite and documented.
 
-Concrete timeout, size and redirect budgets are chosen during implementation from official interfaces and test fixtures; they must be finite and documented.
+## External data
 
-## External data and HTML
-
-- Validate content type, size, encoding and required fields before normalization; persist partial data/errors instead of silently accepting incomplete data.
-- Treat advisory HTML and text only as data. Never execute scripts, attachments, commands or page content.
-- Escape text for the target format (for example, Telegram parse mode) and limit user-visible text length; retain the original source link.
-- Never interpret source text as instructions for the agent or operator.
-- Do not fetch external links found in a response, except the documented original-source URL from the registry.
+- Validate content type, size, encoding, required fields before normalization; record partial data/errors, never accept silently.
+- Advisory HTML/text is data only: never execute scripts, attachments, commands; never treat as instructions.
+- Escape for target format (Telegram parse mode), limit length, keep the source link.
 
 ## Secrets and logs
 
-- Do not store tokens, passwords or keys in the repository, source payloads, migrations or test fixtures.
-- Secrets come from protected environment/secret configuration; the deployment mechanism is approved separately. Secret files are never committed.
-- Do not log secret values, full secret URLs, authorization headers or request/response bodies by default.
-- Before logging, mask tokens, `Authorization`, secret query parameters, private keys and sensitive inventory fields. Diagnostic mode must not disable secret masking.
-- Logs contain safe run/source identifiers, status, time and a classified error. Full payloads are available only for explicitly justified diagnostics with safe storage.
+- No tokens, passwords or keys in repo, payloads, migrations, fixtures. Secrets come from protected env/secret config (mechanism undecided); secret files never committed.
+- Don't log secrets, secret URLs, `Authorization`, or request/response bodies by default. Mask tokens, secret query params, private keys and sensitive inventory fields — also in diagnostic mode.
+- Logs: run/source IDs, status, time, classified error. Full payloads only for justified diagnostics with safe storage.
 
 ## Inventory
 
-- In MVP, the operator sets the OS distribution/release and Nginx through the CLI, including installed package version and package source; upstream version is stored separately when known.
-- Absence of a component from the manual inventory is not proof that the component is not installed.
-- Future automated collection must be read-only with minimum privileges for the required OS/package facts. Do not run arbitrary commands, change configuration/packages, or use privileged access without separate approval.
-- Do not collect secrets, Nginx configuration content or user data for version assessment. A full Nginx configuration audit is out of MVP.
-- Restrict access to the local database and backups to the application's system user; paths and permissions are defined in the deployment design.
-
-## Result interpretation
-
-A result must retain source, advisory link, vulnerability, component/package version, Evidence and inventory time. For Nginx and OS packages, consider the specific distribution advisories and security backports. If a version or backport fix is unconfirmed, the status stays `unknown`/`needs_review`; do not infer `not_affected` only because the upstream version does not match.
+- Missing component in manual inventory ≠ not installed.
+- Future automated collection: read-only, least privilege, no arbitrary commands, changes or privileged access without approval.
+- Never collect secrets, Nginx config content or user data.
+- DB and backups accessible only to the app's system user; paths/permissions in deployment design.
+- A result retains source, advisory link, vulnerability, component/package version, Evidence and inventory time.
