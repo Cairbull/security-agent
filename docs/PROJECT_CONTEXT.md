@@ -15,6 +15,10 @@ Out of MVP: automated inventory (Stage 6), full Nginx config audit (possible fut
 
 Modular monolith · Python >= 3.11 · `httpx` · SQLAlchemy 2 + Alembic · SQLite · Pydantic (planned, not a dependency yet) · CLI + Systemd Timer (Docker optional) · Telegram Bot API (`notify run`, settings via env) · pytest.
 
+## Testing policy
+
+The default test suite is deterministic and offline: no real LLM provider calls and no paid model tokens. Unit and integration tests mock, fake or stub LLM interactions; default `pytest` and CI need no provider keys. Real-provider LLM evaluation is a separate, manual opt-in target with explicit provider configuration; it never runs automatically in CI or default commands and can consume paid tokens. Mandatory rules: [AGENTS.md](../AGENTS.md).
+
 ## Flow
 
 Scheduled CLI → collectors → source records/revisions with provenance → Vulnerability Intelligence (vulnerabilities + Affected Product claims) → Assessment against manual inventory (incl. distro advisories/backports) → events + Outbox → Telegram delivery (`notify run`).

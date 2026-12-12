@@ -36,6 +36,14 @@ Read-only checks and local tests are fine. Anything with network access, system 
 - Cover normalization, dedup, version matching, redelivery, network errors/timeouts/429/bad responses, reruns.
 - Never claim tests passed unless they ran.
 
+## LLM usage in tests (mandatory)
+- The default test suite must never call a real LLM provider or consume paid model tokens.
+- Unit tests must mock, fake or stub every LLM interaction. Integration tests must mock external LLM providers.
+- Default `pytest` runs and CI must pass without LLM API keys or paid provider access.
+- LLM evaluation tests are separate from the default suite (separate target and/or an explicit opt-in marker) and are never collected or run by default test commands or CI.
+- Real provider calls are allowed only through explicit manual opt-in with explicit provider configuration (endpoint, model and key supplied by the developer's environment). Opted-in runs can consume paid tokens; warn before running them.
+- Never commit or embed provider keys in the repo, fixtures, tracked `.env` files or test defaults. Missing configuration means skip or an explicit configuration error, never a silent real call.
+
 ## Language & docs
 - Talk to the user in English. Docs in English. Identifiers in English.
 - Comments only for non-obvious "why". Update docs when architecture, sources, events, settings or ops change. Mark unapproved assumptions.

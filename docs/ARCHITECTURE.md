@@ -118,6 +118,12 @@ Failure classification:
 
 `failed_permanent` and `uncertain` rows are never retried automatically; recovery requires the explicit manual `requeue` (`notify retry`). Delivery is triggered by `notify run`, which processes one batch and exits.
 
+## Testing boundary: deterministic default vs LLM evaluation
+
+The default test suite is deterministic and offline. It must not call real LLM providers or consume paid model tokens: unit tests mock, fake or stub LLM interactions, integration tests mock external LLM providers, and default `pytest` and CI must pass without provider keys or paid access.
+
+Optional LLM evaluation is separate and manually opted in with explicit provider configuration. It is never part of the default suite or CI, and opted-in runs may consume paid tokens. No LLM provider integration or evaluation harness exists in the codebase yet; this boundary governs any future addition.
+
 ## Backup, restore, deployment
 
 Document consistent SQLite backup (safe snapshot mechanism or stopped state), location/permissions, schedule, and restore verified on a separate copy (integrity + data access). Retention and RPO/RTO are open.

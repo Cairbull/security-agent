@@ -17,6 +17,10 @@ Verified against the working tree on 2026-12-11. Single home for implementation 
 
 **Next task:** integrate existing assessment modules into runtime and meet Stage 4 criteria. Needs an explicit implementation decision; this file does not authorize it.
 
+## Established policies
+
+- LLM testing (established 2026-12-12): default tests and CI never call real LLM providers or spend paid tokens; unit and integration tests mock, fake or stub LLM interactions. LLM evaluation tests are separate, manual opt-in only, require explicit provider configuration and can consume paid tokens. Mandatory rules: [AGENTS.md](../AGENTS.md); concise policy: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md); testing boundary: [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Implemented facts
 
 - Migrations `0001`–`0014` present (presence ≠ applied to every DB).
