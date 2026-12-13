@@ -47,6 +47,42 @@ Store basis and Evidence, not just status. Compare versions per product/source f
 
 For Nginx and OS packages use upstream and applicable distro advisories: distros backport fixes without changing upstream version. Without reliable data tying package ID and installed package version to vulnerable/fixed state → `unknown`/`needs_review`, never a verdict from the upstream number. Target distro is a Phase 0 decision.
 
+### Condition structure declaration
+
+Every `AssessmentPolicy` rule carries a `condition_structure` declaration, strict `source_tree` by default. `source_tree` means condition evaluation runs through a leaf-based configuration tree (the NVD path: `NvdConditionInputBuilder` → `ConditionEvaluator`, which hard-requires the exact `nvd`/`nvd-cpe`/`1` pair). `condition_free` is reachable only through an explicit policy declaration: sources without configuration trees (e.g. distro OVAL package claims) can then reach a verdict without a condition leaf.
+
+The declaration is bound end to end and fails closed:
+
+- `AssessmentPolicy` issues one `ConditionDeclaration` per validated rule; `declaration_for(triple)` returns it, bound to the exact rule object.
+- `ConditionContextProducer` holds one policy instance and re-verifies the exact rule for the Claim's triple on every call (rule identity against the live policy, policy version match); it refuses `source_tree` triples — those must use the condition tree path. Condition-free contexts are minted only for declared pairs via `build_condition_free_context`.
+- `ClaimConditionContextResult.structure` is required: `source_tree` contexts keep the leaf-based invariants and carry no declaration; `condition_free` contexts are pinned (no leaf, no configuration index, all condition truths TRUE, complete) and must carry their declaration.
+- `ClaimEvaluationInput` requires the `ClaimSourceContext` for the evaluated Claim and validates the declaration triple against it, so a condition-free context can never be paired with a Claim from a different source/extractor/version triple.
+- `ClaimEvaluator` relaxes the missing-leaf gate only for `condition_free` contexts; an undeclared or forged leaf-less context still yields `unknown` (`claim_condition_leaf_missing`). The `vulnerable` guards are unchanged.
+
+Condition contexts are in-memory evaluation types: no fingerprint, persistence, or migration impact. The production policy (`assessment/production_policy.py`) declares `condition_free` for the Ubuntu OVAL pair; every other policy pair stays strict `source_tree`.
+
+### Ubuntu assessment assembly (implemented)
+
+`assessment/production_policy.py` freezes the approved Ubuntu-scope configuration as policy `assessment-production-v1`:
+
+- Role matrix: NVD `nvd-cpe` APPLICABLE + PRODUCT_VERSION_APPLICABILITY_ASSERTION (`source_tree`); NGINX and CISA KEV APPLICABLE + CONTEXTUAL_EVIDENCE; Ubuntu OVAL `ubuntu-oval-affected-products` APPLICABLE + PRODUCT_VERSION_APPLICABILITY_ASSERTION + CONDITION_FREE — the only condition-free declaration.
+- Version interpretation: one rule for the Ubuntu pair, RANGE / PACKAGE / dpkg (fixed EVR values are exclusive upper bounds). Unfixed Ubuntu Claims carry no version assertion and evaluate UNKNOWN by construction. No NVD interpretation rule exists under the current ecosystem scoping; an NVD assessment would need its own CPE rule as a separate decision.
+- Inventory version schemes: `("nginx", "package_version") → dpkg` is the only registered comparator; `("nginx", "upstream_version") → nginx-upstream` and `("operating_system", "distribution_version") → ubuntu-release` are fail-closed placeholders with no comparator.
+- Alias rules: inventory side keyed strictly on `component_type="nginx"` + `package_name="nginx"`; claim side on `vendor="Canonical"` + `product="nginx"` + `ecosystem="ubuntu:26.04"`. Variant packages (nginx-full, nginx-core, njs, lua-nginx-*) are separate sources or packages with independent versions and are never aliased; they stay UNKNOWN pending an explicit extension.
+- The production comparator registry registers dpkg only, and `PRODUCTION_VERSION_SCOPE_COMPATIBILITY_REGISTRY` is deliberately empty: no cross-domain (CPE/dpkg) compatibility rules.
+
+`application.run_ubuntu_assessment` (CLI: `security-agent assess --vulnerability-id | --cve-id [--inventory-snapshot-id]`) assembles one verdict per run inside one caller-owned `BEGIN IMMEDIATE` transaction:
+
+1. Resolve the target (exactly one of vulnerability id / CVE id) and the Inventory snapshot (explicit id or the latest sealed one).
+2. Materialize policy expectations for the vulnerability's correlated records; select Claims per applicable extractor pair with `ecosystem="ubuntu:26.04"`. The Ubuntu pair additionally scopes to product name `nginx` via `ClaimSelectionPolicy.select(product_names=...)`; other pairs keep ecosystem-only scoping.
+3. Load the snapshot; a run whose OS component is not Ubuntu 26.04 skips with `inventory_distribution_not_supported` (no persistence).
+4. Prepare claim contexts against the nginx component only (PACKAGE version source), evaluate CONDITION_FREE contexts via `ConditionContextProducer`/`ClaimEvaluator`, then run product evaluation and aggregation with the empty compatibility registry.
+5. Build the draft (`assessment/assessment_draft_builder.py`): inputs, evidence and a frozen decision trace with scope, aggregation and guard sections. Negative guard: an aggregate `NOT_AFFECTED` carrying ≥1 product-scoped Ubuntu exclusion persists as `unknown` (`product_scope_excluded_claims`) — a negative verdict is only as strong as the exclusion evidence behind it. `affected`, `needs_review` and `unknown` pass through untouched.
+6. Fingerprint skip gate: the input manifest covers vulnerability, snapshot, policy version and hashed inputs only (no status, trace or evaluation time), so an unchanged rerun matches the chain-head fingerprint and skips persistence (`unchanged_input_fingerprint`). A changed input persists a successor linked by `supersedes_assessment_id` = chain head; persistence raises if the head moved in the meantime.
+7. Persist through `AssessmentNotificationIntegration` (Assessment plus optional Outbox row in the same transaction).
+
+Correlation evidence resolves per source record's latest revision (the correlation stage stores one evidence row per revision; the materializer and selection pick the max revision). Reruns of identical inputs are no-ops; a new source revision or a newer sealed snapshot produces a successor Assessment.
+
 ## Idempotency and dedup
 
 - Source record: source + stable ID; hash detects change.

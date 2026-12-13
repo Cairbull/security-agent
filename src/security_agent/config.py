@@ -96,6 +96,11 @@ def _sync_policy_from_env(values: Mapping[str, str]) -> SyncPolicy:
                     "SECURITY_AGENT_NGINX_SECURITY_SYNC_INTERVAL_SECONDS",
                     defaults.schedule.nginx_security_full_snapshot_interval_seconds,
                 ),
+                ubuntu_oval_full_snapshot_interval_seconds=_env_int(
+                    values,
+                    "SECURITY_AGENT_UBUNTU_OVAL_SYNC_INTERVAL_SECONDS",
+                    defaults.schedule.ubuntu_oval_full_snapshot_interval_seconds,
+                ),
             ),
             window=WindowPolicy(
                 initial_overlap_days=_env_int(

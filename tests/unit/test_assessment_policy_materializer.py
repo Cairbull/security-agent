@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from security_agent.assessment.claim_selection import ClaimSelectionPolicy
 from security_agent.assessment.selection_coverage import (
     ClaimSemanticRole,
+    CoverageSignificance,
     ExtractorApplicability,
     SelectionCoverageStatus,
     build_selection_coverage,
@@ -19,6 +20,7 @@ from security_agent.sources.models import (
     SourceRun,
 )
 from security_agent.vulnerability.models import (
+    AffectedProductClaim,
     AffectedProductExtraction,
     Vulnerability,
     VulnerabilityIdentifier,
@@ -149,7 +151,9 @@ def _seed_source_record(
     return source_record_id, revision_ids
 
 
-def _add_extraction(connection, *, source_record_id, revision_id, code, version):
+def _add_extraction(
+    connection, *, source_record_id, revision_id, code, version, claims_count=0
+):
     return connection.execute(
         insert(AffectedProductExtraction.__table__)
         .values(
@@ -158,11 +162,42 @@ def _add_extraction(connection, *, source_record_id, revision_id, code, version)
             extractor_code=code,
             extractor_version=version,
             status="completed",
-            claims_count=0,
+            claims_count=claims_count,
             completed_at=NOW,
             created_at=NOW,
         )
         .returning(AffectedProductExtraction.id)
+    ).scalar_one()
+
+
+def _add_claim(
+    connection,
+    *,
+    vulnerability_id,
+    source_record_id,
+    revision_id,
+    extraction_id,
+    locator,
+    ecosystem=None,
+):
+    return connection.execute(
+        insert(AffectedProductClaim.__table__)
+        .values(
+            vulnerability_id=vulnerability_id,
+            source_record_id=source_record_id,
+            source_record_revision_id=revision_id,
+            extraction_id=extraction_id,
+            vendor="Canonical",
+            product="ubuntu-advantage",
+            vulnerable=True,
+            ecosystem=ecosystem,
+            parser_status="parsed",
+            source_locator=locator,
+            configuration_context=None,
+            fixed_versions=None,
+            created_at=NOW,
+        )
+        .returning(AffectedProductClaim.id)
     ).scalar_one()
 
 
@@ -384,6 +419,116 @@ def test_missing_and_completed_empty_extractions_remain_distinct(inventory_engin
     assert empty_coverage.entries[0].selection_status is SelectionCoverageStatus.COMPLETED_EMPTY
     assert empty_coverage.coverage_complete is True
     assert empty_coverage.has_current_claims is False
+
+
+def test_ecosystem_scoped_selection_keeps_coverage_complete_and_gap_free(inventory_engine):
+    """One CVE, one source record per release file: only the target release's
+    Claims enter selection coverage while bookkeeping stays complete."""
+    api = _future_api()
+    with inventory_engine.begin() as connection:
+        vulnerability_id, identifier_id = _seed_vulnerability(connection)
+        target_record, target_revisions = _seed_source_record(
+            connection,
+            source_code="ubuntu-oval",
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="oval-file-26.04",
+            revision_numbers=(1,),
+        )
+        target_extraction = _add_extraction(
+            connection,
+            source_record_id=target_record,
+            revision_id=target_revisions[1],
+            code="test-extractor",
+            version="1",
+            claims_count=1,
+        )
+        target_claim_id = _add_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=target_record,
+            revision_id=target_revisions[1],
+            extraction_id=target_extraction,
+            locator="/oval:26.04:def:1001",
+            ecosystem="ubuntu:26.04",
+        )
+        other_record, other_revisions = _seed_source_record(
+            connection,
+            source_code="ubuntu-oval",
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="oval-file-24.04",
+            revision_numbers=(1,),
+        )
+        other_extraction = _add_extraction(
+            connection,
+            source_record_id=other_record,
+            revision_id=other_revisions[1],
+            code="test-extractor",
+            version="1",
+            claims_count=1,
+        )
+        _add_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=other_record,
+            revision_id=other_revisions[1],
+            extraction_id=other_extraction,
+            locator="/oval:24.04:def:1001",
+            ecosystem="ubuntu:24.04",
+        )
+
+        # The materializer is unchanged: it still expects every correlated
+        # source record; release scoping happens at selection time.
+        policy = _policy(
+            api,
+            (
+                _rule(
+                    api,
+                    source="ubuntu-oval",
+                    code="test-extractor",
+                    version="1",
+                ),
+            ),
+        )
+        expectations = _materialize(connection, api, vulnerability_id, policy)
+        selection = ClaimSelectionPolicy().select(
+            connection,
+            vulnerability_id=vulnerability_id,
+            extractor_code="test-extractor",
+            extractor_version="1",
+            ecosystem="ubuntu:26.04",
+        )
+        coverage = build_selection_coverage(
+            vulnerability_id=vulnerability_id,
+            assessment_policy_version=policy.policy_version,
+            expectations=expectations,
+            selection_results=(selection,),
+        )
+
+    assert len(expectations) == 2
+    # Aggregation contract: every expected SourceRecord appears exactly once
+    # in the selection result, even when its Claims are ecosystem-filtered out.
+    assert {record.source_record_id for record in selection.source_records} == {
+        expectation.source_record_id for expectation in expectations
+    }
+
+    by_record = {entry.expectation.source_record_id: entry for entry in coverage.entries}
+    target_entry = by_record[target_record]
+    other_entry = by_record[other_record]
+    assert target_entry.selection_status is SelectionCoverageStatus.SELECTED
+    assert [claim.claim_id for claim in target_entry.selected_claims] == [target_claim_id]
+    assert target_entry.significance is CoverageSignificance.NONE
+    assert other_entry.selection_status is SelectionCoverageStatus.COMPLETED_EMPTY
+    assert other_entry.selected_extraction_id == other_extraction
+    assert other_entry.selected_claims == ()
+    assert other_entry.significance is CoverageSignificance.NONE
+
+    assert coverage.coverage_complete is True
+    assert coverage.has_current_claims is True
+    assert coverage.significant_applicability_gap is False
+    # Only the target release's Claim reaches evaluation inputs and fingerprints.
+    assert [claim.claim_id for claim in coverage.selected_claims] == [target_claim_id]
 
 
 def test_vulnerability_source_record_rejects_null_revision_id(inventory_engine):

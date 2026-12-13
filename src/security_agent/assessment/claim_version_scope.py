@@ -5,7 +5,10 @@ from enum import StrEnum
 
 from security_agent.assessment.claim_source_context import ClaimSourceContext
 from security_agent.assessment.selection import SelectedClaim
-from security_agent.vulnerability.affected_product_drafts import AffectedProductClaimDraft
+from security_agent.vulnerability.affected_product_drafts import (
+    AffectedProductClaimDraft,
+    ClaimParserStatus,
+)
 
 
 class ScopeKind(StrEnum):
@@ -144,6 +147,15 @@ class ClaimVersionScopeInput:
 
 @dataclass(frozen=True)
 class ClaimVersionScope:
+    """One Claim's interpreted or uninterpreted version scope.
+
+    ``assertion_fields`` identifies the version assertion fields that produced the
+    scope. ``cpe_2_3`` retains the raw CPE criteria as provenance only; it is never
+    interpreted as a version assertion. ``version_expression`` retains a source
+    expression only when explicit bounds define the scope; the expression is then
+    provenance and is never compared as a version.
+    """
+
     claim_id: int
     kind: ScopeKind
     domain: VersionDomain
@@ -164,6 +176,8 @@ class ClaimVersionScope:
     interpretation_rule_id: str | None
     reason_code: str
     assertion_fields: tuple[str, ...]
+    cpe_2_3: str | None = None
+    version_expression: str | None = None
 
     def __post_init__(self) -> None:
         _require_positive_id(self.claim_id, "claim_id")
@@ -185,6 +199,10 @@ class ClaimVersionScope:
             raise TypeError("domain must be a VersionDomain.")
         if self.version_scheme is not None:
             _require_text(self.version_scheme, "version_scheme")
+        if self.cpe_2_3 is not None:
+            _require_text(self.cpe_2_3, "cpe_2_3")
+        if self.version_expression is not None:
+            _require_text(self.version_expression, "version_expression")
         if self.domain is VersionDomain.CPE_2_3 and self.version_scheme not in (
             None,
             "cpe-2.3",
@@ -298,6 +316,7 @@ class ClaimVersionScopeBuilder:
             source_locator=draft.source_locator,
             policy_version=data.policy_version,
             assertion_fields=assertion_fields,
+            cpe_2_3=draft.cpe_2_3,
         )
 
         if not assertion_fields:
@@ -317,6 +336,21 @@ class ClaimVersionScopeBuilder:
                     if draft.version_scheme is not None
                     else "version_assertion_absent"
                 ),
+            )
+
+        # Only parser-confirmed claims may be interpreted. A non-PARSED claim
+        # keeps its raw version fields as provenance on an UNSUPPORTED scope;
+        # this reason precedes rule availability because parser confirmation is
+        # the more fundamental prerequisite. A claim with no assertion fields
+        # stays UNSPECIFIED above: there is nothing to interpret, and the scope
+        # contract forbids UNSUPPORTED without assertion fields.
+        if draft.parser_status is not ClaimParserStatus.PARSED:
+            return self._unsupported(
+                {**common, "version_expression": draft.version_expression},
+                draft.version_scheme,
+                _domain_hint(draft.version_scheme),
+                None,
+                "claim_parser_status_not_parsed",
             )
 
         rule = self.policy.rule_for(context)
@@ -342,16 +376,16 @@ class ClaimVersionScopeBuilder:
         has_lower = draft.lower_version is not None
         has_upper = draft.upper_version is not None
         has_fixed = bool(draft.fixed_versions)
-        if has_expression and (has_lower or has_upper):
-            return self._unsupported(
-                common,
-                draft.version_scheme or rule.version_scheme,
-                rule.domain,
-                rule.interpretation_rule_id,
-                "version_assertion_fields_incompatible",
-            )
 
         if rule.kind is ScopeKind.POINT:
+            if has_expression and (has_lower or has_upper):
+                return self._unsupported(
+                    common,
+                    draft.version_scheme or rule.version_scheme,
+                    rule.domain,
+                    rule.interpretation_rule_id,
+                    "version_assertion_fields_incompatible",
+                )
             if not has_expression or has_lower or has_upper or has_fixed:
                 return self._unsupported(
                     common,
@@ -368,8 +402,21 @@ class ClaimVersionScopeBuilder:
                     rule.interpretation_rule_id,
                     "point_assertion_invalid",
                 )
+            if rule.domain is VersionDomain.CPE_2_3:
+                non_concrete_reason = _cpe_non_concrete_version_reason(
+                    draft.version_expression
+                )
+                if non_concrete_reason is not None:
+                    return self._unsupported(
+                        {**common, "version_expression": draft.version_expression},
+                        draft.version_scheme or rule.version_scheme,
+                        rule.domain,
+                        rule.interpretation_rule_id,
+                        non_concrete_reason,
+                    )
             return ClaimVersionScope(
-                **common,
+                # CPE criteria are retained as provenance, not as the POINT assertion.
+                **{**common, "assertion_fields": ("version_expression",)},
                 kind=ScopeKind.POINT,
                 domain=rule.domain,
                 version_scheme=rule.version_scheme,
@@ -382,6 +429,8 @@ class ClaimVersionScopeBuilder:
                 reason_code="version_point_interpreted_by_policy",
             )
 
+        # Explicit bounds define a RANGE scope. A present version_expression is
+        # retained as provenance only and is never compared as a version.
         if has_fixed and not (has_lower or has_upper):
             return self._unsupported(
                 common,
@@ -390,7 +439,15 @@ class ClaimVersionScopeBuilder:
                 rule.interpretation_rule_id,
                 "fixed_versions_semantics_unsupported",
             )
-        if has_expression or not (has_lower or has_upper):
+        if not (has_lower or has_upper):
+            return self._unsupported(
+                common,
+                draft.version_scheme or rule.version_scheme,
+                rule.domain,
+                rule.interpretation_rule_id,
+                "range_assertion_incomplete_or_incompatible",
+            )
+        if has_expression and not draft.version_expression.strip():
             return self._unsupported(
                 common,
                 draft.version_scheme or rule.version_scheme,
@@ -422,7 +479,11 @@ class ClaimVersionScopeBuilder:
                 "range_boundary_invalid",
             )
         return ClaimVersionScope(
-            **common,
+            **{
+                **common,
+                "assertion_fields": _range_assertion_fields(draft),
+                "version_expression": draft.version_expression,
+            },
             kind=ScopeKind.RANGE,
             domain=rule.domain,
             version_scheme=rule.version_scheme,
@@ -459,6 +520,13 @@ class ClaimVersionScopeBuilder:
 
 
 def _assertion_fields(draft: AffectedProductClaimDraft) -> tuple[str, ...]:
+    """List the fields present on the draft for uninterpreted scope construction.
+
+    POINT scopes identify only their interpreted ``version_expression`` assertion and
+    RANGE scopes identify only their explicit bound fields, so neither uses this tuple
+    directly.
+    """
+
     fields: list[str] = []
     if draft.cpe_2_3:
         fields.append("cpe_2_3")
@@ -474,6 +542,49 @@ def _assertion_fields(draft: AffectedProductClaimDraft) -> tuple[str, ...]:
         fields.append("upper_inclusive")
     if draft.fixed_versions:
         fields.append("fixed_versions")
+    return tuple(fields)
+
+
+def _cpe_non_concrete_version_reason(value: str) -> str | None:
+    """Classify a CPE 2.3 version token that cannot be a POINT assertion.
+
+    Raw CPE spelling is preserved, so ``*`` (ANY) and ``-`` (NA) remain
+    distinguishable from escaped literals such as ``\\*``. All of them are
+    unsupported as version assertions until their semantics are defined. A
+    partial wildcard (for example ``8.*``) is unsupported for the same reason.
+    """
+
+    if value == "*":
+        return "cpe_version_any_unsupported"
+    if value == "-":
+        return "cpe_version_na_unsupported"
+
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char == "\\" and index + 1 < len(value):
+            if value[index + 1] in "*?":
+                return "cpe_version_escaped_wildcard_unsupported"
+            index += 2
+            continue
+        if char in "*?":
+            return "cpe_version_wildcard_unsupported"
+        index += 1
+    return None
+
+
+def _range_assertion_fields(draft: AffectedProductClaimDraft) -> tuple[str, ...]:
+    """List only the explicit bound fields that define a RANGE scope."""
+
+    fields: list[str] = []
+    if draft.lower_version is not None:
+        fields.append("lower_version")
+    if draft.lower_inclusive is not None:
+        fields.append("lower_inclusive")
+    if draft.upper_version is not None:
+        fields.append("upper_version")
+    if draft.upper_inclusive is not None:
+        fields.append("upper_inclusive")
     return tuple(fields)
 
 

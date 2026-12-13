@@ -17,11 +17,22 @@ from security_agent.assessment.claim_evaluation import (
     InventoryVersionSource,
     VersionScopeOutcome,
 )
+from security_agent.assessment.claim_source_context import ClaimSourceContext
+from security_agent.assessment.claim_version_scope import (
+    ClaimVersionScope,
+    ClaimVersionScopeBuilder,
+    ClaimVersionScopeInput,
+    ScopeKind,
+    VersionDomain,
+    VersionInterpretationPolicy,
+    VersionInterpretationRule,
+)
 from security_agent.assessment.condition_evaluation import (
     ClaimConditionContextResult,
     ConditionEvaluationInput,
     ConditionEvaluator,
     ConditionLeafResult,
+    ConditionStructure,
     ConditionTruth,
     ConfigurationConditionInput,
     ExpressionCompleteness,
@@ -38,6 +49,7 @@ from security_agent.assessment.product_matching import (
     ProductMatcher,
 )
 from security_agent.assessment.selection import SelectedClaim
+from security_agent.assessment.selection_coverage import ClaimSemanticRole
 from security_agent.assessment.version_comparison import (
     VersionComparisonOutcome,
     VersionComparisonResult,
@@ -155,12 +167,135 @@ def _component(
     )
 
 
-def _applicability(claim=None, component=None, *, matcher=None, version_source=InventoryVersionSource.PACKAGE):
+TEST_SOURCE_CODE = "test-source"
+TEST_EXTRACTOR_CODE = "test-extractor"
+TEST_EXTRACTOR_VERSION = "1"
+TEST_POLICY_VERSION = "scope-test-v1"
+
+
+def _scope_for_claim(claim):
+    """Build the scope the production builder derives from the Claim draft.
+
+    A RANGE interpretation rule whose scheme matches the draft is used so the
+    helper mirrors what ClaimContextPreparer would hand the evaluator.
+    """
+    scheme = claim.claim.version_scheme
+    domain = VersionDomain.CPE_2_3 if scheme == "cpe-2.3" else VersionDomain.PACKAGE
+    source_context = ClaimSourceContext(
+        selected_claim=claim,
+        source_code=TEST_SOURCE_CODE,
+        revision_number=1,
+        extractor_code=TEST_EXTRACTOR_CODE,
+        extractor_version=TEST_EXTRACTOR_VERSION,
+        semantic_role=ClaimSemanticRole.PRODUCT_VERSION_APPLICABILITY_ASSERTION,
+    )
+    policy = VersionInterpretationPolicy(
+        TEST_POLICY_VERSION,
+        (
+            VersionInterpretationRule(
+                interpretation_rule_id="test-range-rule",
+                source_code=TEST_SOURCE_CODE,
+                extractor_code=TEST_EXTRACTOR_CODE,
+                extractor_version=TEST_EXTRACTOR_VERSION,
+                kind=ScopeKind.RANGE,
+                domain=domain,
+                version_scheme=scheme,
+            ),
+        ),
+    )
+    return ClaimVersionScopeBuilder(policy).build(
+        ClaimVersionScopeInput(
+            selected_claim=claim,
+            source_context=source_context,
+            policy_version=TEST_POLICY_VERSION,
+        )
+    )
+
+
+def _applicability(claim=None, component=None, *, matcher=None, registry=None, version_source=InventoryVersionSource.PACKAGE, scope=None):
     claim = ClaimData(claim or _selected_claim())
     component = component or _component()
-    return ClaimApplicabilityEvaluator(matcher or _matcher(), _registry()).evaluate(
-        ClaimApplicabilityInput(claim, component, version_source)
+    resolved_scope = scope if scope is not None else _scope_for_claim(claim.selected_claim)
+    return ClaimApplicabilityEvaluator(matcher or _matcher(), registry or _registry()).evaluate(
+        ClaimApplicabilityInput(claim, component, resolved_scope, version_source)
     )
+
+
+def _point_scope(claim, point_version, *, version_scheme="numeric-test-v1", domain=VersionDomain.PACKAGE):
+    return _scope_for(
+        claim,
+        kind=ScopeKind.POINT,
+        domain=domain,
+        version_scheme=version_scheme,
+        point_version=point_version,
+        interpretation_rule_id="test-point-rule",
+        reason_code="version_point_interpreted_by_policy",
+        assertion_fields=("version_expression",),
+    )
+
+
+def _range_scope(claim, *, lower=None, lower_inclusive=None, upper=None, upper_inclusive=None, version_scheme="numeric-test-v1", domain=VersionDomain.PACKAGE):
+    fields = []
+    if lower is not None:
+        fields.append("lower_version")
+    if lower_inclusive is not None:
+        fields.append("lower_inclusive")
+    if upper is not None:
+        fields.append("upper_version")
+    if upper_inclusive is not None:
+        fields.append("upper_inclusive")
+    return _scope_for(
+        claim,
+        kind=ScopeKind.RANGE,
+        domain=domain,
+        version_scheme=version_scheme,
+        lower_bound=lower,
+        lower_inclusive=lower_inclusive,
+        upper_bound=upper,
+        upper_inclusive=upper_inclusive,
+        interpretation_rule_id="test-range-rule",
+        reason_code="version_range_interpreted_by_policy",
+        assertion_fields=tuple(fields),
+    )
+
+
+def _unsupported_scope(claim, reason_code, *, assertion_fields=("fixed_versions",), version_scheme="numeric-test-v1", domain=VersionDomain.PACKAGE):
+    return _scope_for(
+        claim,
+        kind=ScopeKind.UNSUPPORTED,
+        domain=domain,
+        version_scheme=version_scheme,
+        interpretation_rule_id="test-unsupported-rule",
+        reason_code=reason_code,
+        assertion_fields=assertion_fields,
+    )
+
+
+def _scope_for(claim, **overrides):
+    values = dict(
+        claim_id=claim.claim_id,
+        kind=ScopeKind.UNSPECIFIED,
+        domain=VersionDomain.UNKNOWN,
+        version_scheme=None,
+        point_version=None,
+        lower_bound=None,
+        upper_bound=None,
+        lower_inclusive=None,
+        upper_inclusive=None,
+        source_code="test-source",
+        source_record_id=claim.source_record_id,
+        source_record_revision_id=claim.source_record_revision_id,
+        extraction_id=claim.extraction_id,
+        extractor_code="test-extractor",
+        extractor_version="1",
+        source_locator=claim.claim.source_locator,
+        policy_version="scope-test-v1",
+        interpretation_rule_id=None,
+        reason_code="version_assertion_absent",
+        assertion_fields=(),
+    )
+    values.update(overrides)
+    return ClaimVersionScope(**values)
 
 
 def _source_field(value, *, present=True, valid=True):
@@ -227,8 +362,22 @@ def _final_input(applicability, leaf=None, *, completeness=ExpressionCompletenes
             completeness=completeness,
             reason_code="fixture_context",
             explanation="Fixture logical context.",
+            structure=ConditionStructure.SOURCE_TREE,
         )
-    return ClaimEvaluationInput(applicability, context_result)
+    return ClaimEvaluationInput(
+        applicability, context_result, _source_context_for(applicability)
+    )
+
+
+def _source_context_for(applicability):
+    return ClaimSourceContext(
+        selected_claim=applicability.claim.selected_claim,
+        source_code=TEST_SOURCE_CODE,
+        revision_number=1,
+        extractor_code=TEST_EXTRACTOR_CODE,
+        extractor_version=TEST_EXTRACTOR_VERSION,
+        semantic_role=ClaimSemanticRole.PRODUCT_VERSION_APPLICABILITY_ASSERTION,
+    )
 
 
 def _condition_leaf(applicability, truth=ConditionTruth.TRUE, *, claim_id=None, component=None, source_locator=None, mapping_reason="exact_source_locator"):
@@ -316,11 +465,73 @@ def test_package_and_upstream_versions_remain_independent():
 
 
 def test_wrong_version_source_component_type_is_rejected():
+    claim = ClaimData(_selected_claim())
     with pytest.raises(ValueError, match="requires an operating_system"):
+        ClaimApplicabilityInput(
+            claim,
+            _component(),
+            _scope_for_claim(claim.selected_claim),
+            InventoryVersionSource.DISTRIBUTION,
+        )
+
+
+def test_applicability_input_accepts_matching_version_scope():
+    claim = ClaimData(_selected_claim())
+    component = _component()
+    scope = _scope_for(claim.selected_claim)
+    by_keyword = ClaimApplicabilityInput(
+        claim=claim,
+        component=component,
+        version_scope=scope,
+        version_source=InventoryVersionSource.PACKAGE,
+    )
+    assert by_keyword.version_scope is scope
+    positional = ClaimApplicabilityInput(claim, component, scope)
+    assert positional.version_scope is scope
+    assert positional.version_source is None
+    with_source = ClaimApplicabilityInput(claim, component, scope, InventoryVersionSource.PACKAGE)
+    assert with_source.version_source is InventoryVersionSource.PACKAGE
+
+
+@pytest.mark.parametrize("scope_value", [None, "scope", object()])
+def test_applicability_input_rejects_invalid_version_scope_type(scope_value):
+    with pytest.raises(TypeError, match="version_scope must be a ClaimVersionScope"):
         ClaimApplicabilityInput(
             ClaimData(_selected_claim()),
             _component(),
-            InventoryVersionSource.DISTRIBUTION,
+            scope_value,
+            InventoryVersionSource.PACKAGE,
+        )
+
+
+def test_applicability_input_rejects_version_source_without_scope():
+    with pytest.raises(TypeError, match="version_scope must be a ClaimVersionScope"):
+        ClaimApplicabilityInput(
+            ClaimData(_selected_claim()),
+            _component(),
+            InventoryVersionSource.PACKAGE,
+        )
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"claim_id": 999},
+        {"source_record_id": 999},
+        {"source_record_revision_id": 999},
+        {"extraction_id": 999},
+        {"source_locator": "/other/locator"},
+    ],
+)
+def test_applicability_input_rejects_version_scope_provenance_mismatch(mismatch):
+    selected = _selected_claim()
+    scope = _scope_for(selected, **mismatch)
+    with pytest.raises(ValueError, match="version_scope provenance must match"):
+        ClaimApplicabilityInput(
+            ClaimData(selected),
+            _component(),
+            scope,
+            InventoryVersionSource.PACKAGE,
         )
 
 
@@ -356,10 +567,12 @@ def test_fixed_versions_without_bounds_remain_unknown():
 
 
 def test_fixed_versions_do_not_require_or_use_an_unregistered_comparator():
+    claim = ClaimData(_selected_claim(fixed=("2",), lower=None))
     applicability = ClaimApplicabilityEvaluator(_matcher(), VersionComparatorRegistry()).evaluate(
         ClaimApplicabilityInput(
-            ClaimData(_selected_claim(fixed=("2",), lower=None)),
+            claim,
             _component(),
+            _scope_for_claim(claim.selected_claim),
             InventoryVersionSource.PACKAGE,
         )
     )
@@ -367,6 +580,171 @@ def test_fixed_versions_do_not_require_or_use_an_unregistered_comparator():
     assert applicability.truth is ApplicabilityTruth.UNKNOWN
     assert applicability.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
     assert applicability.version_evaluation.comparisons == ()
+
+
+def test_point_equality_is_within_scope():
+    claim = _selected_claim()
+    result = _applicability(claim=claim, scope=_point_scope(claim, "2"))
+    assert result.version_evaluation.outcome is VersionScopeOutcome.WITHIN_SCOPE
+    assert result.version_evaluation.reason_code == "inventory_version_within_claim_scope"
+    assert result.truth is ApplicabilityTruth.TRUE
+
+
+def test_point_inventory_below_and_above_is_outside_scope():
+    claim = _selected_claim()
+    below = _applicability(claim=claim, scope=_point_scope(claim, "5"))
+    above = _applicability(claim=claim, scope=_point_scope(claim, "1"))
+    assert below.version_evaluation.outcome is VersionScopeOutcome.OUTSIDE_SCOPE
+    assert below.version_evaluation.reason_code == "inventory_version_outside_claim_bounds"
+    assert below.truth is ApplicabilityTruth.FALSE
+    assert above.version_evaluation.outcome is VersionScopeOutcome.OUTSIDE_SCOPE
+    assert above.truth is ApplicabilityTruth.FALSE
+
+
+def test_point_missing_comparator_is_unknown():
+    claim = _selected_claim()
+    result = _applicability(
+        claim=claim,
+        scope=_point_scope(claim, "2"),
+        registry=VersionComparatorRegistry(),
+    )
+    assert result.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+    assert result.version_evaluation.reason_code == "version_point_comparison_unsupported"
+    assert result.truth is ApplicabilityTruth.UNKNOWN
+
+
+def test_range_inside_bounds_is_within_scope():
+    claim = _selected_claim()
+    scope = _range_scope(claim, lower="1", lower_inclusive=True, upper="3", upper_inclusive=True)
+    result = _applicability(claim=claim, scope=scope)
+    assert result.version_evaluation.outcome is VersionScopeOutcome.WITHIN_SCOPE
+    assert result.version_evaluation.reason_code == "inventory_version_within_claim_scope"
+    assert result.truth is ApplicabilityTruth.TRUE
+
+
+def test_range_outside_either_boundary_is_outside_scope():
+    claim = _selected_claim()
+    scope = _range_scope(claim, lower="1", lower_inclusive=True, upper="3", upper_inclusive=True)
+    below = _applicability(claim=claim, scope=scope, component=_component(package_version=VersionValue("0", "numeric-test-v1")))
+    above = _applicability(claim=claim, scope=scope, component=_component(package_version=VersionValue("4", "numeric-test-v1")))
+    assert below.version_evaluation.outcome is VersionScopeOutcome.OUTSIDE_SCOPE
+    assert above.version_evaluation.outcome is VersionScopeOutcome.OUTSIDE_SCOPE
+    assert below.truth is ApplicabilityTruth.FALSE
+    assert above.truth is ApplicabilityTruth.FALSE
+
+
+def test_range_inclusive_and_exclusive_boundary_behavior():
+    claim = _selected_claim()
+    component = _component(package_version=VersionValue("2", "numeric-test-v1"))
+    lower_inclusive = _applicability(claim=claim, component=component, scope=_range_scope(claim, lower="2", lower_inclusive=True))
+    lower_exclusive = _applicability(claim=claim, component=component, scope=_range_scope(claim, lower="2", lower_inclusive=False))
+    assert lower_inclusive.version_evaluation.outcome is VersionScopeOutcome.WITHIN_SCOPE
+    assert lower_exclusive.version_evaluation.outcome is VersionScopeOutcome.OUTSIDE_SCOPE
+    upper_inclusive = _applicability(claim=claim, component=component, scope=_range_scope(claim, upper="2", upper_inclusive=True))
+    upper_exclusive = _applicability(claim=claim, component=component, scope=_range_scope(claim, upper="2", upper_inclusive=False))
+    assert upper_inclusive.version_evaluation.outcome is VersionScopeOutcome.WITHIN_SCOPE
+    assert upper_exclusive.version_evaluation.outcome is VersionScopeOutcome.OUTSIDE_SCOPE
+
+
+def test_version_scheme_mismatch_is_unknown():
+    claim = _selected_claim()
+    scope = _range_scope(claim, lower="1", lower_inclusive=True, version_scheme="other-scheme")
+    result = _applicability(claim=claim, scope=scope)
+    assert result.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+    assert result.version_evaluation.reason_code == "version_schemes_incompatible"
+    assert result.truth is ApplicabilityTruth.UNKNOWN
+
+
+def test_missing_comparator_is_unknown_with_comparator_explanation():
+    claim = _selected_claim()
+    scope = _range_scope(claim, lower="1", lower_inclusive=True)
+    result = _applicability(claim=claim, scope=scope, registry=VersionComparatorRegistry())
+    assert result.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+    assert result.version_evaluation.reason_code == "version_boundary_comparison_unsupported"
+    assert result.version_evaluation.explanation == "No comparator is registered for this version scheme."
+
+
+def test_unspecified_scope_is_unknown_with_scope_reason():
+    claim = _selected_claim()
+    scope = _scope_for(claim)
+    assert scope.kind is ScopeKind.UNSPECIFIED
+    result = _applicability(claim=claim, scope=scope)
+    assert result.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+    assert result.version_evaluation.reason_code == scope.reason_code
+    assert result.version_evaluation.comparisons == ()
+    assert result.truth is ApplicabilityTruth.UNKNOWN
+
+
+def test_unsupported_scope_is_unknown_with_scope_reason():
+    claim = _selected_claim()
+    scope = _unsupported_scope(
+        claim,
+        "cpe_version_any_unsupported",
+        assertion_fields=("cpe_2_3",),
+        version_scheme="cpe-2.3",
+        domain=VersionDomain.CPE_2_3,
+    )
+    result = _applicability(claim=claim, scope=scope)
+    assert result.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+    assert result.version_evaluation.reason_code == "cpe_version_any_unsupported"
+    assert result.version_evaluation.comparisons == ()
+    assert result.truth is ApplicabilityTruth.UNKNOWN
+
+
+def test_inventory_version_missing_with_interpreted_scope():
+    claim = _selected_claim()
+    scope = _range_scope(claim, lower="1", lower_inclusive=True)
+    result = _applicability(claim=claim, scope=scope, version_source=None)
+    assert result.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+    assert result.version_evaluation.reason_code == "inventory_version_missing"
+
+
+def test_uninterpreted_scope_reason_wins_over_missing_inventory_version():
+    claim = _selected_claim()
+    scopes = (
+        _scope_for(claim),
+        _unsupported_scope(
+            claim,
+            "cpe_version_any_unsupported",
+            assertion_fields=("cpe_2_3",),
+            version_scheme="cpe-2.3",
+            domain=VersionDomain.CPE_2_3,
+        ),
+    )
+    for scope in scopes:
+        result = _applicability(claim=claim, scope=scope, version_source=None)
+        assert result.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+        assert result.version_evaluation.reason_code == scope.reason_code
+        assert result.version_evaluation.reason_code != "inventory_version_missing"
+
+
+def test_version_comparison_never_produces_not_affected():
+    claim = _selected_claim()
+    outside = _applicability(claim=claim, scope=_range_scope(claim, lower="5", lower_inclusive=True))
+    outside_final = ClaimEvaluator().evaluate(_final_input(outside, None))
+    assert outside.version_evaluation.outcome is VersionScopeOutcome.OUTSIDE_SCOPE
+    assert outside_final.outcome is ClaimOutcome.NOT_APPLICABLE
+    assert outside_final.outcome is not ClaimOutcome.NOT_AFFECTED
+    unknown = _applicability(claim=claim, scope=_scope_for(claim))
+    unknown_final = ClaimEvaluator().evaluate(_final_input(unknown, None))
+    assert unknown.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+    assert unknown_final.outcome is ClaimOutcome.UNKNOWN
+    assert unknown_final.outcome is not ClaimOutcome.NOT_AFFECTED
+
+
+def test_cpe_2_3_scope_without_compatible_comparator_is_unknown():
+    claim = _selected_claim()
+    scope = _range_scope(
+        claim,
+        lower="1",
+        lower_inclusive=True,
+        version_scheme="cpe-2.3",
+        domain=VersionDomain.CPE_2_3,
+    )
+    result = _applicability(claim=claim, scope=scope)
+    assert result.version_evaluation.outcome is VersionScopeOutcome.UNKNOWN
+    assert result.version_evaluation.reason_code == "version_schemes_incompatible"
+    assert result.truth is ApplicabilityTruth.UNKNOWN
 
 
 def test_parser_status_precedes_version_scope():
@@ -786,7 +1164,7 @@ def test_claim_evaluation_rejects_context_from_other_provenance_or_configuration
     }
     altered = replace(context, **{field: values[field]})
     with pytest.raises(ValueError):
-        ClaimEvaluationInput(applicability, altered)
+        ClaimEvaluationInput(applicability, altered, _source_context_for(applicability))
 
 
 def test_duplicate_locator_does_not_cross_associate_claims():
@@ -968,13 +1346,21 @@ def test_final_input_rejects_leaf_from_other_claim_or_component():
     result = _applicability()
     context = _final_input(result).condition_context
     with pytest.raises(ValueError, match="Claim, component, and provenance"):
-        ClaimEvaluationInput(result, ClaimConditionContextResult(
-            **{**context.__dict__, "claim_id": 999}
-        ))
+        ClaimEvaluationInput(
+            result,
+            ClaimConditionContextResult(
+                **{**context.__dict__, "claim_id": 999}
+            ),
+            _source_context_for(result),
+        )
     with pytest.raises(ValueError, match="Claim, component, and provenance"):
-        ClaimEvaluationInput(result, ClaimConditionContextResult(
-            **{**context.__dict__, "component_id": 45}
-        ))
+        ClaimEvaluationInput(
+            result,
+            ClaimConditionContextResult(
+                **{**context.__dict__, "component_id": 45}
+            ),
+            _source_context_for(result),
+        )
 
 
 def test_claim_evaluation_result_is_immutable_and_has_component_identity():

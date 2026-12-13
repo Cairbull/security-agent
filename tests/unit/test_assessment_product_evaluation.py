@@ -23,7 +23,7 @@ from security_agent.assessment.version_comparison import VersionValue
 from security_agent.assessment.version_scope_compatibility import VersionScopeCompatibilityRegistry
 from security_agent.assessment.version_scope_compatibility import VersionScopeCompatibility
 from security_agent.assessment.condition_evaluation import (
-    ClaimConditionContextResult, ConditionLeafResult, ConditionTruth, ExpressionCompleteness,
+    ClaimConditionContextResult, ConditionLeafResult, ConditionStructure, ConditionTruth, ExpressionCompleteness,
 )
 from security_agent.vulnerability.affected_product_drafts import AffectedProductClaimDraft, ClaimParserStatus
 from security_agent.assessment.product_evaluation import _classify_pair
@@ -48,7 +48,7 @@ def _case(claim_id, outcome=ClaimOutcome.AFFECTED, *, match=ProductMatchOutcome.
         truth=truth, reason_code="fixture", explanation="fixture", inventory_presence=InventoryPresence.PRESENT,
     )
     leaf = ConditionLeafResult(0, 0, 0, draft.source_locator, claim_id, 1, source_id, revision_id, extraction_id, 44, "nginx", False, ConditionTruth.TRUE, "exact_source_locator")
-    condition = ClaimConditionContextResult(claim_id, 44, "nginx", False, 1, source_id, revision_id, extraction_id, 0, leaf, ConditionTruth.TRUE, ConditionTruth.TRUE, ConditionTruth.TRUE, ExpressionCompleteness.COMPLETE, "fixture", "fixture")
+    condition = ClaimConditionContextResult(claim_id, 44, "nginx", False, 1, source_id, revision_id, extraction_id, 0, leaf, ConditionTruth.TRUE, ConditionTruth.TRUE, ConditionTruth.TRUE, ExpressionCompleteness.COMPLETE, "fixture", "fixture", ConditionStructure.SOURCE_TREE)
     basis = {ClaimOutcome.AFFECTED: ClaimDecisionBasis.SOURCE_APPLICABILITY_ASSERTION, ClaimOutcome.NOT_APPLICABLE: ClaimDecisionBasis.CLAIM_NOT_APPLICABLE, ClaimOutcome.UNKNOWN: ClaimDecisionBasis.INSUFFICIENT_EVIDENCE, ClaimOutcome.NEEDS_REVIEW: ClaimDecisionBasis.INSUFFICIENT_EVIDENCE}[outcome]
     result = ClaimEvaluationResult(claim_id, 44, "nginx", False, outcome, basis, None, applicability, condition, "fixture", "fixture")
     expectation = SourceExtractorExpectation(source_id, "test_source", revision_id, 1, ExtractorApplicability.APPLICABLE, "extractor", "1", role)

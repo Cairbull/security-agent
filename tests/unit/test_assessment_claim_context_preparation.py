@@ -16,7 +16,10 @@ from security_agent.assessment.claim_evaluation import (
     InventoryPresence,
     InventoryVersionSource,
 )
-from security_agent.assessment.claim_version_scope import VersionInterpretationPolicy
+from security_agent.assessment.claim_version_scope import (
+    ScopeKind,
+    VersionInterpretationPolicy,
+)
 from security_agent.assessment.exceptions import (
     AssessmentInputValidationError,
     AssessmentIntegrityError,
@@ -296,11 +299,61 @@ def test_prepares_every_claim_component_pair_with_explicit_version_source():
             assert (actual_version.value if actual_version else None) == version_value
 
     # PACKAGE explicitly selects an empty package version; the available upstream
-    # value is not used as a fallback.
+    # value is not used as a fallback. The Claim carries no version assertion, so
+    # the UNSPECIFIED scope reason takes precedence over the missing Inventory
+    # version (scope-first evaluation).
     package_result = by_pair[(claims[0].claim_id, components[1].ref)]
-    assert package_result.applicability.reason_code == "inventory_version_missing"
+    assert package_result.applicability.reason_code == "version_assertion_absent"
     with pytest.raises(FrozenInstanceError):
         prepared[0].selected_claim = claims[-1]
+
+
+class _CapturingApplicabilityEvaluator(ClaimApplicabilityEvaluator):
+    """Test double that records the exact inputs the preparer hands over."""
+
+    def __init__(self, product_matcher, version_comparators):
+        super().__init__(product_matcher, version_comparators)
+        self.captured_inputs = []
+
+    def evaluate(self, data):
+        self.captured_inputs.append(data)
+        return super().evaluate(data)
+
+
+def test_prepares_pass_the_exact_built_scope_to_the_applicability_evaluator():
+    claim = _selected(1)
+    component = _components()[0]
+    coverage = _coverage((claim,))
+    matcher = ProductMatcher(
+        inventory_rules=(
+            InventoryAliasRule(
+                "test-os", PRODUCT_KEY, "operating_system", distribution_name="Ubuntu"
+            ),
+            InventoryAliasRule(
+                "test-nginx", PRODUCT_KEY, "nginx", package_name="nginx",
+                installation_source="apt",
+            ),
+        ),
+        claim_rules=(ClaimAliasRule("test-claim", PRODUCT_KEY, "test-vendor", "test-product"),),
+    )
+    evaluator = _CapturingApplicabilityEvaluator(matcher, VersionComparatorRegistry())
+    preparer = ClaimContextPreparer(
+        applicability_evaluator=evaluator,
+        assessment_policy=_policy(),
+        version_interpretation_policy=VersionInterpretationPolicy(POLICY_VERSION),
+    )
+    prepared = preparer.prepare(
+        selection_coverage=coverage,
+        components=(component,),
+        version_sources={(claim.claim_id, component.ref): InventoryVersionSource.DISTRIBUTION},
+    )
+
+    assert len(evaluator.captured_inputs) == 1
+    captured = evaluator.captured_inputs[0]
+    # The evaluator receives the exact scope object the preparer built and stored
+    # on the prepared context: not a rebuild and not a reinterpretation.
+    assert captured.version_scope is prepared[0].version_scope
+    assert captured.version_scope.kind is ScopeKind.UNSPECIFIED
 
 
 @pytest.mark.parametrize("mutation", ["missing", "extra"])

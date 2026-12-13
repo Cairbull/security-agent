@@ -18,6 +18,17 @@ class SelectionReason(StrEnum):
     EXTRACTION_SELECTED = "extraction_selected_for_latest_revision"
     EXTRACTION_COMPLETED_EMPTY = "extraction_completed_with_zero_claims"
     EXTRACTION_MISSING = "extraction_missing_for_latest_revision"
+    # The extraction completed with Claims, but an active ecosystem filter
+    # excluded every stored Claim (for example, claims from another release).
+    EXTRACTION_NO_MATCHING_ECOSYSTEM_CLAIMS = (
+        "extraction_completed_with_no_matching_ecosystem_claims"
+    )
+    # The extraction completed with Claims, but an active product scope
+    # excluded every stored Claim (for example, packages the Inventory does
+    # not track).
+    EXTRACTION_NO_MATCHING_PRODUCT_CLAIMS = (
+        "extraction_completed_with_no_matching_product_claims"
+    )
 
 
 def _require_positive_id(value: object, field: str) -> None:
@@ -111,7 +122,12 @@ class SourceRecordSelectionResult:
                 self.selected_extraction_id is None
                 or claims
                 or not self.selection_complete
-                or self.selection_reason is not SelectionReason.EXTRACTION_COMPLETED_EMPTY
+                or self.selection_reason
+                not in (
+                    SelectionReason.EXTRACTION_COMPLETED_EMPTY,
+                    SelectionReason.EXTRACTION_NO_MATCHING_ECOSYSTEM_CLAIMS,
+                    SelectionReason.EXTRACTION_NO_MATCHING_PRODUCT_CLAIMS,
+                )
             ):
                 raise ValueError("completed_empty result has inconsistent fields.")
         elif (

@@ -168,3 +168,40 @@ def test_sync_result_positional_constructor_defaults_session_pending_to_false():
     result = SyncResult("nvd", 1, "succeeded", 0, 0, 0, 0, None, False)
 
     assert result.session_pending is False
+    assert result.vulnerability_ids == ()
+
+
+def test_sync_result_accepts_ascending_vulnerability_ids():
+    result = _result(vulnerability_ids=(1, 4, 9))
+
+    assert result.vulnerability_ids == (1, 4, 9)
+
+
+def test_sync_result_defaults_vulnerability_ids_to_empty_tuple():
+    assert _result().vulnerability_ids == ()
+
+
+@pytest.mark.parametrize("vulnerability_ids", [[1], None, "1", {1}])
+def test_sync_result_rejects_non_tuple_vulnerability_ids(vulnerability_ids):
+    with pytest.raises(TypeError, match="vulnerability_ids"):
+        _result(vulnerability_ids=vulnerability_ids)
+
+
+@pytest.mark.parametrize("vulnerability_ids", [(1, "2"), (1, True), (1, 2.0)])
+def test_sync_result_rejects_non_integer_vulnerability_ids(vulnerability_ids):
+    with pytest.raises(TypeError, match="vulnerability_ids"):
+        _result(vulnerability_ids=vulnerability_ids)
+
+
+@pytest.mark.parametrize("vulnerability_ids", [(0,), (-1,), (1, 0)])
+def test_sync_result_rejects_non_positive_vulnerability_ids(vulnerability_ids):
+    with pytest.raises(ValueError, match="positive"):
+        _result(vulnerability_ids=vulnerability_ids)
+
+
+@pytest.mark.parametrize("vulnerability_ids", [(1, 1), (2, 1)])
+def test_sync_result_rejects_unsorted_or_duplicate_vulnerability_ids(
+    vulnerability_ids,
+):
+    with pytest.raises(ValueError, match="strictly increasing"):
+        _result(vulnerability_ids=vulnerability_ids)

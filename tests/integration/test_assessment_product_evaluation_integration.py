@@ -266,6 +266,7 @@ def test_prepares_product_evaluation_input_from_a_saved_nvd_revision(inventory_e
             ClaimEvaluationInput(
                 context.applicability,
                 condition_contexts[context.selected_claim.claim_id],
+                context.source_context,
             )
         )
         for context in prepared

@@ -1,0 +1,285 @@
+{
+  "description": "Expected Debian version orderings generated with dpkg --compare-versions.",
+  "generator": "tests/fixtures/generate_dpkg_version_ordering.py",
+  "dpkg_version": "1.21.23",
+  "cases": [
+    {
+      "left": "1.0",
+      "right": "1:0.1",
+      "expected": "LESS",
+      "category": "epoch"
+    },
+    {
+      "left": "1:1.0",
+      "right": "2:0.1",
+      "expected": "LESS",
+      "category": "epoch"
+    },
+    {
+      "left": "0:1.0",
+      "right": "1.0",
+      "expected": "EQUAL",
+      "category": "epoch"
+    },
+    {
+      "left": "007:1.1",
+      "right": "7:1.1",
+      "expected": "EQUAL",
+      "category": "epoch"
+    },
+    {
+      "left": "1:1.1",
+      "right": "1:1.1",
+      "expected": "EQUAL",
+      "category": "epoch"
+    },
+    {
+      "left": "2147483647:0.1",
+      "right": "1.0",
+      "expected": "GREATER",
+      "category": "epoch"
+    },
+    {
+      "left": "1.9",
+      "right": "1.10",
+      "expected": "LESS",
+      "category": "upstream-numeric"
+    },
+    {
+      "left": "1.01",
+      "right": "1.1",
+      "expected": "EQUAL",
+      "category": "upstream-numeric"
+    },
+    {
+      "left": "1.0",
+      "right": "1.0.0",
+      "expected": "LESS",
+      "category": "upstream-numeric"
+    },
+    {
+      "left": "1.0.0",
+      "right": "1.0",
+      "expected": "GREATER",
+      "category": "upstream-numeric"
+    },
+    {
+      "left": "2.4.57",
+      "right": "2.4.6",
+      "expected": "GREATER",
+      "category": "upstream-numeric"
+    },
+    {
+      "left": "1.2.3.4.5",
+      "right": "1.2.3.4.6",
+      "expected": "LESS",
+      "category": "upstream-numeric"
+    },
+    {
+      "left": "1.0",
+      "right": "1.0+",
+      "expected": "LESS",
+      "category": "upstream-numeric"
+    },
+    {
+      "left": "1.0~rc1",
+      "right": "1.0",
+      "expected": "LESS",
+      "category": "tilde"
+    },
+    {
+      "left": "1.0~rc1",
+      "right": "1.0~rc2",
+      "expected": "LESS",
+      "category": "tilde"
+    },
+    {
+      "left": "1.0~~",
+      "right": "1.0~",
+      "expected": "LESS",
+      "category": "tilde"
+    },
+    {
+      "left": "1.0~rc1",
+      "right": "1.0+git1",
+      "expected": "LESS",
+      "category": "tilde"
+    },
+    {
+      "left": "1.0~~a",
+      "right": "1.0~",
+      "expected": "LESS",
+      "category": "tilde"
+    },
+    {
+      "left": "1.0a",
+      "right": "1.0",
+      "expected": "GREATER",
+      "category": "upstream-letters-and-punctuation"
+    },
+    {
+      "left": "1.0a",
+      "right": "1.0b",
+      "expected": "LESS",
+      "category": "upstream-letters-and-punctuation"
+    },
+    {
+      "left": "1.0A",
+      "right": "1.0a",
+      "expected": "LESS",
+      "category": "upstream-letters-and-punctuation"
+    },
+    {
+      "left": "1.0+",
+      "right": "1.0.",
+      "expected": "LESS",
+      "category": "upstream-letters-and-punctuation"
+    },
+    {
+      "left": "1.0~~",
+      "right": "1.0~~a",
+      "expected": "LESS",
+      "category": "upstream-letters-and-punctuation"
+    },
+    {
+      "left": "1.0-1",
+      "right": "1.0-2",
+      "expected": "LESS",
+      "category": "revision"
+    },
+    {
+      "left": "1.0-9",
+      "right": "1.0-10",
+      "expected": "LESS",
+      "category": "revision"
+    },
+    {
+      "left": "1.0",
+      "right": "1.0-0",
+      "expected": "EQUAL",
+      "category": "revision"
+    },
+    {
+      "left": "1.0",
+      "right": "1.0-1",
+      "expected": "LESS",
+      "category": "revision"
+    },
+    {
+      "left": "1.0-0",
+      "right": "1.0-00",
+      "expected": "EQUAL",
+      "category": "revision"
+    },
+    {
+      "left": "1.0-1",
+      "right": "1.0-1.0",
+      "expected": "LESS",
+      "category": "revision"
+    },
+    {
+      "left": "1.0-1~",
+      "right": "1.0-1",
+      "expected": "LESS",
+      "category": "revision"
+    },
+    {
+      "left": "1.0-1+deb11u1",
+      "right": "1.0-1",
+      "expected": "GREATER",
+      "category": "revision"
+    },
+    {
+      "left": "1.0-007",
+      "right": "1.0-7",
+      "expected": "EQUAL",
+      "category": "revision"
+    },
+    {
+      "left": "1.0-0ubuntu1",
+      "right": "1.0-0ubuntu2",
+      "expected": "LESS",
+      "category": "ubuntu"
+    },
+    {
+      "left": "1.0-0ubuntu1",
+      "right": "1.0-0ubuntu1.1",
+      "expected": "LESS",
+      "category": "ubuntu"
+    },
+    {
+      "left": "1.0-0ubuntu1~esm1",
+      "right": "1.0-0ubuntu1",
+      "expected": "LESS",
+      "category": "ubuntu"
+    },
+    {
+      "left": "1.0-0ubuntu1~esm1",
+      "right": "1.0-0ubuntu1~esm2",
+      "expected": "LESS",
+      "category": "ubuntu"
+    },
+    {
+      "left": "1.28.3-2ubuntu1.2",
+      "right": "1.28.3-2ubuntu1.10",
+      "expected": "LESS",
+      "category": "ubuntu"
+    },
+    {
+      "left": "1.28.3-2ubuntu1",
+      "right": "1.28.3-2",
+      "expected": "GREATER",
+      "category": "ubuntu"
+    },
+    {
+      "left": "1.0-1~bpo11+1",
+      "right": "1.0-1",
+      "expected": "LESS",
+      "category": "backport"
+    },
+    {
+      "left": "1.0-1~bpo10+1",
+      "right": "1.0-1~bpo11+1",
+      "expected": "LESS",
+      "category": "backport"
+    },
+    {
+      "left": "1.0-1~bpo11+1",
+      "right": "1.0-1~bpo11+2",
+      "expected": "LESS",
+      "category": "backport"
+    },
+    {
+      "left": "2.4.57-2",
+      "right": "2.4.57-2ubuntu0.1",
+      "expected": "LESS",
+      "category": "real-world"
+    },
+    {
+      "left": "1:1.2.3-1",
+      "right": "1:1.2.3-1ubuntu0.1",
+      "expected": "LESS",
+      "category": "real-world"
+    },
+    {
+      "left": "1:2.36.1-8+deb11u1",
+      "right": "1:2.36.1-8+deb12u1",
+      "expected": "LESS",
+      "category": "real-world"
+    },
+    {
+      "left": "5.10.1-1",
+      "right": "5.10.1-1~deb11u1",
+      "expected": "GREATER",
+      "category": "real-world"
+    }
+  ],
+  "invalid_versions": [
+    ":1.0",
+    "x:1.0",
+    "1.0:",
+    "1.0-",
+    "1.0 1",
+    "2147483648:1.0"
+  ]
+}

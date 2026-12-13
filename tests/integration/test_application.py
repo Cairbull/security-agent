@@ -208,6 +208,31 @@ def test_missing_nvd_source_raises_clear_error_and_closes_engine(
     assert disposed == engines
 
 
+def test_missing_ubuntu_oval_source_raises_clear_error_and_closes_engine(
+    inventory_database, monkeypatch
+):
+    class MissingUbuntuOvalRepository:
+        def __init__(self, _engine):
+            pass
+
+        def get_state(self, source_code):
+            assert source_code == "ubuntu_oval_cve_resolute"
+            return None
+
+    monkeypatch.setattr(
+        application, "SqliteSchedulerRepository", MissingUbuntuOvalRepository
+    )
+    engines, disposed = _track_engine_disposal(monkeypatch)
+
+    with pytest.raises(
+        application.UbuntuOvalSourceNotRegisteredError,
+        match="Ubuntu OVAL source is not registered",
+    ):
+        application.run_ubuntu_oval_sync(_settings(inventory_database))
+
+    assert disposed == engines
+
+
 def test_engine_and_http_client_close_when_sync_raises(
     inventory_database, inventory_engine, monkeypatch
 ):

@@ -224,6 +224,7 @@ def test_repository_returns_all_sources_in_stable_registry_order(inventory_datab
             "nvd",
             "cisa_kev",
             "nginx_security",
+            "ubuntu_oval_cve_resolute",
         ]
         assert all(state.active_sync_session is None for state in states)
         assert all(state.page_error is None for state in states)
@@ -509,7 +510,7 @@ def test_repository_uses_one_read_only_join_for_a_consistent_snapshot(
         states = SqliteSchedulerRepository(engine).list_states()
         event.remove(engine, "before_cursor_execute", capture_statement)
 
-        assert len(states) == 3
+        assert len(states) == 4
         assert len(statements) == 1
         assert statements[0].lstrip().upper().startswith("SELECT")
         assert "JOIN" in statements[0].upper()

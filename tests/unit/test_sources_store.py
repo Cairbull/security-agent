@@ -22,6 +22,7 @@ def test_sources_are_registered_disabled_with_never_run_state(inventory_engine):
         "cisa_kev",
         "nginx_security",
         "nvd",
+        "ubuntu_oval_cve_resolute",
     ]
     assert all(source["enabled"] is False for source in sources)
     assert all(source["status"] == "never_run" for source in sources)

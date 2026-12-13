@@ -24,6 +24,8 @@ from security_agent.assessment.version_comparison import (
 from security_agent.vulnerability.affected_product_drafts import ClaimParserStatus
 
 if TYPE_CHECKING:
+    from security_agent.assessment.claim_source_context import ClaimSourceContext
+    from security_agent.assessment.claim_version_scope import ClaimVersionScope
     from security_agent.assessment.condition_evaluation import (
         ClaimConditionContextResult,
     )
@@ -213,13 +215,30 @@ class ClaimVersionEvaluationResult:
 class ClaimApplicabilityInput:
     claim: ClaimData
     component: InventoryComponentData
+    version_scope: ClaimVersionScope
     version_source: InventoryVersionSource | None = None
 
     def __post_init__(self) -> None:
+        # Local import avoids the claim_version_scope -> claim_source_context
+        # -> selection_coverage -> claim_evaluation import cycle (same pattern
+        # as ClaimEvaluator.evaluate below).
+        from security_agent.assessment.claim_version_scope import ClaimVersionScope
+
         if not isinstance(self.claim, ClaimData):
             raise TypeError("claim must be a ClaimData.")
         if not isinstance(self.component, InventoryComponentData):
             raise TypeError("component must be an InventoryComponentData.")
+        if not isinstance(self.version_scope, ClaimVersionScope):
+            raise TypeError("version_scope must be a ClaimVersionScope.")
+        selected = self.claim.selected_claim
+        if (
+            self.version_scope.claim_id != selected.claim_id
+            or self.version_scope.source_record_id != selected.source_record_id
+            or self.version_scope.source_record_revision_id != selected.source_record_revision_id
+            or self.version_scope.extraction_id != selected.extraction_id
+            or self.version_scope.source_locator != selected.claim.source_locator
+        ):
+            raise ValueError("version_scope provenance must match the selected Claim.")
         if self.version_source is not None and not isinstance(self.version_source, InventoryVersionSource):
             raise TypeError("version_source must be an InventoryVersionSource or None.")
         if self.version_source is InventoryVersionSource.DISTRIBUTION and self.component.ref.component_type != "operating_system":
@@ -319,16 +338,28 @@ class ClaimEvaluationInput:
 
     applicability: ClaimApplicabilityResult
     condition_context: ClaimConditionContextResult
+    source_context: ClaimSourceContext
 
     def __post_init__(self) -> None:
-        from security_agent.assessment.condition_evaluation import ClaimConditionContextResult
+        # Local import avoids the claim_source_context -> selection_coverage
+        # -> claim_evaluation import cycle (same pattern as the condition
+        # evaluation import below and in ClaimApplicabilityInput).
+        from security_agent.assessment.claim_source_context import ClaimSourceContext
+        from security_agent.assessment.condition_evaluation import (
+            ClaimConditionContextResult,
+            ConditionStructure,
+        )
 
         if not isinstance(self.applicability, ClaimApplicabilityResult):
             raise TypeError("applicability must be a ClaimApplicabilityResult.")
         if not isinstance(self.condition_context, ClaimConditionContextResult):
             raise TypeError("condition_context must be a ClaimConditionContextResult.")
+        if not isinstance(self.source_context, ClaimSourceContext):
+            raise TypeError("source_context must be a ClaimSourceContext.")
         context = self.condition_context
         selected = self.applicability.claim.selected_claim
+        if self.source_context.selected_claim != selected:
+            raise ValueError("source_context does not match the evaluated Claim.")
         component = self.applicability.component
         if (
             context.claim_id != self.applicability.claim_id
@@ -353,6 +384,23 @@ class ClaimEvaluationInput:
             or leaf.source_locator != self.applicability.source_locator
         ):
             raise ValueError("condition context leaf must match the selected Claim locator.")
+        if context.structure is ConditionStructure.CONDITION_FREE:
+            if context.declaration is None:
+                raise ValueError(
+                    "A condition-free condition context requires its declaration."
+                )
+            if context.declaration.key != (
+                self.source_context.source_code,
+                self.source_context.extractor_code,
+                self.source_context.extractor_version,
+            ):
+                raise ValueError(
+                    "Condition declaration triple does not match the evaluated Claim."
+                )
+        elif context.declaration is not None:
+            raise ValueError(
+                "A source-tree condition context must not carry a declaration."
+            )
 
 
 @dataclass(frozen=True)
@@ -525,40 +573,56 @@ class ClaimApplicabilityEvaluator:
         )
 
     def _evaluate_version_scope(self, data: ClaimApplicabilityInput) -> ClaimVersionEvaluationResult:
-        draft = data.claim.selected_claim.claim
+        # Local import avoids the claim_version_scope -> claim_source_context
+        # -> selection_coverage -> claim_evaluation import cycle (same pattern
+        # as ClaimApplicabilityInput.__post_init__ and ClaimEvaluator.evaluate).
+        from security_agent.assessment.claim_version_scope import ScopeKind
+
+        scope = data.version_scope
         version = data.component.version_for(data.version_source)
         source = data.version_source
+        # UNSPECIFIED and UNSUPPORTED scopes are resolved before the Inventory
+        # version is considered; the scope reason code is authoritative and no
+        # version comparison is performed.
+        if scope.kind is ScopeKind.UNSPECIFIED:
+            return _version_unknown(
+                version, source, scope.reason_code,
+                "The Claim provides no interpretable version assertion.",
+            )
+        if scope.kind is ScopeKind.UNSUPPORTED:
+            return _version_unknown(
+                version, source, scope.reason_code,
+                "The Claim version assertion cannot be interpreted.",
+            )
+        # POINT and RANGE scopes are the interpreted kinds: they require an
+        # Inventory version and a confirmed matching version scheme.
         if version is None:
             return _version_unknown(version, source, "inventory_version_missing", "No version value was selected from this component.")
-        if draft.version_scheme is None or draft.version_scheme == "cpe-2.3":
-            return _version_unknown(version, source, "version_scheme_unmapped", "Claim version data has no supported version scheme mapping.")
-        if version.scheme != draft.version_scheme:
+        if version.scheme != scope.version_scheme:
             return _version_unknown(version, source, "version_schemes_incompatible", "Inventory and Claim versions do not use the same confirmed scheme.")
-        has_bounds = draft.lower_version is not None or draft.upper_version is not None
-        has_fixed = draft.fixed_versions is not None and bool(draft.fixed_versions)
-        if not has_bounds:
-            reason_code = (
-                "fixed_versions_semantics_unsupported"
-                if has_fixed
-                else "version_scope_unspecified"
+        if scope.kind is ScopeKind.POINT:
+            comparison = self._version_comparators.compare(version, VersionValue(scope.point_version, scope.version_scheme))
+            if comparison.outcome is VersionComparisonOutcome.UNSUPPORTED:
+                return _version_unknown(version, source, "version_point_comparison_unsupported", comparison.explanation, (comparison,))
+            if comparison.outcome is VersionComparisonOutcome.EQUAL:
+                return ClaimVersionEvaluationResult(
+                    VersionScopeOutcome.WITHIN_SCOPE, version, source, (comparison,),
+                    "inventory_version_within_claim_scope",
+                    "Inventory version equals the Claim point version.",
+                )
+            return ClaimVersionEvaluationResult(
+                VersionScopeOutcome.OUTSIDE_SCOPE, version, source, (comparison,),
+                "inventory_version_outside_claim_bounds",
+                "Inventory version differs from the Claim point version.",
             )
-            explanation = (
-                "fixed_versions has no confirmed interpretation and cannot establish scope."
-                if has_fixed
-                else "The Claim does not provide a supported version range."
-            )
-            return _version_unknown(version, source, reason_code, explanation)
-
         comparisons: list[VersionComparisonResult] = []
         for boundary, inclusive, lower in (
-            (draft.lower_version, draft.lower_inclusive, True),
-            (draft.upper_version, draft.upper_inclusive, False),
+            (scope.lower_bound, scope.lower_inclusive, True),
+            (scope.upper_bound, scope.upper_inclusive, False),
         ):
             if boundary is None:
                 continue
-            if type(inclusive) is not bool:
-                return _version_unknown(version, source, "version_boundary_inclusivity_missing", "A version boundary has no valid inclusivity value.", tuple(comparisons))
-            comparison = self._version_comparators.compare(version, VersionValue(boundary, draft.version_scheme))
+            comparison = self._version_comparators.compare(version, VersionValue(boundary, scope.version_scheme))
             comparisons.append(comparison)
             if comparison.outcome is VersionComparisonOutcome.UNSUPPORTED:
                 return _version_unknown(version, source, "version_boundary_comparison_unsupported", comparison.explanation, tuple(comparisons))
@@ -586,7 +650,10 @@ class ClaimEvaluator:
     """Apply the Claim outcome policy to one evaluator-produced logical context."""
 
     def evaluate(self, data: ClaimEvaluationInput) -> ClaimEvaluationResult:
-        from security_agent.assessment.condition_evaluation import ConditionTruth
+        from security_agent.assessment.condition_evaluation import (
+            ConditionStructure,
+            ConditionTruth,
+        )
 
         if not isinstance(data, ClaimEvaluationInput):
             raise TypeError("data must be a ClaimEvaluationInput.")
@@ -614,7 +681,10 @@ class ClaimEvaluator:
                     inventory_presence=applicability.inventory_presence,
                 )
             return _claim_result(data, ClaimOutcome.UNKNOWN, ClaimDecisionBasis.INSUFFICIENT_EVIDENCE, applicability.reason_code, applicability.explanation)
-        if context.leaf_result is None:
+        if (
+            context.leaf_result is None
+            and context.structure is not ConditionStructure.CONDITION_FREE
+        ):
             return _claim_result(data, ClaimOutcome.UNKNOWN, ClaimDecisionBasis.INSUFFICIENT_EVIDENCE, "claim_condition_leaf_missing", "The source condition result for this Claim is unavailable.")
         if context.claim_context_truth is ConditionTruth.NEEDS_REVIEW:
             return _claim_result(data, ClaimOutcome.NEEDS_REVIEW, ClaimDecisionBasis.INSUFFICIENT_EVIDENCE, "required_source_condition_conflict", "A required source condition contains a confirmed conflict.")

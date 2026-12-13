@@ -40,6 +40,7 @@ def fetch_page(cursor: str | None = None, context: SyncContext | None = None) ->
 - Datetimes tz-aware UTC; intervals `[start, end)`. Context = fixed window bounds only; no DB objects, SourceRun, SourceSyncState, secrets. Collector never caches context or keeps state.
 - Cursor = versioned Collector position (NVD `startIndex`); window bounds not duplicated in it.
 - `CollectorPage.has_more` / `SyncResult.more_pages`: next page exists **in current window**; requires `next_cursor`. `SyncResult.session_pending`: SyncSession unfinished (bounded stop or windows/phases left); doesn't replace the cursor rule.
+- `SyncResult.vulnerability_ids`: unique `Vulnerability` IDs correlated during the run, ascending; includes unchanged records and reused source-record links; empty when no identifiers were processed. Collection never adds queries or changes correlation semantics.
 - Initial: `created_at` is the fixed session start, copied to `initial_session_started_at`; invariant `catchup_start == created_at`. Context always built from the stored session, not run time.
 
 ## 3. State

@@ -51,6 +51,15 @@ class _OnePageCollector:
         )
 
 
+class _PagesCollector:
+    def __init__(self, source_code, pages):
+        self.source_code = source_code
+        self._pages = list(pages)
+
+    def fetch_page(self, cursor=None, context=None):
+        return self._pages.pop(0)
+
+
 def _register_future_source(engine, source_code="future_source"):
     with engine.begin() as connection:
         source_id = connection.execute(
@@ -111,6 +120,15 @@ def _counts(engine, source_code):
             len(connection.execute(select(VulnerabilityIdentifier.id)).all()),
             len(connection.execute(select(VulnerabilitySourceRecord.id)).all()),
         )
+
+
+def _vulnerability_id_for(engine, value):
+    with engine.connect() as connection:
+        return connection.execute(
+            select(VulnerabilityIdentifier.vulnerability_id)
+            .where(VulnerabilityIdentifier.namespace == "cve")
+            .where(VulnerabilityIdentifier.value == value)
+        ).scalar_one()
 
 
 def _latest_run(engine, source_id):
@@ -335,6 +353,92 @@ def test_reprocessing_unchanged_revision_is_idempotent(inventory_engine):
     assert _counts(inventory_engine, "nvd") == (1, 1, 1, 1, 1)
     assert second.records_processed == 1
     assert second.records_created == second.records_updated == 0
+
+
+def test_sync_result_exposes_correlated_vulnerability_ids(inventory_engine):
+    set_source_enabled(inventory_engine, "nvd", True)
+
+    result = _run_page(
+        inventory_engine,
+        "nvd",
+        [RawSourceRecord("CVE-2026-30101", {"id": "CVE-2026-30101"})],
+    )
+
+    vulnerability_id = _vulnerability_id_for(inventory_engine, "CVE-2026-30101")
+    assert result.vulnerability_ids == (vulnerability_id,)
+
+
+def test_unchanged_record_still_contributes_vulnerability_ids(inventory_engine):
+    set_source_enabled(inventory_engine, "nvd", True)
+    collector_record = RawSourceRecord(
+        "CVE-2026-30102", {"id": "CVE-2026-30102"}
+    )
+
+    first = _run_page(inventory_engine, "nvd", [collector_record])
+    second = _run_page(inventory_engine, "nvd", [collector_record])
+
+    vulnerability_id = _vulnerability_id_for(inventory_engine, "CVE-2026-30102")
+    assert first.vulnerability_ids == second.vulnerability_ids == (vulnerability_id,)
+
+
+def test_multiple_identifiers_from_one_record_are_collected(inventory_engine):
+    set_source_enabled(inventory_engine, "nginx_security", True)
+
+    result = _run_page(
+        inventory_engine,
+        "nginx_security",
+        [
+            RawSourceRecord(
+                "CORE:CORE-30103",
+                {"attributes": {"cve": ["CVE-2026-30103", "CVE-2026-30104"]}},
+            )
+        ],
+    )
+
+    expected = (
+        _vulnerability_id_for(inventory_engine, "CVE-2026-30103"),
+        _vulnerability_id_for(inventory_engine, "CVE-2026-30104"),
+    )
+    assert result.vulnerability_ids == tuple(sorted(expected))
+
+
+def test_duplicate_vulnerability_ids_across_pages_appear_once(inventory_engine):
+    set_source_enabled(inventory_engine, "nginx_security", True)
+    record = RawSourceRecord(
+        "CORE:CORE-30105",
+        {"attributes": {"cve": "CVE-2026-30105"}},
+    )
+    collector = _PagesCollector(
+        "nginx_security",
+        [
+            CollectorPage((record,), "page-two", True),
+            CollectorPage((record,), None, False),
+        ],
+    )
+
+    result = run_source_sync(inventory_engine, collector, max_pages=2)
+
+    vulnerability_id = _vulnerability_id_for(inventory_engine, "CVE-2026-30105")
+    assert result.vulnerability_ids == (vulnerability_id,)
+    assert result.records_processed == 2
+
+
+def test_record_without_processed_identifiers_contributes_nothing(
+    inventory_engine,
+):
+    set_source_enabled(inventory_engine, "nvd", True)
+
+    result = _run_page(
+        inventory_engine,
+        "nvd",
+        [
+            RawSourceRecord("CVE-2026-30106", {"id": "CVE-2026-30106"}),
+            RawSourceRecord("not-a-cve", {"id": "not-a-cve"}),
+        ],
+    )
+
+    vulnerability_id = _vulnerability_id_for(inventory_engine, "CVE-2026-30106")
+    assert result.vulnerability_ids == (vulnerability_id,)
 
 
 def test_new_revision_with_changed_cves_preserves_old_evidence(inventory_engine):

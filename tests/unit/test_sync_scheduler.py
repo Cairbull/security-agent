@@ -287,6 +287,38 @@ def test_nginx_security_snapshot_interval_is_based_on_last_success():
     assert waiting.reason == "nginx_security_full_snapshot_not_due"
 
 
+def test_ubuntu_oval_without_successful_snapshot_starts_initial_sync():
+    decision = _action(_scheduler(), _state(source_code="ubuntu_oval_cve_resolute"))
+
+    assert decision.action is ScheduleAction.START_INITIAL
+    assert decision.reason == "initial_ubuntu_oval_snapshot_not_completed"
+
+
+def test_ubuntu_oval_snapshot_interval_is_based_on_last_success():
+    policy = SyncPolicy(
+        schedule=SchedulePolicy(ubuntu_oval_full_snapshot_interval_seconds=3600)
+    )
+    scheduler = _scheduler(policy=policy)
+    last_success_at = NOW - timedelta(seconds=3600)
+
+    due = _action(
+        scheduler,
+        _state(source_code="ubuntu_oval_cve_resolute", last_success_at=last_success_at),
+    )
+    waiting = _action(
+        scheduler,
+        _state(
+            source_code="ubuntu_oval_cve_resolute",
+            last_success_at=last_success_at + timedelta(seconds=1),
+        ),
+    )
+
+    assert due.action is ScheduleAction.START_FULL_SNAPSHOT
+    assert due.reason == "ubuntu_oval_full_snapshot_interval_elapsed"
+    assert waiting.action is ScheduleAction.NOT_DUE
+    assert waiting.reason == "ubuntu_oval_full_snapshot_not_due"
+
+
 def test_disabled_non_nvd_source_still_returns_disabled():
     decision = _action(
         _scheduler(), _state(source_code="cisa_kev", source_enabled=False)

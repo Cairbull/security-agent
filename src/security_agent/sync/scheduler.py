@@ -58,7 +58,12 @@ class SyncScheduler:
                 reason="source_disabled",
             )
 
-        if state.source_code not in {"nvd", "cisa_kev", "nginx_security"}:
+        if state.source_code not in {
+            "nvd",
+            "cisa_kev",
+            "nginx_security",
+            "ubuntu_oval_cve_resolute",
+        }:
             return ScheduleDecision(
                 state.source_id,
                 ScheduleAction.UNSUPPORTED,
@@ -96,11 +101,13 @@ class SyncScheduler:
                 reason="active_session",
             )
 
-        if state.source_code in {"cisa_kev", "nginx_security"}:
+        if state.source_code in {"cisa_kev", "nginx_security", "ubuntu_oval_cve_resolute"}:
             interval_seconds = (
                 self._policy.schedule.cisa_kev_full_snapshot_interval_seconds
                 if state.source_code == "cisa_kev"
                 else self._policy.schedule.nginx_security_full_snapshot_interval_seconds
+                if state.source_code == "nginx_security"
+                else self._policy.schedule.ubuntu_oval_full_snapshot_interval_seconds
             )
             if state.last_success_at is None:
                 return ScheduleDecision(
@@ -110,6 +117,8 @@ class SyncScheduler:
                         "initial_full_snapshot_not_completed"
                         if state.source_code == "cisa_kev"
                         else "initial_nginx_security_snapshot_not_completed"
+                        if state.source_code == "nginx_security"
+                        else "initial_ubuntu_oval_snapshot_not_completed"
                     ),
                 )
             if _is_due(now, state.last_success_at, interval_seconds):
@@ -120,6 +129,8 @@ class SyncScheduler:
                         "cisa_kev_full_snapshot_interval_elapsed"
                         if state.source_code == "cisa_kev"
                         else "nginx_security_full_snapshot_interval_elapsed"
+                        if state.source_code == "nginx_security"
+                        else "ubuntu_oval_full_snapshot_interval_elapsed"
                     ),
                 )
             return ScheduleDecision(
@@ -129,6 +140,8 @@ class SyncScheduler:
                     "cisa_kev_full_snapshot_not_due"
                     if state.source_code == "cisa_kev"
                     else "nginx_security_full_snapshot_not_due"
+                    if state.source_code == "nginx_security"
+                    else "ubuntu_oval_full_snapshot_not_due"
                 ),
             )
 

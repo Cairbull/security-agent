@@ -281,6 +281,7 @@ class ClaimContextPreparer:
                     ClaimApplicabilityInput(
                         claim=ClaimData(claim),
                         component=component,
+                        version_scope=version_scope,
                         version_source=version_source_values[
                             (claim.claim_id, component.ref)
                         ],

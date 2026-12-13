@@ -27,6 +27,19 @@ class ExpressionCompleteness(StrEnum):
     UNKNOWN = "unknown"
 
 
+class ConditionStructure(StrEnum):
+    """How an exact source/extractor pair carries configuration conditions.
+
+    ``SOURCE_TREE`` is the strict default: condition evaluation runs through
+    a leaf-based configuration tree produced by the source-specific condition
+    input builder (NVD today). ``CONDITION_FREE`` is reachable only through an
+    explicit AssessmentPolicy declaration issued by the exact policy instance.
+    """
+
+    SOURCE_TREE = "source_tree"
+    CONDITION_FREE = "condition_free"
+
+
 class LogicalOperator(StrEnum):
     AND = "AND"
     OR = "OR"
@@ -252,6 +265,39 @@ class ConfigurationConditionResult:
 
 
 @dataclass(frozen=True)
+class ConditionDeclaration:
+    """The condition declaration issued for one exact Assessment rule.
+
+    Instances are only created by ``AssessmentPolicy`` (one per validated
+    rule). The wrapped rule is the single source of truth for the declared
+    triple and condition structure; no public constructor accepts a bare
+    ``ConditionStructure``.
+    """
+
+    rule: SourceExtractorRule
+
+    def __post_init__(self) -> None:
+        # Lazy import: assessment_policy imports this module at module level,
+        # so a module-level edge back would be a cycle.
+        from security_agent.assessment.assessment_policy import SourceExtractorRule
+
+        if not isinstance(self.rule, SourceExtractorRule):
+            raise TypeError("rule must be a SourceExtractorRule.")
+
+    @property
+    def structure(self) -> ConditionStructure:
+        return self.rule.condition_structure
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (
+            self.rule.source_code,
+            self.rule.extractor_code,
+            self.rule.extractor_version,
+        )
+
+
+@dataclass(frozen=True)
 class ClaimConditionContextResult:
     """One Claim's contribution through its own leaf and logical ancestors."""
 
@@ -271,6 +317,8 @@ class ClaimConditionContextResult:
     completeness: ExpressionCompleteness
     reason_code: str
     explanation: str
+    structure: ConditionStructure
+    declaration: ConditionDeclaration | None = None
 
     def __post_init__(self) -> None:
         _require_positive_id(self.claim_id, "claim_id")
@@ -283,6 +331,20 @@ class ClaimConditionContextResult:
             _require_positive_id(getattr(self, name), name)
         if self.configuration_index is not None:
             _require_index(self.configuration_index, "configuration_index")
+        if not isinstance(self.structure, ConditionStructure):
+            raise TypeError("structure must be a ConditionStructure.")
+        if self.declaration is not None and not isinstance(
+            self.declaration, ConditionDeclaration
+        ):
+            raise TypeError("declaration must be a ConditionDeclaration or None.")
+        if self.structure is not ConditionStructure.SOURCE_TREE:
+            # The condition-free shape is pinned before leaf provenance so a
+            # forged leaf is reported as a shape violation, not a provenance
+            # mismatch.
+            if self.leaf_result is not None:
+                raise ValueError("A condition-free context must not contain a leaf result.")
+            if self.configuration_index is not None:
+                raise ValueError("A condition-free context must not contain a configuration index.")
         if self.leaf_result is not None:
             if not isinstance(self.leaf_result, ConditionLeafResult):
                 raise TypeError("leaf_result must be a ConditionLeafResult or None.")
@@ -306,36 +368,207 @@ class ClaimConditionContextResult:
             raise TypeError("configuration_truth must be a ConditionTruth.")
         if not isinstance(self.claim_context_truth, ConditionTruth):
             raise TypeError("claim_context_truth must be a ConditionTruth.")
-        if self.leaf_result is None and self.claim_context_truth is not ConditionTruth.UNKNOWN:
-            raise ValueError("A Claim without a confirmed leaf must have UNKNOWN contextual truth.")
-        if self.claim_context_truth is ConditionTruth.TRUE and (
-            self.leaf_truth is not ConditionTruth.TRUE
-            or self.configuration_truth is not ConditionTruth.TRUE
-            or self.leaf_result is None
-            or self.leaf_result.mapping_reason != "exact_source_locator"
-        ):
-            raise ValueError("TRUE contextual truth requires a confirmed TRUE leaf and configuration.")
+        is_tree = self.structure is ConditionStructure.SOURCE_TREE
+        if is_tree:
+            if self.leaf_result is None and self.claim_context_truth is not ConditionTruth.UNKNOWN:
+                raise ValueError("A Claim without a confirmed leaf must have UNKNOWN contextual truth.")
+            if self.claim_context_truth is ConditionTruth.TRUE and (
+                self.leaf_truth is not ConditionTruth.TRUE
+                or self.configuration_truth is not ConditionTruth.TRUE
+                or self.leaf_result is None
+                or self.leaf_result.mapping_reason != "exact_source_locator"
+            ):
+                raise ValueError("TRUE contextual truth requires a confirmed TRUE leaf and configuration.")
         if (
             self.leaf_result is not None
             and self.configuration_truth is ConditionTruth.FALSE
             and self.claim_context_truth is not ConditionTruth.FALSE
         ):
             raise ValueError("A false configuration cannot contain a positive Claim context.")
-        if self.leaf_result is None and self.claim_context_truth is not ConditionTruth.UNKNOWN:
-            raise ValueError("A Claim without a confirmed leaf must have UNKNOWN contextual truth.")
-        if self.claim_context_truth is ConditionTruth.TRUE and (
-            self.leaf_truth is not ConditionTruth.TRUE
-            or self.configuration_truth is not ConditionTruth.TRUE
-            or self.leaf_result is None
-            or self.leaf_result.mapping_reason != "exact_source_locator"
-        ):
-            raise ValueError("TRUE contextual truth requires a confirmed TRUE leaf and configuration.")
+        if is_tree:
+            if self.leaf_result is None and self.claim_context_truth is not ConditionTruth.UNKNOWN:
+                raise ValueError("A Claim without a confirmed leaf must have UNKNOWN contextual truth.")
+            if self.claim_context_truth is ConditionTruth.TRUE and (
+                self.leaf_truth is not ConditionTruth.TRUE
+                or self.configuration_truth is not ConditionTruth.TRUE
+                or self.leaf_result is None
+                or self.leaf_result.mapping_reason != "exact_source_locator"
+            ):
+                raise ValueError("TRUE contextual truth requires a confirmed TRUE leaf and configuration.")
         if self.configuration_truth is ConditionTruth.FALSE and self.claim_context_truth is not ConditionTruth.FALSE:
             raise ValueError("A false configuration cannot contain a positive Claim context.")
         if not isinstance(self.completeness, ExpressionCompleteness):
             raise TypeError("completeness must be an ExpressionCompleteness.")
+        if not is_tree:
+            if (
+                self.leaf_truth is not ConditionTruth.TRUE
+                or self.configuration_truth is not ConditionTruth.TRUE
+                or self.claim_context_truth is not ConditionTruth.TRUE
+            ):
+                raise ValueError("A condition-free context has vacuously TRUE condition truths.")
+            if self.completeness is not ExpressionCompleteness.COMPLETE:
+                raise ValueError("A condition-free context must be complete.")
+        if is_tree:
+            if self.declaration is not None:
+                raise ValueError("A source-tree context must not carry a declaration.")
+        elif (
+            self.declaration is None
+            or self.declaration.structure is not ConditionStructure.CONDITION_FREE
+        ):
+            raise ValueError("A condition-free context requires its condition-free declaration.")
         _require_text(self.reason_code, "reason_code")
         _require_text(self.explanation, "explanation")
+
+
+@dataclass(frozen=True)
+class ClaimConditionProvenance:
+    """Identity and component binding for one Claim condition context."""
+
+    claim_id: int
+    component_id: int | None
+    component_type: str
+    is_virtual: bool
+    vulnerability_id: int
+    source_record_id: int
+    source_record_revision_id: int
+    extraction_id: int
+
+    def __post_init__(self) -> None:
+        _require_positive_id(self.claim_id, "claim_id")
+        if self.component_id is not None:
+            _require_positive_id(self.component_id, "component_id")
+        _require_text(self.component_type, "component_type")
+        if type(self.is_virtual) is not bool or self.is_virtual != (self.component_id is None):
+            raise ValueError("is_virtual must agree with component_id.")
+        for name in (
+            "vulnerability_id",
+            "source_record_id",
+            "source_record_revision_id",
+            "extraction_id",
+        ):
+            _require_positive_id(getattr(self, name), name)
+
+
+CONDITION_FREE_REASON_CODE = "no_condition_structure_declared"
+CONDITION_FREE_EXPLANATION = (
+    "The exact Assessment policy rule declares this source/extractor pair "
+    "condition-free; no configuration context can alter this Claim's "
+    "applicability."
+)
+
+
+def build_condition_free_context(
+    *,
+    declaration: ConditionDeclaration,
+    provenance: ClaimConditionProvenance,
+    reason_code: str = CONDITION_FREE_REASON_CODE,
+    explanation: str = CONDITION_FREE_EXPLANATION,
+) -> ClaimConditionContextResult:
+    """Build the pinned condition-free context for a declared pair.
+
+    The declaration is the only accepted binding: a bare ConditionStructure
+    value is not a parameter, and a SOURCE_TREE declaration is rejected.
+    """
+    if not isinstance(declaration, ConditionDeclaration):
+        raise TypeError("declaration must be a ConditionDeclaration.")
+    if not isinstance(provenance, ClaimConditionProvenance):
+        raise TypeError("provenance must be a ClaimConditionProvenance.")
+    if declaration.structure is not ConditionStructure.CONDITION_FREE:
+        raise ValueError(
+            "A condition-free context requires a policy-declared "
+            "condition-free source/extractor pair."
+        )
+    return ClaimConditionContextResult(
+        claim_id=provenance.claim_id,
+        component_id=provenance.component_id,
+        component_type=provenance.component_type,
+        is_virtual=provenance.is_virtual,
+        vulnerability_id=provenance.vulnerability_id,
+        source_record_id=provenance.source_record_id,
+        source_record_revision_id=provenance.source_record_revision_id,
+        extraction_id=provenance.extraction_id,
+        configuration_index=None,
+        leaf_result=None,
+        leaf_truth=ConditionTruth.TRUE,
+        configuration_truth=ConditionTruth.TRUE,
+        claim_context_truth=ConditionTruth.TRUE,
+        completeness=ExpressionCompleteness.COMPLETE,
+        reason_code=reason_code,
+        explanation=explanation,
+        structure=ConditionStructure.CONDITION_FREE,
+        declaration=declaration,
+    )
+
+
+class ConditionContextProducer:
+    """Mint typed condition contexts for exact, policy-declared pairs.
+
+    Stateless per call. The producer holds one AssessmentPolicy instance and
+    re-verifies the exact rule for the Claim's triple on every call, so a
+    condition-free context can only be produced for a triple that this exact
+    policy instance declares CONDITION_FREE. SOURCE_TREE triples are refused:
+    they must go through the source condition tree path.
+    """
+
+    def __init__(self, *, assessment_policy: AssessmentPolicy) -> None:
+        # Lazy import: assessment_policy imports this module at module level.
+        from security_agent.assessment.assessment_policy import AssessmentPolicy
+
+        if not isinstance(assessment_policy, AssessmentPolicy):
+            raise TypeError("assessment_policy must be an AssessmentPolicy.")
+        self._assessment_policy = assessment_policy
+
+    def produce(
+        self,
+        *,
+        declaration: ConditionDeclaration,
+        source_code: str,
+        extractor_code: str,
+        extractor_version: str,
+        provenance: ClaimConditionProvenance,
+        policy_version: str,
+    ) -> ClaimConditionContextResult:
+        from security_agent.assessment.exceptions import AssessmentIntegrityError
+
+        if not isinstance(declaration, ConditionDeclaration):
+            raise TypeError("declaration must be a ConditionDeclaration.")
+        if not isinstance(provenance, ClaimConditionProvenance):
+            raise TypeError("provenance must be a ClaimConditionProvenance.")
+        for name, value in (
+            ("source_code", source_code),
+            ("extractor_code", extractor_code),
+            ("extractor_version", extractor_version),
+            ("policy_version", policy_version),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("{} must be non-empty text.".format(name))
+        rule = self._assessment_policy.rule_for(
+            source_code, extractor_code, extractor_version
+        )
+        if rule is None:
+            raise AssessmentIntegrityError(
+                "No exact Assessment rule exists for this source/extractor/"
+                "version triple; the condition structure is undeclared."
+            )
+        if declaration.rule is not rule:
+            raise AssessmentIntegrityError(
+                "The condition declaration was not issued by the exact live "
+                "AssessmentPolicy rule for this Claim."
+            )
+        if self._assessment_policy.policy_version != policy_version:
+            raise AssessmentIntegrityError(
+                "Condition production policy version does not match "
+                "AssessmentPolicy."
+            )
+        if rule.condition_structure is ConditionStructure.SOURCE_TREE:
+            raise AssessmentIntegrityError(
+                "SOURCE_TREE rules require the source condition tree path; "
+                "condition-free contexts are only produced for declared "
+                "condition-free pairs."
+            )
+        return build_condition_free_context(
+            declaration=declaration, provenance=provenance
+        )
 
 
 @dataclass(frozen=True)
@@ -660,6 +893,7 @@ class ConditionEvaluator:
                     if leaf_result is not None
                     else "No exact Revision leaf was confirmed for this Claim."
                 ),
+                structure=ConditionStructure.SOURCE_TREE,
             ))
         return ConditionEvaluationResult(tuple(all_leaves), tuple(config_results), overall, tuple(contexts), tuple(diagnostics))
 

@@ -80,6 +80,10 @@ from security_agent.vulnerability.nginx_affected_products import (
     NginxAffectedProductExtractionError,
     NginxAffectedProductExtractor,
 )
+from security_agent.vulnerability.ubuntu_oval_affected_products import (
+    UbuntuOvalAffectedProductExtractionError,
+    UbuntuOvalAffectedProductExtractor,
+)
 from security_agent.vulnerability.resolver import ResolutionStatus
 
 
@@ -95,6 +99,7 @@ class _PagePersistenceResult:
     session: ActiveSyncSession | None = None
     window_advanced: bool = False
     phase_advanced: bool = False
+    vulnerability_ids: tuple[int, ...] = ()
 
 
 _COLLECTOR_ERROR_CODES = (
@@ -112,6 +117,8 @@ _NGINX_AFFECTED_PRODUCT_EXTRACTOR_CODE = "nginx-affected-products"
 _NGINX_AFFECTED_PRODUCT_EXTRACTOR_VERSION = "1"
 _CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_CODE = "cisa-kev-affected-products"
 _CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_VERSION = "1"
+_UBUNTU_OVAL_AFFECTED_PRODUCT_EXTRACTOR_CODE = "ubuntu-oval-affected-products"
+_UBUNTU_OVAL_AFFECTED_PRODUCT_EXTRACTOR_VERSION = "1"
 logger = logging.getLogger(__name__)
 
 
@@ -151,6 +158,7 @@ def _persist_page(
     records_updated = 0
     correlation_skips: list[tuple[str, tuple[str, ...], int, int]] = []
     extraction_diagnostics: list[tuple[int, int, str, str]] = []
+    vulnerability_ids: set[int] = set()
     correlation_service = CorrelationService()
     nvd_cpe_extractor = NvdCpeExtractor() if source_code == "nvd" else None
     nginx_affected_product_extractor = (
@@ -159,9 +167,15 @@ def _persist_page(
     cisa_kev_affected_product_extractor = (
         CisaKevAffectedProductExtractor() if source_code == "cisa_kev" else None
     )
+    ubuntu_oval_affected_product_extractor = (
+        UbuntuOvalAffectedProductExtractor()
+        if source_code == "ubuntu_oval_cve_resolute"
+        else None
+    )
     affected_product_persistence = (
         AffectedProductPersistenceService()
-        if source_code in {"nvd", "nginx_security", "cisa_kev"}
+        if source_code
+        in {"nvd", "nginx_security", "cisa_kev", "ubuntu_oval_cve_resolute"}
         else None
     )
     source_enabled = True
@@ -308,6 +322,10 @@ def _persist_page(
                     source_record_id=result.source_record_id,
                     source_record_revision_id=result.revision_id,
                 )
+                vulnerability_ids.update(
+                    identifier.vulnerability_id
+                    for identifier in correlation_result.identifiers_processed
+                )
                 resolution = correlation_result.resolution
                 if resolution.status in {
                     ResolutionStatus.INVALID_IDENTIFIER,
@@ -322,7 +340,13 @@ def _persist_page(
                         )
                     )
                 if (
-                    source_code in {"nvd", "nginx_security", "cisa_kev"}
+                    source_code
+                    in {
+                        "nvd",
+                        "nginx_security",
+                        "cisa_kev",
+                        "ubuntu_oval_cve_resolute",
+                    }
                     and resolution.status is ResolutionStatus.RESOLVED
                 ):
                     if source_code == "nvd":
@@ -345,7 +369,7 @@ def _persist_page(
                         extractor_code = _NGINX_AFFECTED_PRODUCT_EXTRACTOR_CODE
                         extractor_version = _NGINX_AFFECTED_PRODUCT_EXTRACTOR_VERSION
                         extraction_error_code = "NGINX_EXTRACTION_ERROR"
-                    else:
+                    elif source_code == "cisa_kev":
                         vulnerability_id = _single_matching_cve_vulnerability_id(
                             correlation_result,
                             external_record_id=record.external_record_id,
@@ -354,6 +378,14 @@ def _persist_page(
                         extractor_code = _CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_CODE
                         extractor_version = _CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_VERSION
                         extraction_error_code = "CISA_EXTRACTION_ERROR"
+                    else:
+                        vulnerability_id = _single_resolved_cve_vulnerability_id(
+                            correlation_result
+                        )
+                        extractor = ubuntu_oval_affected_product_extractor
+                        extractor_code = _UBUNTU_OVAL_AFFECTED_PRODUCT_EXTRACTOR_CODE
+                        extractor_version = _UBUNTU_OVAL_AFFECTED_PRODUCT_EXTRACTOR_VERSION
+                        extraction_error_code = "UBUNTU_OVAL_EXTRACTION_ERROR"
 
                     # A resolved but non-singular or mismatched NGINX identifier is
                     # correlation evidence only; never attach claims to it.
@@ -373,6 +405,7 @@ def _persist_page(
                             NvdCpeExtractionError,
                             NginxAffectedProductExtractionError,
                             CisaKevAffectedProductExtractionError,
+                            UbuntuOvalAffectedProductExtractionError,
                             _SavedRevisionPayloadError,
                         ) as error:
                             raise SyncExecutionError(
@@ -690,6 +723,7 @@ def _persist_page(
         session=next_session,
         window_advanced=window_advanced,
         phase_advanced=phase_advanced,
+        vulnerability_ids=tuple(sorted(vulnerability_ids)),
     )
 
 
@@ -744,6 +778,8 @@ def _log_extraction_diagnostics(
                 if source_code == "nginx_security"
                 else "CISA KEV affected product"
                 if source_code == "cisa_kev"
+                else "Ubuntu OVAL affected product"
+                if source_code == "ubuntu_oval_cve_resolute"
                 else "Affected product"
             )
             logger.log(
@@ -803,6 +839,28 @@ def _single_matching_cve_vulnerability_id(
         or identifier.namespace != "cve"
         or identifier.value != external_record_id
     ):
+        return None
+    return correlated.vulnerability_id
+
+
+def _single_resolved_cve_vulnerability_id(
+    correlation_result: CorrelationResult,
+) -> int | None:
+    """Return the single processed CVE vulnerability when resolution is singular.
+
+    Used by sources whose record identity is not itself a CVE identifier —
+    Ubuntu OVAL records are keyed by OVAL definition ID and carry the CVE in
+    their references. The identifier still comes from this record's own
+    resolution; non-singular resolution stays correlation evidence only.
+    """
+    identifiers = correlation_result.resolution.identifiers
+    processed = correlation_result.identifiers_processed
+    if len(identifiers) != 1 or len(processed) != 1:
+        return None
+
+    identifier = identifiers[0]
+    correlated = processed[0]
+    if correlated.identifier != identifier or identifier.namespace != "cve":
         return None
     return correlated.vulnerability_id
 
@@ -1112,6 +1170,7 @@ def run_source_sync(
         "records_created": 0,
         "records_updated": 0,
     }
+    vulnerability_ids: set[int] = set()
     terminal_lifecycle_page = False
 
     try:
@@ -1182,6 +1241,7 @@ def run_source_sync(
             )
             for counter_name in totals:
                 totals[counter_name] += getattr(page_result, counter_name)
+            vulnerability_ids.update(page_result.vulnerability_ids)
 
             if page_result.terminal_finalized:
                 return SyncResult(
@@ -1192,6 +1252,7 @@ def run_source_sync(
                     next_cursor=None,
                     more_pages=False,
                     session_pending=False,
+                    vulnerability_ids=tuple(sorted(vulnerability_ids)),
                 )
 
             if page_result.run_finished:
@@ -1227,6 +1288,7 @@ def run_source_sync(
                         next_cursor=None,
                         more_pages=False,
                         session_pending=current_session is not None,
+                        vulnerability_ids=tuple(sorted(vulnerability_ids)),
                     )
                 continue
 
@@ -1252,6 +1314,7 @@ def run_source_sync(
                     next_cursor=None,
                     more_pages=False,
                     session_pending=current_session is not None,
+                    vulnerability_ids=tuple(sorted(vulnerability_ids)),
                 )
 
             cursor = page.next_cursor
@@ -1271,6 +1334,7 @@ def run_source_sync(
                     next_cursor=cursor,
                     more_pages=True,
                     session_pending=current_session is not None,
+                    vulnerability_ids=tuple(sorted(vulnerability_ids)),
                 )
     except (SyncLeaseLostError, SyncNeedsReviewError):
         raise
@@ -1386,7 +1450,8 @@ def _check_source_enabled(
         if state_row.needs_review and (
             source_row.code == "nvd"
             or (
-                source_row.code in {"cisa_kev", "nginx_security"}
+                source_row.code
+                in {"cisa_kev", "nginx_security", "ubuntu_oval_cve_resolute"}
                 and require_session
             )
         ):

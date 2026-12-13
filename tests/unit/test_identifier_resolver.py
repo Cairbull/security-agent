@@ -190,3 +190,113 @@ def test_resolver_does_not_mutate_source_payload(resolver):
         ),
     )
     assert payload == before
+
+
+# --- ubuntu_oval_cve_resolute: CVE references drive identifier resolution ---
+
+
+_UBUNTU = "ubuntu_oval_cve_resolute"
+
+
+def _ubuntu_ref(source, ref_id):
+    return {"source": source, "ref_id": ref_id, "ref_url": "https://example.invalid/x"}
+
+
+def test_ubuntu_cve_reference_resolves_and_ignores_other_references(resolver):
+    payload = {
+        "definition_id": "oval:com.ubuntu.resolute:def:1",
+        "references": [
+            _ubuntu_ref("USN", "USN-1234-1"),
+            _ubuntu_ref("CVE", "CVE-2026-12345"),
+            _ubuntu_ref("BUG", "LP-1001"),
+        ],
+    }
+    assert resolver.resolve(_UBUNTU, payload) == IdentifierResolution(
+        status=ResolutionStatus.RESOLVED,
+        identifiers=(ResolvedIdentifier("cve", "CVE-2026-12345"),),
+    )
+
+
+def test_ubuntu_cve_reference_is_normalized(resolver):
+    payload = {"references": [_ubuntu_ref("CVE", "  cve-2026-12345  ")]}
+    assert resolver.resolve(_UBUNTU, payload) == IdentifierResolution(
+        status=ResolutionStatus.RESOLVED,
+        identifiers=(ResolvedIdentifier("cve", "CVE-2026-12345"),),
+    )
+
+
+def test_ubuntu_multiple_cve_references_resolve_in_input_order(resolver):
+    payload = {
+        "references": [
+            _ubuntu_ref("CVE", "CVE-2026-12345"),
+            _ubuntu_ref("CVE", "CVE-2027-54321"),
+            _ubuntu_ref("CVE", "CVE-2026-12345"),
+        ]
+    }
+    assert resolver.resolve(_UBUNTU, payload) == IdentifierResolution(
+        status=ResolutionStatus.RESOLVED,
+        identifiers=(
+            ResolvedIdentifier("cve", "CVE-2026-12345"),
+            ResolvedIdentifier("cve", "CVE-2027-54321"),
+        ),
+    )
+
+
+def test_ubuntu_mixed_valid_and_invalid_cve_fails_as_a_whole(resolver):
+    payload = {
+        "references": [
+            _ubuntu_ref("CVE", "CVE-2026-12345"),
+            _ubuntu_ref("CVE", "CVE-2026-123"),
+        ]
+    }
+    assert resolver.resolve(_UBUNTU, payload) == IdentifierResolution(
+        status=ResolutionStatus.INVALID_IDENTIFIER,
+        issues=("identifier_format_invalid",),
+    )
+
+
+def test_ubuntu_non_object_reference_fails_closed(resolver):
+    assert resolver.resolve(
+        _UBUNTU, {"references": [_ubuntu_ref("CVE", "CVE-2026-12345"), "junk"]}
+    ) == IdentifierResolution(
+        status=ResolutionStatus.INVALID_IDENTIFIER,
+        issues=("reference_must_be_object",),
+    )
+    # Structural corruption fails closed even with no surviving candidate.
+    assert resolver.resolve(_UBUNTU, {"references": ["junk"]}) == (
+        IdentifierResolution(
+            status=ResolutionStatus.INVALID_IDENTIFIER,
+            issues=("reference_must_be_object",),
+        )
+    )
+
+
+def test_ubuntu_cve_reference_without_ref_id_is_invalid(resolver):
+    payload = {"references": [{"source": "CVE", "ref_url": "https://example.invalid"}]}
+    assert resolver.resolve(_UBUNTU, payload) == IdentifierResolution(
+        status=ResolutionStatus.INVALID_IDENTIFIER,
+        issues=("identifier_must_be_string",),
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"references": []},
+        {"references": [_ubuntu_ref("USN", "USN-1")]},
+    ],
+)
+def test_ubuntu_without_cve_reference_returns_no_identifier(resolver, payload):
+    assert resolver.resolve(_UBUNTU, payload) == IdentifierResolution(
+        status=ResolutionStatus.NO_IDENTIFIER
+    )
+
+
+def test_ubuntu_references_must_be_a_sequence(resolver):
+    assert resolver.resolve(_UBUNTU, {"references": "CVE-2026-12345"}) == (
+        IdentifierResolution(
+            status=ResolutionStatus.INVALID_IDENTIFIER,
+            issues=("references_must_be_sequence",),
+        )
+    )

@@ -2,6 +2,10 @@
 
 from dataclasses import dataclass
 
+from security_agent.assessment.condition_evaluation import (
+    ConditionDeclaration,
+    ConditionStructure,
+)
 from security_agent.assessment.selection_coverage import (
     ClaimSemanticRole,
     ExtractorApplicability,
@@ -17,6 +21,7 @@ class SourceExtractorRule:
     extractor_version: str
     applicability: ExtractorApplicability
     semantic_role: ClaimSemanticRole
+    condition_structure: ConditionStructure = ConditionStructure.SOURCE_TREE
 
     def __post_init__(self) -> None:
         for name in ("source_code", "extractor_code", "extractor_version"):
@@ -25,6 +30,8 @@ class SourceExtractorRule:
             raise TypeError("applicability must be an ExtractorApplicability.")
         if not isinstance(self.semantic_role, ClaimSemanticRole):
             raise TypeError("semantic_role must be a ClaimSemanticRole.")
+        if not isinstance(self.condition_structure, ConditionStructure):
+            raise TypeError("condition_structure must be a ConditionStructure.")
 
 
 @dataclass(frozen=True)
@@ -46,6 +53,7 @@ class AssessmentPolicy:
             raise TypeError("rules must contain SourceExtractorRule values.")
 
         rules_by_key: dict[tuple[str, str, str], SourceExtractorRule] = {}
+        declarations: dict[tuple[str, str, str], ConditionDeclaration] = {}
         for rule in rules:
             key = (rule.source_code, rule.extractor_code, rule.extractor_version)
             existing = rules_by_key.get(key)
@@ -58,8 +66,10 @@ class AssessmentPolicy:
                     "duplicate Assessment Policy rule for the same exact pair."
                 )
             rules_by_key[key] = rule
+            declarations[key] = ConditionDeclaration(rule)
 
         object.__setattr__(self, "rules", tuple(sorted(rules, key=_rule_sort_key)))
+        object.__setattr__(self, "_declaration_by_key", declarations)
 
     def rule_for(
         self,
@@ -84,6 +94,20 @@ class AssessmentPolicy:
             ),
             None,
         )
+
+    def declaration_for(
+        self,
+        source_code: str,
+        extractor_code: str,
+        extractor_version: str,
+    ) -> ConditionDeclaration | None:
+        """Return this policy's issued declaration for the exact triple."""
+        rule = self.rule_for(source_code, extractor_code, extractor_version)
+        if rule is None:
+            return None
+        return self._declaration_by_key[
+            (source_code, extractor_code, extractor_version)
+        ]
 
 
 def _rule_sort_key(rule: SourceExtractorRule) -> tuple[str, str, str]:

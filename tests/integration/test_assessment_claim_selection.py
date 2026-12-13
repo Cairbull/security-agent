@@ -123,7 +123,17 @@ def _create_extraction(
     ).scalar_one()
 
 
-def _create_claim(connection, *, vulnerability_id, source_record_id, revision_id, extraction_id, locator):
+def _create_claim(
+    connection,
+    *,
+    vulnerability_id,
+    source_record_id,
+    revision_id,
+    extraction_id,
+    locator,
+    ecosystem=None,
+    product="product",
+):
     return connection.execute(
         insert(AffectedProductClaim.__table__)
         .values(
@@ -132,8 +142,9 @@ def _create_claim(connection, *, vulnerability_id, source_record_id, revision_id
             source_record_revision_id=revision_id,
             extraction_id=extraction_id,
             vendor="vendor",
-            product="product",
+            product=product,
             vulnerable=True,
+            ecosystem=ecosystem,
             parser_status="parsed",
             source_locator=locator,
             configuration_context={"path": ["configuration", 0]},
@@ -153,7 +164,15 @@ def _seed_vulnerability(engine):
         return source_id, vulnerability_id, identifier_id
 
 
-def _select(engine, vulnerability_id, *, extractor_code=EXTRACTOR, extractor_version=VERSION):
+def _select(
+    engine,
+    vulnerability_id,
+    *,
+    extractor_code=EXTRACTOR,
+    extractor_version=VERSION,
+    ecosystem=None,
+    product_names=None,
+):
     with engine.connect() as connection:
         with connection.begin():
             return ClaimSelectionPolicy().select(
@@ -161,6 +180,8 @@ def _select(engine, vulnerability_id, *, extractor_code=EXTRACTOR, extractor_ver
                 vulnerability_id=vulnerability_id,
                 extractor_code=extractor_code,
                 extractor_version=extractor_version,
+                ecosystem=ecosystem,
+                product_names=product_names,
             )
 
 
@@ -483,12 +504,478 @@ def test_shared_source_record_extraction_selects_claims_per_vulnerability(invent
     assert second_result.source_records[0].has_current_claims is True
 
 
+def test_ecosystem_filter_selects_only_matching_release_claims(inventory_engine):
+    """One extraction holds Claims for two Ubuntu releases of the same CVE."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability(inventory_engine)
+    with inventory_engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="selection-ecosystem-mixed",
+            revisions=(1,),
+        )
+        extraction_id = _create_extraction(
+            connection, source_record_id=record_id, revision_id=revisions[1], claims_count=2
+        )
+        target_claim_id = _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim/26.04",
+            ecosystem="ubuntu:26.04",
+        )
+        other_claim_id = _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim/24.04",
+            ecosystem="ubuntu:24.04",
+        )
+
+    # Omitted filter keeps the legacy behavior: every extraction Claim is selected.
+    unfiltered = _select(inventory_engine, vulnerability_id)
+    record = unfiltered.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert record.has_current_claims is True
+    assert sorted(claim.claim_id for claim in record.selected_claims) == sorted(
+        [target_claim_id, other_claim_id]
+    )
+
+    filtered = _select(inventory_engine, vulnerability_id, ecosystem="ubuntu:26.04")
+    record = filtered.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert record.selection_reason.value == "extraction_selected_for_latest_revision"
+    assert [claim.claim_id for claim in record.selected_claims] == [target_claim_id]
+    assert record.selected_claims[0].claim.ecosystem == "ubuntu:26.04"
+    assert filtered.selection_complete is True
+    assert filtered.has_current_claims is True
+
+
+def test_ecosystem_filter_isolates_correlated_source_records_per_release(inventory_engine):
+    """Same CVE correlated to one source record per Ubuntu OVAL release file."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability(inventory_engine)
+    with inventory_engine.begin() as connection:
+        target_record, target_revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="oval-file-26.04",
+            revisions=(1, 2),
+        )
+        target_extraction = _create_extraction(
+            connection,
+            source_record_id=target_record,
+            revision_id=target_revisions[2],
+            claims_count=1,
+        )
+        target_claim_id = _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=target_record,
+            revision_id=target_revisions[2],
+            extraction_id=target_extraction,
+            locator="/oval:26.04:def:1001",
+            ecosystem="ubuntu:26.04",
+        )
+        other_record, other_revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="oval-file-24.04",
+            revisions=(1,),
+        )
+        other_extraction = _create_extraction(
+            connection,
+            source_record_id=other_record,
+            revision_id=other_revisions[1],
+            claims_count=1,
+        )
+        _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=other_record,
+            revision_id=other_revisions[1],
+            extraction_id=other_extraction,
+            locator="/oval:24.04:def:1001",
+            ecosystem="ubuntu:24.04",
+        )
+
+    filtered = _select(inventory_engine, vulnerability_id, ecosystem="ubuntu:26.04")
+    # Every correlated source record is still reported, so downstream coverage
+    # bookkeeping keeps a complete, gap-free entry per record.
+    by_record = {item.source_record_id: item for item in filtered.source_records}
+    assert set(by_record) == {target_record, other_record}
+
+    target = by_record[target_record]
+    assert target.selection_status is SelectionStatus.SELECTED
+    assert target.selected_extraction_id == target_extraction
+    assert [claim.claim_id for claim in target.selected_claims] == [target_claim_id]
+
+    other = by_record[other_record]
+    assert other.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert (
+        other.selection_reason.value
+        == "extraction_completed_with_no_matching_ecosystem_claims"
+    )
+    assert other.selected_extraction_id == other_extraction
+    assert other.selection_complete is True
+    assert other.has_current_claims is False
+
+    assert filtered.selection_complete is True
+    assert filtered.has_current_claims is True
+    assert [claim.claim_id for claim in filtered.selected_claims] == [target_claim_id]
+
+    # Omitted filter: legacy behavior selects every release's Claims.
+    unfiltered = _select(inventory_engine, vulnerability_id)
+    assert {
+        item.source_record_id: item.selection_status for item in unfiltered.source_records
+    } == {
+        target_record: SelectionStatus.SELECTED,
+        other_record: SelectionStatus.SELECTED,
+    }
+    assert len(unfiltered.selected_claims) == 2
+
+
+def test_ecosystem_filter_excludes_claims_without_ecosystem(inventory_engine):
+    """NULL-ecosystem Claims are conservatively excluded while a filter is active."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability(inventory_engine)
+    with inventory_engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="selection-ecosystem-null",
+            revisions=(1,),
+        )
+        extraction_id = _create_extraction(
+            connection, source_record_id=record_id, revision_id=revisions[1], claims_count=2
+        )
+        _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim/untagged",
+        )
+        _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim/24.04",
+            ecosystem="ubuntu:24.04",
+        )
+
+    filtered = _select(inventory_engine, vulnerability_id, ecosystem="ubuntu:26.04")
+    record = filtered.source_records[0]
+    assert record.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert (
+        record.selection_reason.value
+        == "extraction_completed_with_no_matching_ecosystem_claims"
+    )
+    assert record.selected_claims == ()
+    assert record.has_current_claims is False
+    assert filtered.has_current_claims is False
+
+    unfiltered = _select(inventory_engine, vulnerability_id)
+    assert unfiltered.source_records[0].selection_status is SelectionStatus.SELECTED
+    assert len(unfiltered.source_records[0].selected_claims) == 2
+
+
+def test_ecosystem_filter_keeps_truly_empty_extraction_reason(inventory_engine):
+    """A zero-claim extraction keeps the zero-claims reason even when filtering."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability(inventory_engine)
+    with inventory_engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="selection-ecosystem-empty",
+            revisions=(1,),
+        )
+        _create_extraction(
+            connection, source_record_id=record_id, revision_id=revisions[1], claims_count=0
+        )
+
+    filtered = _select(inventory_engine, vulnerability_id, ecosystem="ubuntu:26.04")
+    record = filtered.source_records[0]
+    assert record.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert record.selection_reason.value == "extraction_completed_with_zero_claims"
+    assert record.selection_complete is True
+
+
+def test_ecosystem_filter_still_enforces_extraction_integrity(inventory_engine):
+    """The integrity check counts all stored Claims, not only filtered ones."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability(inventory_engine)
+    with inventory_engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="selection-ecosystem-mismatch",
+            revisions=(1,),
+        )
+        extraction_id = _create_extraction(
+            connection, source_record_id=record_id, revision_id=revisions[1], claims_count=0
+        )
+        _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim",
+            ecosystem="ubuntu:26.04",
+        )
+
+    with pytest.raises(ClaimSelectionIntegrityError, match="claims_count"):
+        _select(inventory_engine, vulnerability_id, ecosystem="ubuntu:26.04")
+
+
+def _seed_product_scope_case(inventory_engine, external_id, claims):
+    """claims: tuple of (locator, product, ecosystem) for one extraction."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability(inventory_engine)
+    with inventory_engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id=external_id,
+            revisions=(1,),
+        )
+        extraction_id = _create_extraction(
+            connection, source_record_id=record_id, revision_id=revisions[1], claims_count=len(claims)
+        )
+        claim_ids = {}
+        for locator, product, ecosystem in claims:
+            claim_ids[product] = _create_claim(
+                connection,
+                vulnerability_id=vulnerability_id,
+                source_record_id=record_id,
+                revision_id=revisions[1],
+                extraction_id=extraction_id,
+                locator=locator,
+                ecosystem=ecosystem,
+                product=product,
+            )
+    return vulnerability_id, claim_ids
+
+
+def test_product_scope_selects_only_supported_packages(inventory_engine):
+    """A1/A3: in-scope Claims are selected; unsupported products are excluded."""
+    vulnerability_id, claim_ids = _seed_product_scope_case(
+        inventory_engine,
+        "selection-product-partial",
+        (
+            ("/claim/nginx", "nginx", "ubuntu:26.04"),
+            ("/claim/openssl", "openssl", "ubuntu:26.04"),
+            ("/claim/nginx-common", "nginx-common", "ubuntu:26.04"),
+        ),
+    )
+    result = _select(inventory_engine, vulnerability_id, product_names=frozenset({"nginx"}))
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert record.selection_reason.value == "extraction_selected_for_latest_revision"
+    assert [claim.claim_id for claim in record.selected_claims] == [claim_ids["nginx"]]
+    assert result.selection_complete is True
+    assert result.has_current_claims is True
+
+
+def test_product_scope_excluding_every_claim_is_complete_empty(inventory_engine):
+    """A2: all Claims outside the scope report a complete empty selection."""
+    vulnerability_id, _ = _seed_product_scope_case(
+        inventory_engine,
+        "selection-product-none",
+        (
+            ("/claim/openssl", "openssl", "ubuntu:26.04"),
+            ("/claim/njs", "njs", None),
+        ),
+    )
+    result = _select(inventory_engine, vulnerability_id, product_names=frozenset({"nginx"}))
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert record.selection_reason.value == "extraction_completed_with_no_matching_product_claims"
+    assert record.selected_claims == ()
+    assert record.selection_complete is True
+    assert record.has_current_claims is False
+    assert result.selection_complete is True
+    assert result.has_current_claims is False
+
+
+def test_product_scope_default_keeps_legacy_behavior(inventory_engine):
+    """A4: product_names=None selects every extraction Claim (unchanged)."""
+    vulnerability_id, claim_ids = _seed_product_scope_case(
+        inventory_engine,
+        "selection-product-legacy",
+        (
+            ("/claim/nginx", "nginx", "ubuntu:26.04"),
+            ("/claim/openssl", "openssl", "ubuntu:26.04"),
+        ),
+    )
+    result = _select(inventory_engine, vulnerability_id)
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert sorted(claim.claim_id for claim in record.selected_claims) == sorted(claim_ids.values())
+
+
+def test_product_scope_applies_after_ecosystem_filter(inventory_engine):
+    """A5: the ecosystem filter decides first; product scope narrows the rest."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability(inventory_engine)
+    with inventory_engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="selection-product-ecosystem",
+            revisions=(1,),
+        )
+        extraction_id = _create_extraction(
+            connection, source_record_id=record_id, revision_id=revisions[1], claims_count=3
+        )
+        _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim/24.04-nginx",
+            ecosystem="ubuntu:24.04",
+            product="nginx",
+        )
+        _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim/26.04-nginx",
+            ecosystem="ubuntu:26.04",
+            product="nginx",
+        )
+        _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim/26.04-openssl",
+            ecosystem="ubuntu:26.04",
+            product="openssl",
+        )
+
+    # Ecosystem excludes the other release; product scope then keeps nginx.
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        ecosystem="ubuntu:26.04",
+        product_names=frozenset({"nginx"}),
+    )
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert len(record.selected_claims) == 1
+    assert record.selected_claims[0].claim.product == "nginx"
+    assert record.selected_claims[0].claim.ecosystem == "ubuntu:26.04"
+
+    # Ecosystem-empty extraction reports the ecosystem reason even when the
+    # product scope would also exclude everything.
+    all_other_release = _select(
+        inventory_engine,
+        vulnerability_id,
+        ecosystem="ubuntu:22.04",
+        product_names=frozenset({"nginx"}),
+    )
+    record = all_other_release.source_records[0]
+    assert record.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert (
+        record.selection_reason.value
+        == "extraction_completed_with_no_matching_ecosystem_claims"
+    )
+
+
+def test_product_scope_matches_case_insensitively(inventory_engine):
+    """A7: product matching is casefold/strip-normalized on both sides."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability(inventory_engine)
+    with inventory_engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="selection-product-case",
+            revisions=(1,),
+        )
+        extraction_id = _create_extraction(
+            connection, source_record_id=record_id, revision_id=revisions[1], claims_count=1
+        )
+        _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/claim/Nginx",
+            ecosystem="ubuntu:26.04",
+            product="Nginx",
+        )
+    result = _select(inventory_engine, vulnerability_id, product_names=frozenset({" NGINX "}))
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert len(record.selected_claims) == 1
+
+
+def test_product_scope_rejects_invalid_arguments(inventory_engine):
+    """A6: empty/whitespace/non-text product scopes are configuration errors."""
+    _, vulnerability_id, _ = _seed_vulnerability(inventory_engine)
+    with inventory_engine.connect() as connection:
+        with pytest.raises(ValueError, match="must not be empty"):
+            ClaimSelectionPolicy().select(
+                connection,
+                vulnerability_id=vulnerability_id,
+                extractor_code=EXTRACTOR,
+                extractor_version=VERSION,
+                product_names=frozenset(),
+            )
+        with pytest.raises(ValueError, match="non-empty text"):
+            ClaimSelectionPolicy().select(
+                connection,
+                vulnerability_id=vulnerability_id,
+                extractor_code=EXTRACTOR,
+                extractor_version=VERSION,
+                product_names=frozenset({"nginx", " "}),
+            )
+        with pytest.raises(ValueError, match="frozenset"):
+            ClaimSelectionPolicy().select(
+                connection,
+                vulnerability_id=vulnerability_id,
+                extractor_code=EXTRACTOR,
+                extractor_version=VERSION,
+                product_names=["nginx"],
+            )
+
+
 @pytest.mark.parametrize(
     "kwargs, exception",
     [
         ({"vulnerability_id": 0}, ValueError),
         ({"extractor_code": " "}, ValueError),
         ({"extractor_version": ""}, ValueError),
+        ({"ecosystem": ""}, ValueError),
+        ({"ecosystem": "   "}, ValueError),
     ],
 )
 def test_policy_rejects_invalid_arguments(inventory_engine, kwargs, exception):

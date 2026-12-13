@@ -30,6 +30,7 @@ from security_agent.assessment.claim_version_scope import (
 from security_agent.assessment.condition_evaluation import (
     ClaimConditionContextResult,
     ConditionLeafResult,
+    ConditionStructure,
     ConditionTruth,
     ExpressionCompleteness,
 )
@@ -295,6 +296,7 @@ def _product_result(
         ExpressionCompleteness.COMPLETE,
         "fixture",
         "fixture",
+        ConditionStructure.SOURCE_TREE,
     )
     match = ProductMatchResult(
         ProductMatchOutcome.MATCH,

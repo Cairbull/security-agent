@@ -136,6 +136,6 @@ def test_0004_backfills_seals_verbatim_and_can_retry_after_backfill_failure(tmp_
             }
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "0014_outbox"
+            ).scalar_one() == "0015_ubuntu_oval_source"
     finally:
         engine.dispose()

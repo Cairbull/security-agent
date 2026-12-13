@@ -101,6 +101,53 @@ def _build(draft=None, *, rules=(), policy_version=POLICY_VERSION,
     return builder.build(ClaimVersionScopeInput(selected, context, policy_version))
 
 
+def _nvd_claim(criteria, **match_fields):
+    extracted = NvdCpeExtractor().extract(
+        {
+            "configurations": [
+                {
+                    "operator": "OR",
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": criteria,
+                                    **match_fields,
+                                    "matchCriteriaId": "01234567-89ab-cdef-0123-456789abcdef",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    return extracted.claims[0]
+
+
+def _nvd_rule(*, kind=ScopeKind.POINT):
+    return _rule(
+        kind=kind,
+        domain=VersionDomain.CPE_2_3,
+        scheme="cpe-2.3",
+        source_code="nvd",
+        extractor_code="nvd-cpe",
+        extractor_version="1",
+    )
+
+
+def _build_nvd(claim, *, kind=ScopeKind.POINT):
+    return _build(
+        claim,
+        rules=(_nvd_rule(kind=kind),),
+        source_code="nvd",
+        extractor_code="nvd-cpe",
+        extractor_version="1",
+    )
+
+
 def _valid_scope(**overrides):
     fields = {
         "claim_id": 11,
@@ -166,6 +213,7 @@ def test_exact_policy_can_interpret_explicit_point_expression():
     assert result.version_scheme == "package-test-v1"
     assert result.point_version == "1.2"
     assert result.interpretation_rule_id == "rule-test-v1"
+    assert result.cpe_2_3 is None
 
 
 def test_exact_policy_can_interpret_explicit_range_bounds():
@@ -249,8 +297,77 @@ def test_range_with_fixed_versions_uses_only_independently_confirmed_bounds():
     assert (result.lower_bound, result.upper_bound) == ("1.0", "3.0")
     assert result.assertion_fields == (
         "lower_version", "lower_inclusive", "upper_version", "upper_inclusive",
-        "fixed_versions",
     )
+
+
+def test_explicit_range_bounds_override_a_present_expression():
+    result = _build(
+        _draft(
+            version_scheme="package-test-v1",
+            version_expression="1.5",
+            lower_version="1.0",
+            lower_inclusive=False,
+            upper_version="2.0",
+            upper_inclusive=True,
+        ),
+        rules=(_rule(kind=ScopeKind.RANGE),),
+    )
+
+    assert result.kind is ScopeKind.RANGE
+    assert result.point_version is None
+    assert result.assertion_fields == (
+        "lower_version", "lower_inclusive", "upper_version", "upper_inclusive",
+    )
+    assert result.version_expression == "1.5"
+    assert (result.lower_inclusive, result.upper_inclusive) == (False, True)
+
+
+def test_range_rule_with_expression_but_no_bounds_is_unsupported():
+    result = _build(
+        _draft(version_scheme="package-test-v1", version_expression="1.2"),
+        rules=(_rule(kind=ScopeKind.RANGE),),
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == "range_assertion_incomplete_or_incompatible"
+    assert result.point_version is None
+    assert result.lower_bound is None
+    assert result.upper_bound is None
+    assert result.version_expression is None
+
+
+@pytest.mark.parametrize(
+    ("bounds", "reason_code"),
+    [
+        (
+            {"lower_version": "1.0", "lower_inclusive": None},
+            "range_boundary_inclusivity_invalid",
+        ),
+        (
+            {"upper_version": "2.0", "upper_inclusive": None},
+            "range_boundary_inclusivity_invalid",
+        ),
+        (
+            {"lower_version": " ", "lower_inclusive": True},
+            "range_boundary_invalid",
+        ),
+    ],
+)
+def test_expression_does_not_rescue_malformed_range_bounds(bounds, reason_code):
+    result = _build(
+        _draft(
+            version_scheme="package-test-v1",
+            version_expression="1.2",
+            **bounds,
+        ),
+        rules=(_rule(kind=ScopeKind.RANGE),),
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == reason_code
+    assert result.point_version is None
+    assert result.lower_bound is None
+    assert result.upper_bound is None
 
 
 def test_fixed_versions_alone_are_unsupported_and_never_become_a_point_or_range():
@@ -346,6 +463,7 @@ def test_nvd_malformed_raw_cpe_is_unsupported_not_unspecified():
     assert claim.cpe_2_3 == raw_cpe
     assert claim.version_expression is None
     assert claim.version_scheme is None
+    assert claim.parser_status is ClaimParserStatus.UNSUPPORTED
 
     result = _build(
         claim,
@@ -356,7 +474,317 @@ def test_nvd_malformed_raw_cpe_is_unsupported_not_unspecified():
 
     assert result.kind is ScopeKind.UNSUPPORTED
     assert result.assertion_fields == ("cpe_2_3",)
-    assert result.reason_code == "version_interpretation_rule_missing"
+    assert result.cpe_2_3 == raw_cpe
+    # The parser gate precedes rule availability: an unparsed claim is never
+    # interpreted, with or without a matching rule.
+    assert result.reason_code == "claim_parser_status_not_parsed"
+
+
+def test_nvd_point_scope_retains_cpe_provenance_outside_assertion_fields():
+    raw_cpe = "cpe:2.3:a:vendor:product:1.2:*:*:*:*:*:*:*"
+    extracted = NvdCpeExtractor().extract(
+        {
+            "configurations": [
+                {
+                    "operator": "OR",
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": raw_cpe,
+                                    "matchCriteriaId": "01234567-89ab-cdef-0123-456789abcdef",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    result = _build(
+        extracted.claims[0],
+        rules=(
+            _rule(
+                domain=VersionDomain.CPE_2_3,
+                scheme="cpe-2.3",
+                source_code="nvd",
+                extractor_code="nvd-cpe",
+                extractor_version="1",
+            ),
+        ),
+        source_code="nvd",
+        extractor_code="nvd-cpe",
+        extractor_version="1",
+    )
+
+    assert result.kind is ScopeKind.POINT
+    assert result.point_version == "1.2"
+    assert result.assertion_fields == ("version_expression",)
+    assert result.cpe_2_3 == raw_cpe
+
+
+def test_nvd_expression_with_explicit_bounds_produces_a_range_scope():
+    raw_cpe = "cpe:2.3:a:vendor:product:*:*:*:*:*:*:*:*"
+    extracted = NvdCpeExtractor().extract(
+        {
+            "configurations": [
+                {
+                    "operator": "OR",
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": raw_cpe,
+                                    "versionStartIncluding": "1.0",
+                                    "versionEndExcluding": "2.0",
+                                    "matchCriteriaId": "01234567-89ab-cdef-0123-456789abcdef",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    result = _build(
+        extracted.claims[0],
+        rules=(
+            _rule(
+                kind=ScopeKind.RANGE,
+                domain=VersionDomain.CPE_2_3,
+                scheme="cpe-2.3",
+                source_code="nvd",
+                extractor_code="nvd-cpe",
+                extractor_version="1",
+            ),
+        ),
+        source_code="nvd",
+        extractor_code="nvd-cpe",
+        extractor_version="1",
+    )
+
+    assert result.kind is ScopeKind.RANGE
+    assert result.point_version is None
+    assert result.assertion_fields == (
+        "lower_version", "lower_inclusive", "upper_version", "upper_inclusive",
+    )
+    assert (result.lower_bound, result.lower_inclusive) == ("1.0", True)
+    assert (result.upper_bound, result.upper_inclusive) == ("2.0", False)
+    assert result.version_expression == "*"
+    assert result.cpe_2_3 == raw_cpe
+    assert result.reason_code == "version_range_interpreted_by_policy"
+
+
+def test_nvd_expression_with_bounds_under_a_point_rule_stays_unsupported():
+    raw_cpe = "cpe:2.3:a:vendor:product:*:*:*:*:*:*:*:*"
+    extracted = NvdCpeExtractor().extract(
+        {
+            "configurations": [
+                {
+                    "operator": "OR",
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": raw_cpe,
+                                    "versionStartIncluding": "1.0",
+                                    "matchCriteriaId": "01234567-89ab-cdef-0123-456789abcdef",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    result = _build(
+        extracted.claims[0],
+        rules=(
+            _rule(
+                domain=VersionDomain.CPE_2_3,
+                scheme="cpe-2.3",
+                source_code="nvd",
+                extractor_code="nvd-cpe",
+                extractor_version="1",
+            ),
+        ),
+        source_code="nvd",
+        extractor_code="nvd-cpe",
+        extractor_version="1",
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == "version_assertion_fields_incompatible"
+    assert result.point_version is None
+    assert result.lower_bound is None
+
+
+@pytest.mark.parametrize(
+    ("version_token", "reason_code"),
+    [
+        ("*", "cpe_version_any_unsupported"),
+        ("-", "cpe_version_na_unsupported"),
+        ("\\*", "cpe_version_escaped_wildcard_unsupported"),
+        ("\\?", "cpe_version_escaped_wildcard_unsupported"),
+        ("8.*", "cpe_version_wildcard_unsupported"),
+    ],
+)
+def test_nvd_non_concrete_point_token_is_unsupported(version_token, reason_code):
+    raw_cpe = "cpe:2.3:a:vendor:product:{}:*:*:*:*:*:*:*".format(version_token)
+    claim = _nvd_claim(raw_cpe)
+
+    assert claim.version_expression == version_token
+
+    result = _build_nvd(claim)
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == reason_code
+    assert result.point_version is None
+    assert result.lower_bound is None
+    assert result.upper_bound is None
+    assert result.version_expression == version_token
+    assert result.cpe_2_3 == raw_cpe
+
+
+@pytest.mark.parametrize("version_token", ["*", "-", "\\*", "8.*"])
+def test_nvd_non_concrete_token_with_valid_bounds_produces_a_range(version_token):
+    raw_cpe = "cpe:2.3:a:vendor:product:{}:*:*:*:*:*:*:*".format(version_token)
+    claim = _nvd_claim(
+        raw_cpe,
+        versionStartIncluding="1.0",
+        versionEndExcluding="2.0",
+    )
+
+    result = _build_nvd(claim, kind=ScopeKind.RANGE)
+
+    assert result.kind is ScopeKind.RANGE
+    assert result.point_version is None
+    assert result.assertion_fields == (
+        "lower_version", "lower_inclusive", "upper_version", "upper_inclusive",
+    )
+    assert (result.lower_bound, result.lower_inclusive) == ("1.0", True)
+    assert (result.upper_bound, result.upper_inclusive) == ("2.0", False)
+    assert result.version_expression == version_token
+    assert result.cpe_2_3 == raw_cpe
+    assert result.reason_code == "version_range_interpreted_by_policy"
+
+
+def test_nvd_non_concrete_token_with_invalid_bounds_stays_unsupported():
+    raw_cpe = "cpe:2.3:a:vendor:product:*:*:*:*:*:*:*:*"
+    result = _build(
+        _draft(
+            cpe_2_3=raw_cpe,
+            version_scheme="cpe-2.3",
+            version_expression="*",
+            lower_version="1.0",
+            lower_inclusive=None,
+        ),
+        rules=(_nvd_rule(kind=ScopeKind.RANGE),),
+        source_code="nvd",
+        extractor_code="nvd-cpe",
+        extractor_version="1",
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == "range_boundary_inclusivity_invalid"
+    assert result.point_version is None
+    assert result.lower_bound is None
+    assert result.upper_bound is None
+    assert result.cpe_2_3 == raw_cpe
+
+
+def test_nvd_non_concrete_token_never_asserts_a_concrete_scope():
+    for version_token in ("*", "-", "\\*", "8.*"):
+        raw_cpe = "cpe:2.3:a:vendor:product:{}:*:*:*:*:*:*:*".format(version_token)
+        result = _build_nvd(_nvd_claim(raw_cpe))
+
+        assert result.kind is ScopeKind.UNSUPPORTED
+        assert result.point_version is None
+        assert result.lower_bound is None
+        assert result.upper_bound is None
+
+
+def test_nvd_point_rule_without_version_expression_remains_unsupported():
+    raw_cpe = "not-a-valid-cpe"
+    extracted = NvdCpeExtractor().extract(
+        {
+            "configurations": [
+                {
+                    "operator": "OR",
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": raw_cpe,
+                                    "matchCriteriaId": "01234567-89ab-cdef-0123-456789abcdef",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    result = _build(
+        extracted.claims[0],
+        rules=(
+            _rule(
+                domain=VersionDomain.CPE_2_3,
+                scheme="cpe-2.3",
+                source_code="nvd",
+                extractor_code="nvd-cpe",
+                extractor_version="1",
+            ),
+        ),
+        source_code="nvd",
+        extractor_code="nvd-cpe",
+        extractor_version="1",
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    # Malformed criteria leave the claim parser-UNSUPPORTED, so the parser gate
+    # answers before the POINT rule is considered.
+    assert result.reason_code == "claim_parser_status_not_parsed"
+    assert result.point_version is None
+    assert result.cpe_2_3 == raw_cpe
+
+
+def test_point_scope_rejects_cpe_provenance_as_its_version_assertion():
+    with pytest.raises(ValueError, match="only its version_expression assertion"):
+        _valid_scope(
+            cpe_2_3="cpe:2.3:a:vendor:product:1.2:*:*:*:*:*:*:*",
+            assertion_fields=(),
+        )
+
+
+def test_scope_rejects_empty_cpe_provenance():
+    with pytest.raises(ValueError, match="cpe_2_3 must be non-empty text"):
+        _valid_scope(cpe_2_3="")
+
+
+def test_scope_rejects_empty_version_expression_provenance():
+    with pytest.raises(ValueError, match="version_expression must be non-empty text"):
+        _valid_scope(version_expression="")
+
+
+def test_range_scope_rejects_expression_as_a_bound_assertion():
+    with pytest.raises(ValueError, match="RANGE cannot reinterpret"):
+        _valid_scope(
+            kind=ScopeKind.RANGE,
+            point_version=None,
+            lower_bound="1.0",
+            lower_inclusive=True,
+            assertion_fields=("lower_version", "version_expression"),
+            version_expression="1.2",
+        )
 
 
 def test_nginx_raw_assertion_is_unsupported_without_interpretation():
@@ -373,6 +801,125 @@ def test_nginx_raw_assertion_is_unsupported_without_interpretation():
     assert result.kind is ScopeKind.UNSUPPORTED
     assert result.domain is VersionDomain.UNKNOWN
     assert result.assertion_fields == ("version_expression",)
+
+
+def test_parser_gate_precedes_rule_availability():
+    result = _build(
+        _draft(
+            parser_status=ClaimParserStatus.INCOMPLETE,
+            version_scheme="package-test-v1",
+            version_expression="1.2",
+        ),
+        rules=(_rule(),),
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == "claim_parser_status_not_parsed"
+    assert result.interpretation_rule_id is None
+    assert result.point_version is None
+    assert result.version_expression == "1.2"
+    assert result.assertion_fields == ("version_expression",)
+
+
+def test_parsed_and_unparsed_claims_differ_only_by_the_parser_gate():
+    parsed = _build(
+        _draft(version_scheme="package-test-v1", version_expression="1.20.0-1.21.4"),
+        rules=(_rule(),),
+    )
+    unparsed = _build(
+        _draft(
+            version_scheme="package-test-v1",
+            version_expression="1.20.0-1.21.4",
+            parser_status=ClaimParserStatus.UNSUPPORTED,
+        ),
+        rules=(_rule(),),
+    )
+
+    assert parsed.kind is ScopeKind.POINT
+    assert parsed.point_version == "1.20.0-1.21.4"
+    assert unparsed.kind is ScopeKind.UNSUPPORTED
+    assert unparsed.reason_code == "claim_parser_status_not_parsed"
+    assert unparsed.point_version is None
+    assert unparsed.version_expression == "1.20.0-1.21.4"
+
+
+def test_nginx_like_unparsed_expression_is_unsupported_even_with_a_point_rule():
+    extracted = NginxAffectedProductExtractor().extract(
+        {"attributes": {"vulnerable": "1.20.0-1.21.4"}}
+    )
+    claim = extracted.claims[0]
+
+    assert claim.parser_status is ClaimParserStatus.UNSUPPORTED
+    assert claim.version_expression == "1.20.0-1.21.4"
+
+    result = _build(
+        claim,
+        rules=(
+            _rule(
+                source_code="nginx_security",
+                extractor_code="nginx-affected-products",
+                extractor_version="1",
+            ),
+        ),
+        source_code="nginx_security",
+        extractor_code="nginx-affected-products",
+        extractor_version="1",
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == "claim_parser_status_not_parsed"
+    assert result.interpretation_rule_id is None
+    assert result.point_version is None
+    assert result.version_expression == "1.20.0-1.21.4"
+    assert result.assertion_fields == ("version_expression",)
+
+
+def test_incomplete_claim_with_bounds_is_unsupported_and_keeps_field_provenance():
+    result = _build(
+        _draft(
+            parser_status=ClaimParserStatus.INCOMPLETE,
+            version_scheme="package-test-v1",
+            lower_version="1.0",
+            lower_inclusive=True,
+            upper_version="2.0",
+            upper_inclusive=False,
+        ),
+        rules=(_rule(kind=ScopeKind.RANGE),),
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == "claim_parser_status_not_parsed"
+    assert result.interpretation_rule_id is None
+    assert result.point_version is None
+    assert result.lower_bound is None
+    assert result.upper_bound is None
+    assert result.assertion_fields == (
+        "lower_version", "lower_inclusive", "upper_version", "upper_inclusive",
+    )
+
+
+def test_non_parsed_claim_without_assertion_fields_stays_unspecified():
+    # The UNSPECIFIED branch precedes the parser gate: there is no assertion to
+    # interpret, and the scope contract forbids UNSUPPORTED without fields.
+    result = _build(_draft(parser_status=ClaimParserStatus.INCOMPLETE))
+
+    assert result.kind is ScopeKind.UNSPECIFIED
+    assert result.reason_code == "version_assertion_absent"
+    assert result.assertion_fields == ()
+
+
+def test_parsed_claim_without_expression_under_point_rule_is_unsupported():
+    result = _build(
+        _draft(
+            version_scheme="package-test-v1",
+            cpe_2_3="cpe:2.3:a:vendor:product:1.2:*:*:*:*:*:*:*",
+        ),
+        rules=(_rule(),),
+    )
+
+    assert result.kind is ScopeKind.UNSUPPORTED
+    assert result.reason_code == "point_assertion_incomplete_or_incompatible"
+    assert result.point_version is None
 
 
 def test_cisa_claim_with_vendor_and_product_has_unspecified_scope():

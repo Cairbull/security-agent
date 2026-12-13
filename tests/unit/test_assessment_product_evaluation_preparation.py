@@ -20,10 +20,16 @@ from security_agent.assessment.claim_evaluation import (
     InventoryPresence,
     InventoryVersionSource,
 )
-from security_agent.assessment.claim_version_scope import VersionInterpretationPolicy
+from security_agent.assessment.claim_version_scope import (
+    ScopeKind,
+    VersionDomain,
+    VersionInterpretationPolicy,
+    VersionInterpretationRule,
+)
 from security_agent.assessment.condition_evaluation import (
     ClaimConditionContextResult,
     ConditionLeafResult,
+    ConditionStructure,
     ConditionTruth,
     ExpressionCompleteness,
 )
@@ -289,7 +295,20 @@ def _context_preparer() -> ClaimContextPreparer:
             matcher, _comparator_registry()
         ),
         assessment_policy=_policy(),
-        version_interpretation_policy=VersionInterpretationPolicy(POLICY_VERSION),
+        version_interpretation_policy=VersionInterpretationPolicy(
+            POLICY_VERSION,
+            (
+                VersionInterpretationRule(
+                    interpretation_rule_id="test-range-rule",
+                    source_code=SOURCE_CODE,
+                    extractor_code=EXTRACTOR_CODE,
+                    extractor_version=EXTRACTOR_VERSION,
+                    kind=ScopeKind.RANGE,
+                    domain=VersionDomain.PACKAGE,
+                    version_scheme=VERSION_SCHEME,
+                ),
+            ),
+        ),
     )
 
 
@@ -361,6 +380,7 @@ def _condition_context(applicability) -> ClaimConditionContextResult:
         completeness=ExpressionCompleteness.COMPLETE,
         reason_code="fixture_context",
         explanation="Fixture logical context.",
+        structure=ConditionStructure.SOURCE_TREE,
     )
 
 
@@ -371,6 +391,7 @@ def _evaluate(prepared) -> tuple[ClaimEvaluationResult, ...]:
             ClaimEvaluationInput(
                 context.applicability,
                 _condition_context(context.applicability),
+                context.source_context,
             )
         )
         for context in prepared

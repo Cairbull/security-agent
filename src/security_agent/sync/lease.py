@@ -36,6 +36,26 @@ from security_agent.sync.session_state import (
 LEASE_DURATION = timedelta(minutes=5)
 NVD_HISTORY_START = datetime(1999, 1, 1, tzinfo=timezone.utc)
 
+_FULL_SNAPSHOT_SOURCE_LABELS = {
+    "cisa_kev": "CISA KEV",
+    "nginx_security": "NGINX Security",
+    "ubuntu_oval_cve_resolute": "Ubuntu OVAL",
+}
+_FULL_SNAPSHOT_INTERVAL_FIELDS = {
+    "cisa_kev": "cisa_kev_full_snapshot_interval_seconds",
+    "nginx_security": "nginx_security_full_snapshot_interval_seconds",
+    "ubuntu_oval_cve_resolute": "ubuntu_oval_full_snapshot_interval_seconds",
+}
+
+
+def _full_snapshot_source_label(source_code: str) -> str:
+    return _FULL_SNAPSHOT_SOURCE_LABELS[source_code]
+
+
+def _full_snapshot_interval_seconds(schedule, source_code: str) -> int:
+    field = _FULL_SNAPSHOT_INTERVAL_FIELDS[source_code]
+    return getattr(schedule, field)
+
 
 @dataclass(frozen=True)
 class _LeaseAcquisition:
@@ -157,7 +177,8 @@ def _start_source_run(
         if state_row["needs_review"] and (
             source_row.code == "nvd"
             or (
-                source_row.code in {"cisa_kev", "nginx_security"}
+                source_row.code
+                in {"cisa_kev", "nginx_security", "ubuntu_oval_cve_resolute"}
                 and decision is not None
             )
         ):
@@ -306,7 +327,12 @@ def _validate_scheduled_action(
     """Check the scheduler's exact action without selecting a replacement."""
     if not enabled:
         raise SyncSourceDisabledError("Source is disabled.")
-    if source_code not in {"nvd", "cisa_kev", "nginx_security"}:
+    if source_code not in {
+        "nvd",
+        "cisa_kev",
+        "nginx_security",
+        "ubuntu_oval_cve_resolute",
+    }:
         raise SyncStaleDecisionError(
             "Scheduled execution is not supported for this source."
         )
@@ -388,13 +414,9 @@ def _validate_scheduled_action(
             "A new session cannot start while a cursor is already saved."
         )
 
-    if source_code in {"cisa_kev", "nginx_security"}:
-        source_label = "CISA KEV" if source_code == "cisa_kev" else "NGINX Security"
-        interval_seconds = (
-            policy.schedule.cisa_kev_full_snapshot_interval_seconds
-            if source_code == "cisa_kev"
-            else policy.schedule.nginx_security_full_snapshot_interval_seconds
-        )
+    if source_code in {"cisa_kev", "nginx_security", "ubuntu_oval_cve_resolute"}:
+        source_label = _full_snapshot_source_label(source_code)
+        interval_seconds = _full_snapshot_interval_seconds(policy.schedule, source_code)
         last_success_at = _parse_optional_utc(
             state["last_success_at"], "last_success_at"
         )
@@ -474,8 +496,8 @@ def _create_active_session(
         "created_at": now,
     }
 
-    if source_code in {"cisa_kev", "nginx_security"}:
-        source_label = "CISA KEV" if source_code == "cisa_kev" else "NGINX Security"
+    if source_code in {"cisa_kev", "nginx_security", "ubuntu_oval_cve_resolute"}:
+        source_label = _full_snapshot_source_label(source_code)
         if action not in {
             ScheduleAction.START_INITIAL,
             ScheduleAction.START_FULL_SNAPSHOT,

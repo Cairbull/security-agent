@@ -28,7 +28,17 @@ class ClaimSelectionIntegrityError(RuntimeError):
 
 
 class ClaimSelectionPolicy:
-    """Select only Claims from the requested extractor on each latest Revision."""
+    """Select only Claims from the requested extractor on each latest Revision.
+
+    An optional ``ecosystem`` filter scopes selection to Claims whose stored
+    ``AffectedProductClaim.ecosystem`` equals the target value (for example
+    ``"ubuntu:26.04"``), so Claims from other releases never enter selection
+    coverage, evaluation inputs or fingerprints. When omitted, every Claim of
+    the extraction is selected (legacy behavior). An optional ``product_names``
+    scope additionally restricts selection to Claims whose stored product
+    matches one of the case-insensitive product names; it is applied after the
+    ecosystem filter and never widens it.
+    """
 
     def select(
         self,
@@ -37,8 +47,22 @@ class ClaimSelectionPolicy:
         vulnerability_id: int,
         extractor_code: str,
         extractor_version: str,
+        ecosystem: str | None = None,
+        product_names: frozenset[str] | None = None,
     ) -> ClaimSelectionResult:
-        _validate_inputs(connection, vulnerability_id, extractor_code, extractor_version)
+        _validate_inputs(
+            connection,
+            vulnerability_id,
+            extractor_code,
+            extractor_version,
+            ecosystem=ecosystem,
+            product_names=product_names,
+        )
+        normalized_products: frozenset[str] | None = None
+        if product_names is not None:
+            normalized_products = frozenset(
+                name.strip().casefold() for name in product_names
+            )
 
         if connection.execute(
             select(Vulnerability.id).where(Vulnerability.id == vulnerability_id)
@@ -89,6 +113,8 @@ class ClaimSelectionPolicy:
                     revision_number=latest["revision_number"],
                     extractor_code=extractor_code,
                     extractor_version=extractor_version,
+                    ecosystem=ecosystem,
+                    product_names=normalized_products,
                 )
             )
 
@@ -111,6 +137,8 @@ class ClaimSelectionPolicy:
         revision_number: int,
         extractor_code: str,
         extractor_version: str,
+        ecosystem: str | None,
+        product_names: frozenset[str] | None,
     ) -> SourceRecordSelectionResult:
         extraction = AffectedProductExtraction.__table__
         extraction_row = connection.execute(
@@ -137,6 +165,9 @@ class ClaimSelectionPolicy:
 
         extraction_id = extraction_row["id"]
         claims_table = AffectedProductClaim.__table__
+        # The integrity check counts every stored Claim of the extraction:
+        # extraction metadata describes the whole extraction, not the
+        # ecosystem-filtered selection.
         all_claims_count = connection.execute(
             select(func.count())
             .select_from(claims_table)
@@ -147,18 +178,47 @@ class ClaimSelectionPolicy:
                 "AffectedProductExtraction claims_count does not match stored Claims."
             )
 
-        claim_rows = connection.execute(
+        claim_query = (
             select(claims_table)
             .where(claims_table.c.extraction_id == extraction_id)
             .where(claims_table.c.vulnerability_id == vulnerability_id)
-            .order_by(claims_table.c.source_locator, claims_table.c.id)
+        )
+        if ecosystem is not None:
+            # SQL equality on a nullable column excludes NULL-ecosystem Claims
+            # while a filter is active; that is the intended conservative
+            # behavior for release scoping.
+            claim_query = claim_query.where(claims_table.c.ecosystem == ecosystem)
+        claim_rows = connection.execute(
+            claim_query.order_by(claims_table.c.source_locator, claims_table.c.id)
         ).mappings().all()
+        selected_rows = claim_rows
+        if product_names is not None:
+            # Product scope is applied after the ecosystem filter and matched
+            # case-insensitively; a Claim without a product name never matches.
+            selected_rows = tuple(
+                row
+                for row in claim_rows
+                if _normalize_product_name(row["product"]) in product_names
+            )
         selected_claims = tuple(
-            _to_selected_claim(row) for row in claim_rows
+            _to_selected_claim(row) for row in selected_rows
         )
         if extraction_row["claims_count"] == 0:
             status = SelectionStatus.COMPLETED_EMPTY
             reason = SelectionReason.EXTRACTION_COMPLETED_EMPTY
+        elif ecosystem is not None and not claim_rows:
+            # The extraction completed with Claims, but none belong to the
+            # requested ecosystem (or to this Vulnerability at all). Report a
+            # complete empty selection instead of an empty SELECTED result.
+            status = SelectionStatus.COMPLETED_EMPTY
+            reason = SelectionReason.EXTRACTION_NO_MATCHING_ECOSYSTEM_CLAIMS
+        elif product_names is not None and not selected_rows:
+            # The extraction completed with ecosystem-matching Claims, but
+            # none belong to the requested product scope (for example,
+            # packages the Inventory does not track). Report a complete empty
+            # selection instead of an empty SELECTED result.
+            status = SelectionStatus.COMPLETED_EMPTY
+            reason = SelectionReason.EXTRACTION_NO_MATCHING_PRODUCT_CLAIMS
         else:
             status = SelectionStatus.SELECTED
             reason = SelectionReason.EXTRACTION_SELECTED
@@ -181,6 +241,9 @@ def _validate_inputs(
     vulnerability_id: object,
     extractor_code: object,
     extractor_version: object,
+    *,
+    ecosystem: object = None,
+    product_names: object = None,
 ) -> None:
     if not isinstance(connection, Connection):
         raise TypeError("connection must be a SQLAlchemy Connection.")
@@ -192,6 +255,23 @@ def _validate_inputs(
     ):
         if not isinstance(value, str) or not value.strip():
             raise ValueError("{} must be non-empty text.".format(name))
+    if ecosystem is not None and (not isinstance(ecosystem, str) or not ecosystem.strip()):
+        raise ValueError("ecosystem must be non-empty text or None.")
+    if product_names is not None:
+        if not isinstance(product_names, (frozenset, set)):
+            raise ValueError("product_names must be a frozenset of product names or None.")
+        if not product_names:
+            raise ValueError("product_names must not be empty when provided.")
+        for value in product_names:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("product_names members must be non-empty text.")
+
+
+def _normalize_product_name(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().casefold()
+    return normalized or None
 
 
 def _to_selected_claim(row) -> SelectedClaim:

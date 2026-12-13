@@ -5,7 +5,11 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class SyncResult:
-    """Summary of a successfully completed source synchronization run."""
+    """Summary of a successfully completed source synchronization run.
+
+    ``vulnerability_ids`` holds the unique vulnerability identifiers correlated
+    during the run, ordered ascending.
+    """
 
     source_code: str
     source_run_id: int
@@ -17,6 +21,7 @@ class SyncResult:
     next_cursor: str | None
     more_pages: bool
     session_pending: bool = False
+    vulnerability_ids: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.source_code, str):
@@ -65,3 +70,17 @@ class SyncResult:
             raise ValueError("next_cursor is required when more_pages is true.")
         if not self.more_pages and self.next_cursor is not None:
             raise ValueError("next_cursor must be None when more_pages is false.")
+
+        if not isinstance(self.vulnerability_ids, tuple):
+            raise TypeError("vulnerability_ids must be a tuple.")
+        previous_id = 0
+        for vulnerability_id in self.vulnerability_ids:
+            if type(vulnerability_id) is not int:
+                raise TypeError("vulnerability_ids must contain integers.")
+            if vulnerability_id < 1:
+                raise ValueError("vulnerability_ids must be positive.")
+            if vulnerability_id <= previous_id:
+                raise ValueError(
+                    "vulnerability_ids must be unique and strictly increasing."
+                )
+            previous_id = vulnerability_id

@@ -34,6 +34,7 @@ def test_source_registry_migration_preserves_inventory_and_seeds_sources(
             ("cisa_kev", 0, "never_run"),
             ("nginx_security", 0, "never_run"),
             ("nvd", 0, "never_run"),
+            ("ubuntu_oval_cve_resolute", 0, "never_run"),
         ]
     finally:
         engine.dispose()
@@ -99,4 +100,63 @@ def test_re_registering_sources_preserves_operator_and_sync_state(inventory_engi
         ).scalar_one()
 
     assert persisted == (1, "failed", "cursor-v1", 2)
-    assert source_count == state_count == 3
+    assert source_count == state_count == 4
+
+
+def test_re_registering_ubuntu_oval_source_preserves_operator_and_sync_state(
+    inventory_engine,
+):
+    migration_path = (
+        Path(__file__).parents[2]
+        / "src"
+        / "security_agent"
+        / "migrations"
+        / "versions"
+        / "0015_ubuntu_oval_source.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "ubuntu_oval_source_migration", migration_path
+    )
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    with inventory_engine.begin() as connection:
+        source_id = connection.execute(
+            text("SELECT id FROM source WHERE code = 'ubuntu_oval_cve_resolute'")
+        ).scalar_one()
+        connection.execute(
+            text("UPDATE source SET enabled = 1 WHERE id = :source_id"),
+            {"source_id": source_id},
+        )
+        connection.execute(
+            text(
+                "UPDATE source_sync_state SET status = 'succeeded', "
+                "last_success_at = '2026-01-09T00:00:00Z', cursor = 'cursor-v1' "
+                "WHERE source_id = :source_id"
+            ),
+            {"source_id": source_id},
+        )
+        migration._register_ubuntu_oval_source(connection, "2026-01-01T00:00:00Z")
+        persisted = connection.execute(
+            text(
+                "SELECT source.enabled, source.source_type, source.provider, "
+                "source_sync_state.status, source_sync_state.last_success_at, "
+                "source_sync_state.cursor FROM source "
+                "JOIN source_sync_state ON source_sync_state.source_id = source.id "
+                "WHERE source.code = 'ubuntu_oval_cve_resolute'"
+            )
+        ).one()
+        source_count = connection.execute(text("SELECT count(*) FROM source")).scalar_one()
+        state_count = connection.execute(
+            text("SELECT count(*) FROM source_sync_state")
+        ).scalar_one()
+
+    assert persisted == (
+        1,
+        "vendor_advisory",
+        "Canonical",
+        "succeeded",
+        "2026-01-09T00:00:00Z",
+        "cursor-v1",
+    )
+    assert source_count == state_count == 4

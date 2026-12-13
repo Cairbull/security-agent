@@ -26,6 +26,7 @@ class SchedulePolicy:
     reconciliation_interval: int = 259200
     cisa_kev_full_snapshot_interval_seconds: int = 86400
     nginx_security_full_snapshot_interval_seconds: int = 86400
+    ubuntu_oval_full_snapshot_interval_seconds: int = 86400
 
     def __post_init__(self) -> None:
         _require_positive_int(self.incremental_interval, "incremental_interval")
@@ -39,6 +40,10 @@ class SchedulePolicy:
         _require_positive_int(
             self.nginx_security_full_snapshot_interval_seconds,
             "nginx_security_full_snapshot_interval_seconds",
+        )
+        _require_positive_int(
+            self.ubuntu_oval_full_snapshot_interval_seconds,
+            "ubuntu_oval_full_snapshot_interval_seconds",
         )
 
 

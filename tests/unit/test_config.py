@@ -12,6 +12,7 @@ def test_settings_use_safe_defaults():
     assert settings.sync_policy.schedule.reconciliation_interval == 259200
     assert settings.sync_policy.schedule.cisa_kev_full_snapshot_interval_seconds == 86400
     assert settings.sync_policy.schedule.nginx_security_full_snapshot_interval_seconds == 86400
+    assert settings.sync_policy.schedule.ubuntu_oval_full_snapshot_interval_seconds == 86400
     assert settings.sync_policy.window.initial_overlap_days == 7
     assert settings.sync_policy.window.max_window_days == 120
     assert settings.sync_policy.window.incremental_overlap_days == 7
@@ -70,6 +71,7 @@ def test_settings_parse_sync_policy_environment_values():
             "SECURITY_AGENT_SYNC_RECONCILIATION_INTERVAL_SECONDS": "172800",
             "SECURITY_AGENT_CISA_KEV_SYNC_INTERVAL_SECONDS": "43200",
             "SECURITY_AGENT_NGINX_SECURITY_SYNC_INTERVAL_SECONDS": "21600",
+            "SECURITY_AGENT_UBUNTU_OVAL_SYNC_INTERVAL_SECONDS": "10800",
             "SECURITY_AGENT_SYNC_INITIAL_OVERLAP_DAYS": "5",
             "SECURITY_AGENT_SYNC_MAX_WINDOW_DAYS": "90",
             "SECURITY_AGENT_SYNC_INCREMENTAL_OVERLAP_DAYS": "4",
@@ -92,6 +94,7 @@ def test_settings_parse_sync_policy_environment_values():
     assert policy.schedule.reconciliation_interval == 172800
     assert policy.schedule.cisa_kev_full_snapshot_interval_seconds == 43200
     assert policy.schedule.nginx_security_full_snapshot_interval_seconds == 21600
+    assert policy.schedule.ubuntu_oval_full_snapshot_interval_seconds == 10800
     assert policy.window.initial_overlap_days == 5
     assert policy.window.max_window_days == 90
     assert policy.window.incremental_overlap_days == 4

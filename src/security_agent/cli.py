@@ -15,9 +15,11 @@ from security_agent.application import (
     NginxSecuritySyncResult,
     NvdSourceNotRegisteredError,
     NvdSyncResult,
+    UbuntuAssessmentError,
     run_cisa_kev_sync,
     run_nginx_security_sync,
     run_nvd_sync,
+    run_ubuntu_assessment,
 )
 from security_agent.config import ConfigurationError, Settings
 from security_agent.logging_config import configure_logging
@@ -160,6 +162,27 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     source_history.add_argument("source_code", nargs="?")
     source_history.add_argument("--limit", type=int, default=20)
+
+    assess_parser = commands.add_parser(
+        "assess",
+        help="Assess one vulnerability against the Inventory in the Ubuntu scope.",
+    )
+    assess_target = assess_parser.add_mutually_exclusive_group(required=True)
+    assess_target.add_argument(
+        "--vulnerability-id",
+        type=_positive_integer,
+        help="Assess this Vulnerability id.",
+    )
+    assess_target.add_argument(
+        "--cve-id",
+        help="Assess the Vulnerability correlated to this CVE id.",
+    )
+    assess_parser.add_argument(
+        "--inventory-snapshot-id",
+        type=_positive_integer,
+        default=None,
+        help="Use this sealed Inventory Snapshot (default: the latest sealed one).",
+    )
 
     db_parser = commands.add_parser("db", help="Manage the local Inventory database.")
     db_commands = db_parser.add_subparsers(dest="db_command", required=True)
@@ -1232,6 +1255,71 @@ def _run_notify_command(args: argparse.Namespace) -> int:
         engine.dispose()
 
 
+def _run_assess_command(args: argparse.Namespace) -> int:
+    try:
+        settings = Settings.from_env()
+        configure_logging(settings.log_level)
+        result = run_ubuntu_assessment(
+            settings,
+            vulnerability_id=args.vulnerability_id,
+            cve_id=args.cve_id,
+            inventory_snapshot_id=args.inventory_snapshot_id,
+        )
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+    except FileNotFoundError:
+        print(
+            "Configured database file was not found. Initialize it with the explicit db upgrade command.",
+            file=sys.stderr,
+        )
+        return 2
+    except UbuntuAssessmentError as error:
+        print("Ubuntu assessment cannot run: {}".format(error), file=sys.stderr)
+        return 1
+    except ValueError as error:
+        print("Invalid assessment target: {}".format(error), file=sys.stderr)
+        return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "Ubuntu assessment database operation failed. Check the database and applied migrations.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
+
+    if result.skipped:
+        print("Ubuntu assessment skipped.")
+        print("Reason: {}".format(result.skip_reason))
+        print("Vulnerability ID: {}".format(result.vulnerability_id))
+        if result.cve_id:
+            print("CVE: {}".format(result.cve_id))
+        print("Inventory Snapshot ID: {}".format(result.inventory_snapshot_id))
+        return 0
+
+    print("Ubuntu assessment completed.")
+    print("Vulnerability ID: {}".format(result.vulnerability_id))
+    if result.cve_id:
+        print("CVE: {}".format(result.cve_id))
+    print("Inventory Snapshot ID: {}".format(result.inventory_snapshot_id))
+    print("Status: {}".format(result.status))
+    print("Reason: {}".format(result.reason_code))
+    print("Assessment ID: {}".format(result.assessment_id))
+    print("Persisted: {}".format("yes" if result.persisted else "no"))
+    if result.guard_applied:
+        print(
+            "Negative-verdict guard applied: {} product-scoped exclusion(s).".format(
+                result.excluded_claims
+            )
+        )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1276,6 +1364,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             until_complete=args.until_complete,
             max_runs=args.max_runs,
         )
+
+    if args.command == "assess":
+        return _run_assess_command(args)
 
     if args.command == "db" and args.db_command == "upgrade":
         return _run_database_upgrade(args.database, args.yes)

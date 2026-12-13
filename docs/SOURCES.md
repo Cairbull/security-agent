@@ -6,7 +6,7 @@ Canonical for Source Registry, collectors, record storage and provenance. NVD se
 
 Stores source metadata and sync state; no network, parsing, vulnerability creation or Inventory changes.
 
-- Migration `0002_source_registry` registers `nvd`, `cisa_kev`, `nginx_security` with `enabled=false` and `SourceSyncState` = `never_run`. Re-registering by code never resets settings/state.
+- Migration `0002_source_registry` registers `nvd`, `cisa_kev`, `nginx_security` with `enabled=false` and `SourceSyncState` = `never_run`; migration `0015_ubuntu_oval_source` idempotently adds `ubuntu_oval_cve_resolute` the same way. Re-registering by code never resets settings/state.
 - `reference_url` — official reference page, not an API endpoint.
 - `source_type` — semantic role: `vulnerability_database`, `exploitation_catalog`, `vendor_advisory`. Transport belongs to collectors.
 - Only a controlled `error_code` is stored, never free-form error text.
@@ -57,9 +57,35 @@ XML `xml/en/security_advisories.xml` from the [official site repo](https://githu
 - `full_snapshot`; interval `SECURITY_AGENT_NGINX_SECURITY_SYNC_INTERVAL_SECONDS` (default 86400). Changed content → new revision; disappearance neither deletes nor revokes.
 - Role: upstream statements; don't determine distro package state (backports need a separate source).
 
+## Ubuntu OVAL CVE Feed (Canonical) — `UbuntuOvalCollector`
+
+[com.ubuntu.resolute.cve.oval.xml.bz2](https://security-metadata.canonical.com/oval/com.ubuntu.resolute.cve.oval.xml.bz2) — Canonical OVAL metadata for Ubuntu 26.04 LTS (resolute). ID: full OVAL definition ID (`oval:com.ubuntu.resolute:def:<digits>`); `source_code = "ubuntu_oval_cve_resolute"` — release-scoped, because one Source Registry code maps to one release feed file and a future release gets its own code. Registered (disabled by default) via migration `0015_ubuntu_oval_source`, `source_type=vendor_advisory`, provider `Canonical`.
+
+- Stdlib-only streaming (`bz2` + `xml.etree.ElementTree.XMLPullParser`); the full XML is never held in memory. Caps: 32 MiB compressed, 256 MiB decompressed (module constants). Truncated/corrupt bzip2 or malformed XML → `CollectorParsingError`; HTTP 429 → rate limit, 500/502/503/504 → network error, other non-2xx → response error; timeouts → timeout error. Context must be `full_snapshot`, checked before cursor decode.
+- Fail-closed envelope: exactly one of each of the six root sections; exactly one `class="inventory"` definition (located by class attribute, its subtree skipped); only `class="vulnerability"` definitions emit. Any other class, unknown/duplicate ids, dangling references, unsupported criterion/test/object/state/variable structure, missing required metadata/advisory children, or zero emittable package records fail the run — no partial snapshots.
+- Kernel exclusion per criterion: `uname_test`/`variable_test` → kernel; `variable_test` whose comment lacks "kernel" (case-insensitive) → error (ambiguous); `dpkginfo_test` → package (kept); any other test kind referenced by a vulnerability criterion → error. Pure-kernel definitions are skipped; mixed definitions emit only their package criteria. Verified against the real feed: 14,956 emitted of 24,205 vulnerability definitions (14,950 dpkg-only + 6 mixed; 9,249 kernel-only excluded).
+- Deterministic pages of 1,000 records ordered by numeric definition-id suffix; cursor is a versioned JSON watermark `{"lastSuffix":<int>,"version":1}` with strict decode (exact keys, int types, duplicate-key rejection, `lastSuffix >= 1`). Real-feed suffixes are huge, so any small watermark safely replays from the start.
+- Payload: `definition_id`, `version`, `title`, `platform`, `references`, `description` (raw; may be empty), `advisory` (`from`, `severity`, `rights`, `public_date`, `bug` list, `cve`), `packages` (`name`, `fixed_version`, `operation`, `comment`). Advisory `cve` stores only raw `href`/`priority`/`public` strings; `usns`/`cvss_*` attributes and the CVE identifier text are ignored. `source_published_at` = advisory `public_date`; `source_updated_at` = `NULL`. No volatile fields: generator timestamp, fetch time, ETag/Last-Modified never reach payloads or cursors; unchanged runs produce identical digests.
+- Package expansion: test → object (`var_ref` name variables only; literal names fail) → constant-variable values; optional state EVR literal only (`debian_evr_string`, `less than`; `var_ref` fails). Definitions repeating a shared `test_ref` dedup expanded packages by `(name, fixed_version, operation)`, first occurrence winning (its comment kept). State-less tests emit null `fixed_version`/`operation`.
+- Single-slot session cache keyed by `SyncContext.session_id`: same session serves pages without refetching; a new session re-downloads. Previous sessions are evicted, never served stale.
+- Measured profile (real feed, local machine): first fetch ≈3 s wall; transient peak RSS ≈477 MB while finalizing (streaming parser buffers ≈215 MB plus the ≈110 MB record set alive together); steady-state live heap ≈110–150 MB. Bounded by the size caps. Documented fallback if this proves excessive: two-pass parsing over buffered compressed bytes (roughly halves peak, doubles parse time).
+- Role: raw package-level statements only. Registered in the Source Registry and wired into the Sync Engine full-snapshot lifecycle (scheduler, lease/session, extractor dispatch, correlation via the `source="CVE"` reference). Interval: `SECURITY_AGENT_UBUNTU_OVAL_SYNC_INTERVAL_SECONDS` (default 86400, like KEV/NGINX). Not yet exposed as a `security-agent sync` CLI subcommand; run via `application.run_ubuntu_oval_sync` until that follow-up.
+
+### Ubuntu OVAL claim extraction — `UbuntuOvalAffectedProductExtractor`
+
+`vulnerability/ubuntu_oval_affected_products.py` converts saved collector payloads into `AffectedProductClaimDraft`s; wired into the Sync Engine extraction flow as extractor code `ubuntu-oval-affected-products` v1 for `ubuntu_oval_cve_resolute`.
+
+- One claim per binary-package entry, `source_locator=/packages/<index>`; the whole binary package list survives as these claims, linked back to the payload position.
+- Fixed criteria: the resolved `dpkginfo_state/evr` value becomes an **exclusive upper bound** — `upper_version` verbatim (epochs included, never rewritten or validated here; invalid dpkg versions degrade safely downstream through the comparator) with `upper_inclusive=False`. State-less entries become claims with **no version assertion**, which build UNSPECIFIED scopes and evaluate UNKNOWN before any comparison.
+- CVE id taken from the single `source="CVE"` reference (`ref_id` verbatim); zero/multiple CVE references are diagnosed, never guessed, and stay losslessly in `other_references`. USN references, other references, release `platform`, OVAL definition id/version, package index/name, parsed source package and the raw criterion comment ride along in the frozen `configuration_context`.
+- Source package parses only from the exact Canonical comment template `"<name> source package in ..."` (whitespace-tolerant); a mismatch is diagnosed, and a fixed version is **never** inferred from comment text. Kernel criteria never reach the extractor (collector-excluded) and no NOT_AFFECTED claims exist.
+- Every draft: `vendor="Canonical"`, `product`=binary package name, `vulnerable=True` (a listed package of a vulnerability definition is an explicit affected-package statement), `ecosystem="ubuntu:26.04"`, `version_scheme="dpkg"`, `parser_status=parsed`. Malformed payloads fail closed with coded diagnostics/errors, mirroring the NGINX/KEV extractors.
+- Verified against the real feed offline: 14,956 records → 172,960 claims (39,518 fixed / 133,442 unfixed), zero diagnostics, 100% CVE and source-package coverage.
+- Extraction is attached to the single CVE identifier resolved from the record's references (record identity stays the OVAL definition ID; non-singular resolution remains correlation evidence only, like NGINX). The former follow-up tasks now live outside this module: the dpkg RANGE interpretation rule, product alias rules and comparator registration are in `assessment/production_policy.py`, and Claims selection wiring (ecosystem and product-name filters) runs through `application.run_ubuntu_assessment` (`assess` CLI). See PROJECT_STATUS.md and ARCHITECTURE.md.
+
 ## Vulnerability Intelligence
 
-All three sources are correlated to `Vulnerability` with revision provenance; for confirmed records Sync Engine runs the source extractor and shared Affected Product persistence. Claims hold only source data: NGINX assertions aren't parsed as ranges, missing versions aren't inferred. Not an assessment.
+All four sources are correlated to `Vulnerability` with revision provenance; for confirmed records Sync Engine runs the source extractor and shared Affected Product persistence. Claims hold only source data: NGINX assertions aren't parsed as ranges, missing versions aren't inferred. Not an assessment.
 
 ## Candidates (unresearched)
 
@@ -67,7 +93,7 @@ Format, stable ID, updates, rate limits, history unconfirmed — Phase 0.
 
 | Source | Role | Decision |
 |---|---|---|
-| Selected Linux distro advisories | Package versions, backports; package advisory ID | MVP candidate; distro and source open |
+| Selected Linux distro advisories | Package versions, backports; package advisory ID | Ubuntu 26.04 (resolute) selected and registered (`ubuntu_oval_cve_resolute`); other distros/sources still open |
 | Joomla Security Centre | Vendor affected versions | Depends on inventory scope + research |
 | PHP security announcements | PHP data; package version may differ | Same |
 | MySQL (Oracle) advisories | Vendor data | Same |
