@@ -138,6 +138,10 @@ class InventoryComponent(Base):
 
     distribution_name: Mapped[str | None] = mapped_column(String(128))
     distribution_version: Mapped[str | None] = mapped_column(String(128))
+    # Optional OS-only distribution codename (e.g. "resolute" for Ubuntu
+    # 26.04). NULL for nginx rows and for OS entries recorded without one;
+    # OS-only usage is enforced by the store builders, not by a CHECK.
+    distribution_codename: Mapped[str | None] = mapped_column(String(128))
 
     package_name: Mapped[str | None] = mapped_column(String(256))
     package_id: Mapped[str | None] = mapped_column(String(256))

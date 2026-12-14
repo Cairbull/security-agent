@@ -157,6 +157,7 @@ def test_failed_component_insert_rolls_back_partial_snapshot(
             "presence_state": "present",
             "distribution_name": "test-linux",
             "distribution_version": "release-a",
+            "distribution_codename": None,
             "package_name": None,
             "package_id": None,
             "package_version": None,
@@ -632,3 +633,235 @@ def test_database_rejects_present_os_without_required_values(inventory_engine):
                     source_type="manual_cli",
                 )
             )
+
+
+# ---------------------------------------------------------------------------
+# Distribution codename (migration 0016): optional, OS-only, copy-forward safe
+# ---------------------------------------------------------------------------
+
+
+def _latest_os_component(engine):
+    current = get_current_inventory(engine)
+    return next(
+        item
+        for item in current["components"]
+        if item["component_type"] == "operating_system"
+    )
+
+
+def test_os_codename_is_optional_and_preserved_by_readers(inventory_engine):
+    set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="Ubuntu",
+        distribution_version="26.04",
+        distribution_codename="resolute",
+    )
+    set_nginx(inventory_engine, presence="unknown")
+
+    os_component = _latest_os_component(inventory_engine)
+    assert os_component["distribution_codename"] == "resolute"
+
+    history = get_inventory_history(inventory_engine)
+    history_os = next(
+        item
+        for item in history[0]["components"]
+        if item["component_type"] == "operating_system"
+    )
+    assert history_os["distribution_codename"] == "resolute"
+
+    with inventory_engine.connect() as connection:
+        snapshot_id = connection.execute(
+            select(InventorySnapshot.id)
+            .order_by(InventorySnapshot.revision.desc())
+            .limit(1)
+        ).scalar_one()
+    loaded = get_sealed_inventory_snapshot(inventory_engine, snapshot_id)
+    loaded_os = next(
+        item
+        for item in loaded["components"]
+        if item["component_type"] == "operating_system"
+    )
+    assert loaded_os["distribution_codename"] == "resolute"
+
+
+def test_os_without_codename_stores_null(inventory_engine):
+    set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="test-linux",
+        distribution_version="release-x",
+    )
+
+    current = get_current_inventory(inventory_engine)
+
+    assert all(
+        item["distribution_codename"] is None for item in current["components"]
+    )
+
+
+def test_identical_codename_does_not_create_new_snapshot(inventory_engine):
+    arguments = {
+        "presence": "present",
+        "distribution_name": "Ubuntu",
+        "distribution_version": "26.04",
+        "distribution_codename": "resolute",
+    }
+
+    first_revision = set_os(inventory_engine, **arguments)
+    repeated_revision = set_os(inventory_engine, **arguments)
+
+    assert first_revision == repeated_revision == 1
+    assert len(get_inventory_history(inventory_engine)) == 1
+
+
+def test_codename_change_creates_new_revision_and_history_keeps_old_value(
+    inventory_engine,
+):
+    base = {
+        "presence": "present",
+        "distribution_name": "Ubuntu",
+        "distribution_version": "26.04",
+    }
+    set_os(inventory_engine, distribution_codename="resolute", **base)
+    second_revision = set_os(
+        inventory_engine, distribution_codename="next-release", **base
+    )
+
+    assert second_revision == 2
+    history = get_inventory_history(inventory_engine)
+    assert [snapshot["revision"] for snapshot in history] == [2, 1]
+    codenames = [
+        next(
+            item
+            for item in snapshot["components"]
+            if item["component_type"] == "operating_system"
+        )["distribution_codename"]
+        for snapshot in history
+    ]
+    assert codenames == ["next-release", "resolute"]
+
+
+def test_codename_copies_forward_with_unrelated_updates(inventory_engine):
+    set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="Ubuntu",
+        distribution_version="26.04",
+        distribution_codename="resolute",
+    )
+    second_revision = set_nginx(
+        inventory_engine,
+        presence="present",
+        package_name="nginx",
+        package_version="1.2.3-test1",
+        installation_source="apt",
+    )
+
+    assert second_revision == 2
+    current = get_current_inventory(inventory_engine)
+    assert current["revision"] == 2
+    assert _latest_os_component(inventory_engine)["distribution_codename"] == (
+        "resolute"
+    )
+
+
+def test_unknown_os_presence_rejects_codename(inventory_engine):
+    with pytest.raises(InventoryValidationError):
+        set_os(
+            inventory_engine,
+            presence="unknown",
+            distribution_codename="resolute",
+        )
+
+    assert get_inventory_history(inventory_engine) == []
+
+
+def test_blank_codename_is_rejected(inventory_engine):
+    with pytest.raises(InventoryValidationError):
+        set_os(
+            inventory_engine,
+            presence="present",
+            distribution_name="Ubuntu",
+            distribution_version="26.04",
+            distribution_codename="   ",
+        )
+
+    assert get_inventory_history(inventory_engine) == []
+
+
+def test_nginx_entries_never_carry_a_codename(inventory_engine):
+    with pytest.raises(TypeError):
+        set_nginx(inventory_engine, presence="unknown", distribution_codename="x")
+
+    set_nginx(
+        inventory_engine,
+        presence="present",
+        package_name="nginx",
+        package_version="1.2.3-test1",
+        installation_source="apt",
+    )
+
+    current = get_current_inventory(inventory_engine)
+    nginx = next(
+        item
+        for item in current["components"]
+        if item["component_type"] == "nginx"
+    )
+    assert nginx["distribution_codename"] is None
+
+
+def test_source_type_defaults_to_manual_cli_for_existing_callers(inventory_engine):
+    set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="Ubuntu",
+        distribution_version="24.04",
+    )
+    set_nginx(inventory_engine, presence="unknown")
+
+    current = get_current_inventory(inventory_engine)
+
+    assert {
+        component["source_type"] for component in current["components"]
+    } == {"manual_cli"}
+
+
+def test_custom_source_type_is_recorded_and_read_back(inventory_engine):
+    revision = set_os(
+        inventory_engine,
+        presence="present",
+        distribution_name="ubuntu",
+        distribution_version="26.04",
+        distribution_codename="resolute",
+        source_reference="discovery:v1:os_release",
+        source_type="discovery",
+    )
+    set_nginx(
+        inventory_engine,
+        presence="present",
+        package_name="nginx",
+        package_version="1.24.0-2ubuntu7",
+        installation_source="dpkg",
+        source_type="discovery",
+    )
+
+    assert revision == 1
+    current = get_current_inventory(inventory_engine)
+    assert {
+        component["source_type"] for component in current["components"]
+    } == {"discovery"}
+    os_component = next(
+        component
+        for component in current["components"]
+        if component["component_type"] == "operating_system"
+    )
+    assert os_component["source_reference"] == "discovery:v1:os_release"
+
+
+def test_blank_source_type_is_rejected(inventory_engine):
+    with pytest.raises(InventoryValidationError, match="source_type"):
+        set_os(inventory_engine, presence="unknown", source_type="   ")
+
+    with pytest.raises(InventoryValidationError, match="source_type"):
+        set_nginx(inventory_engine, presence="unknown", source_type="")

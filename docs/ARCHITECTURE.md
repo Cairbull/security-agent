@@ -27,8 +27,8 @@ Concepts may share tables/relations if auditability and integrity hold.
 - `Vulnerability` — CVE preferred as stable ID; advisories without CVE allowed.
 - `AffectedProductClaim` — source statement on product, platform/distro, affected/fixed versions, referencing source and revision.
 - `Asset` — authorized VPS.
-- `InventorySnapshot` — manual snapshot: time, input method, completeness; OS and Nginx required.
-- `Component` — OS, package or app in a snapshot. Package: name/ID, distro and version, installed package version, upstream version if known. Nginx values are never collapsed into one number.
+- `InventorySnapshot` — snapshot: time, input method, completeness; OS and Nginx required. Component provenance is `source_type` `manual_cli` (CLI) or `discovery` (automated discovery, described below).
+- `Component` — OS, package or app in a snapshot. Package: name/ID, distro and version, installed package version, upstream version if known. OS components may carry an optional distribution codename (e.g. `resolute` for Ubuntu 26.04, migration `0016`); it is provenance only — nginx rows never carry one (enforced by the store builders, not by a rebuilt CHECK), and Assessment never reads it. Nginx values are never collapsed into one number.
 - `Assessment` — Vulnerability × Component, status, computed time.
 - `Evidence` — claims and inventory used, rule/comparison, explanation; conflicts retained.
 - `CollectionRun` — source cycle result: completeness, checkpoint, time, classified error.
@@ -143,6 +143,16 @@ Not implemented at the storage layer: significance rules for global events and p
 `AssessmentNotificationIntegration.persist` accepts a caller-owned physical SQLite `Connection`, an `AssessmentDraft`, an explicit channel and optional CVE ID, source and Inventory Snapshot time. It persists the Assessment with `AssessmentPersistenceService`, uses the returned input fingerprint to call `generate_notification_event`, serializes a generated event with payload schema v1 and appends it with `OutboxStore.append` on the same Connection.
 
 The service does not open, commit or roll back transactions; failures are propagated for the caller to roll back the outer transaction. `affected` and `needs_review` create an Outbox record; `not_affected` and `unknown` persist only the Assessment. Optional values are passed through unchanged and missing values remain missing. The integration does not query the database to infer optional values, change the event key, or act as a runtime Orchestrator; it is called by the application layer (the `assess` CLI runner and the post-sync phase described above), never by the Sync Engine itself.
+
+### Automated inventory discovery (implemented)
+
+`inventory/discovery/service.py` (`DiscoveryService`) is the only automated Inventory writer. It is reachable exclusively through the explicit `inventory discover` CLI command — never at startup, during sync, or from Assessment/post-sync workflows. Execution is phased: all required probes run first (`SubprocessCommandRunner` fixed allowlisted argv; no database access and no open transaction), every `CommandResult` is then verified (`SUCCESS` and untruncated stdout) and parsed, the latest sealed snapshot is inspected via `get_current_inventory`, and only then are writes made through the existing `set_os`/`set_nginx` short transactions — no outer transaction and no batch API.
+
+The `INSTALLED_PACKAGES` probe is scoped to the exact `nginx` package (`dpkg-query -W -f=${Package}\t${Status}\t${Version}\n nginx`, Stage 6.6.3): it returns the `nginx` database entry in any dpkg state instead of the full package listing (the verified VPS listing was 76 KB, above the 64 KiB capture cap). A package never present in the dpkg database makes dpkg-query exit non-zero with no record; that result is a probe failure, so nginx is recorded `unknown`, never `absent` — absence requires an explicit `deinstall`/`purge`/`remove` record, and `unknown ok not-installed` remains UNKNOWN.
+
+Outcome statuses: `APPLIED` (all required facts obtained and written), `NO_CHANGE` (no effective values changed; effective-value comparison excludes provenance, so equal manual values keep their original `source_type` and create no revision), `PARTIAL` (initial Inventory incomplete or absent and at least one component's facts were unavailable; the component is recorded `unknown`), `FAILED` (existing complete Inventory plus a probe failure blocks all writes with both components `blocked`, or a persistence operation failed). UNKNOWN evidence is never mapped to Inventory `absent`. Components whose `source_type` is not `discovery` are protected manual/external data unless `--allow-manual-overwrite` is given. Discovery writes record `source_type="discovery"` with `source_reference="discovery:v1:os_release"` or `"discovery:v1:installed_packages"`, and nginx `installation_source="dpkg"`.
+
+Limitation: Store writes are per-component, so a two-component update creates two consecutive sealed revisions; if the second write fails, the first committed write remains and the outcome reports `FAILED` with the actual latest revision. Multi-component persistence is never atomic. A pre-existing unsealed draft fails the run with `inventory_draft_exists` and leaves no partial data.
 
 ### Telegram delivery (implemented)
 

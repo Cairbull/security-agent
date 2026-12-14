@@ -44,6 +44,7 @@ _COMPONENT_FIELDS = (
     "presence_state",
     "distribution_name",
     "distribution_version",
+    "distribution_codename",
     "package_name",
     "package_id",
     "package_version",
@@ -71,20 +72,32 @@ def _os_component(
     distribution_name: Optional[str],
     distribution_version: Optional[str],
     source_reference: Optional[str],
+    distribution_codename: Optional[str] = None,
+    source_type: str = "manual_cli",
 ) -> Dict[str, Any]:
     source_reference = _reference(source_reference)
+    source_type = _required_text(source_type, "source_type")
     if presence == "present":
         distribution_name = _required_text(distribution_name, "distribution_name")
         distribution_version = _required_text(
             distribution_version, "distribution_version"
         )
+        if distribution_codename is not None:
+            distribution_codename = _required_text(
+                distribution_codename, "distribution_codename"
+            )
     elif presence == "unknown":
-        if distribution_name is not None or distribution_version is not None:
+        if (
+            distribution_name is not None
+            or distribution_version is not None
+            or distribution_codename is not None
+        ):
             raise InventoryValidationError(
                 "OS fields must be omitted when presence is unknown."
             )
         distribution_name = None
         distribution_version = None
+        distribution_codename = None
     else:
         raise InventoryValidationError("OS presence must be present or unknown.")
 
@@ -93,12 +106,13 @@ def _os_component(
         "presence_state": presence,
         "distribution_name": distribution_name,
         "distribution_version": distribution_version,
+        "distribution_codename": distribution_codename,
         "package_name": None,
         "package_id": None,
         "package_version": None,
         "installation_source": None,
         "upstream_version": None,
-        "source_type": "manual_cli",
+        "source_type": source_type,
         "source_reference": source_reference,
     }
 
@@ -111,8 +125,10 @@ def _nginx_component(
     installation_source: Optional[str],
     upstream_version: Optional[str],
     source_reference: Optional[str],
+    source_type: str = "manual_cli",
 ) -> Dict[str, Any]:
     source_reference = _reference(source_reference)
+    source_type = _required_text(source_type, "source_type")
     if presence == "present":
         package_name = _required_text(package_name, "package_name")
         package_version = _required_text(package_version, "package_version")
@@ -149,12 +165,14 @@ def _nginx_component(
         "presence_state": presence,
         "distribution_name": None,
         "distribution_version": None,
+        # Distribution codenames are OS-only; nginx rows never carry one.
+        "distribution_codename": None,
         "package_name": package_name,
         "package_id": package_id,
         "package_version": package_version,
         "installation_source": installation_source,
         "upstream_version": upstream_version,
-        "source_type": "manual_cli",
+        "source_type": source_type,
         "source_reference": source_reference,
     }
 
@@ -165,9 +183,16 @@ def set_os(
     distribution_name: Optional[str] = None,
     distribution_version: Optional[str] = None,
     source_reference: Optional[str] = None,
+    distribution_codename: Optional[str] = None,
+    source_type: str = "manual_cli",
 ) -> int:
     component = _os_component(
-        presence, distribution_name, distribution_version, source_reference
+        presence,
+        distribution_name,
+        distribution_version,
+        source_reference,
+        distribution_codename=distribution_codename,
+        source_type=source_type,
     )
     return _write_component(engine, component)
 
@@ -181,6 +206,7 @@ def set_nginx(
     installation_source: Optional[str] = None,
     upstream_version: Optional[str] = None,
     source_reference: Optional[str] = None,
+    source_type: str = "manual_cli",
 ) -> int:
     component = _nginx_component(
         presence,
@@ -190,6 +216,7 @@ def set_nginx(
         installation_source,
         upstream_version,
         source_reference,
+        source_type=source_type,
     )
     return _write_component(engine, component)
 

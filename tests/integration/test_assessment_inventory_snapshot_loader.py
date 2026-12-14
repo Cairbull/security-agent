@@ -255,3 +255,61 @@ def test_saved_version_without_explicit_scheme_mapping_is_rejected(
                 InventorySnapshotLoader(
                     version_schemes=configured_schemes
                 ).load(connection, inventory_snapshot_id=snapshot_id)
+
+
+def test_codename_column_does_not_leak_into_assessment_component_data(
+    inventory_engine,
+):
+    # A snapshot whose OS component carries a distribution codename must load
+    # into the same Assessment component data as one without it: the codename
+    # is Inventory provenance, never an Assessment input or version field.
+    plain_components = _present_components()
+    codename_components = tuple(
+        dict(component, distribution_codename="resolute")
+        if component["component_type"] == "operating_system"
+        else component
+        for component in plain_components
+    )
+    with inventory_engine.begin() as connection:
+        plain_id, plain_ids = _create_snapshot(
+            connection, revision=720, components=plain_components
+        )
+        codename_id, codename_ids = _create_snapshot(
+            connection, revision=721, components=codename_components
+        )
+
+    loader = InventorySnapshotLoader(version_schemes=VERSION_SCHEMES)
+    with inventory_engine.connect() as connection:
+        with assessment_read_transaction(connection):
+            plain = _component_map(loader.load(connection, inventory_snapshot_id=plain_id))
+            codename = _component_map(
+                loader.load(connection, inventory_snapshot_id=codename_id)
+            )
+
+    plain_os = plain["operating_system"]
+    codename_os = codename["operating_system"]
+    assert codename_os.ref.component_id == codename_ids["operating_system"]
+    assert codename_os.ref.inventory_snapshot_id == codename_id
+    assert codename_os.presence is plain_os.presence
+    assert (
+        codename_os.identity.distribution_name
+        == plain_os.identity.distribution_name
+    )
+    assert (
+        codename_os.distribution_version.value
+        == plain_os.distribution_version.value
+    )
+    assert (
+        codename_os.distribution_version.scheme
+        == plain_os.distribution_version.scheme
+    )
+
+    plain_nginx = plain["nginx"]
+    codename_nginx = codename["nginx"]
+    assert (
+        codename_nginx.package_version.value == plain_nginx.package_version.value
+    )
+    assert (
+        codename_nginx.upstream_version.value
+        == plain_nginx.upstream_version.value
+    )

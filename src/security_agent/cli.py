@@ -140,6 +140,16 @@ def _build_parser() -> argparse.ArgumentParser:
     set_nginx_parser.add_argument("--upstream-version")
     set_nginx_parser.add_argument("--source-reference")
 
+    discover_parser = inventory_commands.add_parser(
+        "discover",
+        help="Run read-only discovery probes and record Inventory facts.",
+    )
+    discover_parser.add_argument(
+        "--allow-manual-overwrite",
+        action="store_true",
+        help="Overwrite manually recorded values with discovered values.",
+    )
+
     inventory_commands.add_parser("show", help="Show the current Inventory snapshot.")
     inventory_commands.add_parser("history", help="Show Inventory snapshot history.")
 
@@ -298,6 +308,45 @@ def _render_component(component: dict) -> list[str]:
     return lines
 
 
+def _create_discovery_command_runner():
+    """Create the discovery command runner used by ``inventory discover``.
+
+    Tests replace this factory with a fake runner; production uses the
+    fixed, allowlisted ``SubprocessCommandRunner``.
+    """
+    from security_agent.inventory.discovery.runner import SubprocessCommandRunner
+
+    return SubprocessCommandRunner()
+
+
+def _render_discovery_outcome(outcome) -> None:
+    print("Discovery status: {}".format(outcome.status.value))
+    if outcome.snapshot_created:
+        print("Inventory snapshot revision {} saved.".format(outcome.revision))
+    else:
+        print("No Inventory snapshot was created.")
+    if outcome.failures:
+        print("Probe failures:")
+        for failure in outcome.failures:
+            print(
+                "  {}: {}".format(failure.command.value, failure.code.value)
+            )
+    print("Component dispositions:")
+    for component in outcome.components:
+        if component.reason:
+            print(
+                "  {} ({}): {}".format(
+                    component.component_type,
+                    component.reason,
+                    component.disposition.value,
+                )
+            )
+        else:
+            print(
+                "  {}: {}".format(component.component_type, component.disposition.value)
+            )
+
+
 def _render_components(components: list[dict]) -> None:
     recorded_types = {component["component_type"] for component in components}
     for component in components:
@@ -371,6 +420,25 @@ def _run_inventory_command(args: argparse.Namespace) -> int:
                         )
                     )
                     _render_components(snapshot["components"])
+            elif args.inventory_command == "discover":
+                from security_agent.inventory.discovery.service import (
+                    DiscoveryService,
+                    DiscoveryStatus,
+                )
+
+                service = DiscoveryService(
+                    _create_discovery_command_runner(),
+                    engine,
+                    allow_manual_overwrite=args.allow_manual_overwrite,
+                )
+                outcome = service.run()
+                _render_discovery_outcome(outcome)
+                if outcome.status in (
+                    DiscoveryStatus.APPLIED,
+                    DiscoveryStatus.NO_CHANGE,
+                ):
+                    return 0
+                return 1
         finally:
             engine.dispose()
         return 0
