@@ -1,0 +1,35 @@
+# Verified dependency constraints for Security Agent deployments.
+#
+# These exact pins record the complete dependency closure the project was
+# verified against (full offline test suite passing, 2026-12-14). They
+# constrain pip resolution only; the compatibility ranges in pyproject.toml
+# remain the authoritative statement of what the code supports, and pip
+# enforces that every pin stays inside those ranges.
+#
+# Update rule: regenerate the COMPLETE resolved dependency closure (pip
+# freeze diff), review every change, run the full test suite, then commit.
+# Never bump a single package by hand without re-verifying the closure.
+#
+# Usage:
+#   pip install -c constraints.txt .
+#   pip install -c constraints.txt ".[dev]"
+
+# --- Runtime closure (direct dependencies: alembic, httpx, SQLAlchemy) ---
+alembic==1.20.1
+anyio==4.16.0
+certifi==2026.11.20
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.22
+Mako==1.4.3
+MarkupSafe==3.0.4
+SQLAlchemy==2.1.10
+typing_extensions==4.16.0
+
+# --- Development closure (dev extra: pytest) ---
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==8.4.2
