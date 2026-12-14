@@ -27,13 +27,17 @@ from security_agent.assessment.claim_evaluation import (
     ClaimApplicabilityEvaluator,
     ClaimEvaluationInput,
     ClaimEvaluator,
+    InventoryComponentRef,
     InventoryVersionSource,
 )
 from security_agent.assessment.claim_selection import ClaimSelectionPolicy
 from security_agent.assessment.condition_evaluation import (
+    ClaimConditionContextResult,
     ClaimConditionProvenance,
     ConditionContextProducer,
     ConditionStructure,
+    ConditionTruth,
+    ExpressionCompleteness,
 )
 from security_agent.assessment.fingerprint import AssessmentFingerprintService
 from security_agent.assessment.hashing import InputContentHasher
@@ -45,6 +49,10 @@ from security_agent.assessment.product_evaluation_preparation import (
 from security_agent.assessment.production_policy import (
     EXPECTED_OS_DISTRIBUTION_NAME,
     EXPECTED_OS_DISTRIBUTION_VERSION,
+    NVD_EXTRACTOR_CODE,
+    NVD_EXTRACTOR_VERSION,
+    NVD_SOURCE_CODE,
+    NVD_SUPPORTED_PRODUCT_NAMES,
     PRODUCTION_ASSESSMENT_POLICY,
     PRODUCTION_INVENTORY_VERSION_SCHEMES,
     PRODUCTION_POLICY_VERSION,
@@ -58,6 +66,7 @@ from security_agent.assessment.production_policy import (
 )
 from security_agent.assessment.selection_coverage import (
     ExtractorApplicability,
+    SelectionCoverage,
     SelectionCoverageStatus,
     build_selection_coverage,
 )
@@ -81,6 +90,7 @@ from security_agent.sync.models import SyncResult
 from security_agent.sync.scheduler import SyncScheduler
 from security_agent.sync.scheduler_models import ScheduleAction, ScheduleDecision
 from security_agent.sync.scheduler_repository import SqliteSchedulerRepository
+from security_agent.sources.models import Source, SourceRecord
 from security_agent.vulnerability.models import (
     AffectedProductExtraction,
     Assessment,
@@ -103,11 +113,32 @@ _RUNNABLE_ACTIONS = frozenset(
 
 
 @dataclass(frozen=True)
+class PostSyncAssessmentSummary:
+    """Outcome of the Ubuntu Assessment phase that follows a terminal sync.
+
+    ``status`` is ``completed`` when the phase ran to the end, ``skipped`` when
+    no sealed Inventory snapshot existed, and ``failed`` when the phase itself
+    could not be completed. Individual Assessment failures are counted in
+    ``failed`` without turning the phase into ``failed``.
+    """
+
+    status: str
+    inventory_snapshot_id: int | None = None
+    considered_vulnerabilities: int = 0
+    persisted_assessments: int = 0
+    unchanged_assessments: int = 0
+    skipped_assessments: int = 0
+    failed_assessments: int = 0
+    reason_code: str | None = None
+
+
+@dataclass(frozen=True)
 class NvdSyncResult:
     """Scheduler decision and optional result for a targeted NVD run."""
 
     decision: ScheduleDecision
     sync_result: SyncResult | None
+    post_sync_assessment: PostSyncAssessmentSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +147,7 @@ class CisaKevSyncResult:
 
     decision: ScheduleDecision
     sync_result: SyncResult | None
+    post_sync_assessment: PostSyncAssessmentSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +156,7 @@ class NginxSecuritySyncResult:
 
     decision: ScheduleDecision
     sync_result: SyncResult | None
+    post_sync_assessment: PostSyncAssessmentSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +165,7 @@ class UbuntuOvalSyncResult:
 
     decision: ScheduleDecision
     sync_result: SyncResult | None
+    post_sync_assessment: PostSyncAssessmentSummary | None = None
 
 
 class NvdSourceNotRegisteredError(RuntimeError):
@@ -172,7 +206,7 @@ def _run_source_sync(
     collector_type,
     client_factory: Callable[[Settings], httpx.Client],
     not_registered_error: Type[RuntimeError],
-) -> tuple[ScheduleDecision, SyncResult | None]:
+) -> tuple[ScheduleDecision, SyncResult | None, PostSyncAssessmentSummary | None]:
     settings = Settings.from_env() if settings is None else settings
     if not isinstance(settings, Settings):
         raise TypeError("settings must be a Settings instance or None.")
@@ -202,11 +236,15 @@ def _run_source_sync(
                 )
             )
 
+        # Terminal finalization clears the session, so capture the pre-run
+        # session before the Sync Engine can move or finish it.
+        pre_run_session = state.active_sync_session
+
         clock = SystemClock()
         scheduler = SyncScheduler(settings.sync_policy, clock)
         decision = scheduler.schedule([state])[0]
         if decision.action not in _RUNNABLE_ACTIONS:
-            return decision, None
+            return decision, None, None
 
         with client_factory(settings) as client:
             collector = collector_type(
@@ -220,61 +258,230 @@ def _run_source_sync(
                 policy=settings.sync_policy,
                 clock=clock,
             )
-        return decision, sync_result
+
+        post_sync_assessment = None
+        if not sync_result.session_pending:
+            post_sync_assessment = _run_post_sync_ubuntu_assessment(
+                engine,
+                source_code=source_code,
+                session=pre_run_session,
+                terminal_vulnerability_ids=sync_result.vulnerability_ids,
+            )
+        return decision, sync_result, post_sync_assessment
     finally:
         engine.dispose()
 
 
 def run_nvd_sync(settings: Settings | None = None) -> NvdSyncResult:
     """Schedule and run only NVD, owning its database and HTTP resources."""
-    decision, sync_result = _run_source_sync(
+    decision, sync_result, post_sync_assessment = _run_source_sync(
         "nvd",
         settings,
         collector_type=NvdCollector,
         client_factory=create_nvd_http_client,
         not_registered_error=NvdSourceNotRegisteredError,
     )
-    return NvdSyncResult(decision=decision, sync_result=sync_result)
+    return NvdSyncResult(
+        decision=decision,
+        sync_result=sync_result,
+        post_sync_assessment=post_sync_assessment,
+    )
 
 
 def run_cisa_kev_sync(settings: Settings | None = None) -> CisaKevSyncResult:
     """Schedule and run only CISA KEV, owning its database and HTTP resources."""
-    decision, sync_result = _run_source_sync(
+    decision, sync_result, post_sync_assessment = _run_source_sync(
         "cisa_kev",
         settings,
         collector_type=CisaKevCollector,
         client_factory=create_cisa_kev_http_client,
         not_registered_error=CisaKevSourceNotRegisteredError,
     )
-    return CisaKevSyncResult(decision=decision, sync_result=sync_result)
+    return CisaKevSyncResult(
+        decision=decision,
+        sync_result=sync_result,
+        post_sync_assessment=post_sync_assessment,
+    )
 
 
 def run_nginx_security_sync(
     settings: Settings | None = None,
 ) -> NginxSecuritySyncResult:
     """Schedule and run only NGINX Security, owning database and HTTP resources."""
-    decision, sync_result = _run_source_sync(
+    decision, sync_result, post_sync_assessment = _run_source_sync(
         "nginx_security",
         settings,
         collector_type=NginxSecurityCollector,
         client_factory=create_nginx_security_http_client,
         not_registered_error=NginxSecuritySourceNotRegisteredError,
     )
-    return NginxSecuritySyncResult(decision=decision, sync_result=sync_result)
+    return NginxSecuritySyncResult(
+        decision=decision,
+        sync_result=sync_result,
+        post_sync_assessment=post_sync_assessment,
+    )
 
 
 def run_ubuntu_oval_sync(
     settings: Settings | None = None,
 ) -> UbuntuOvalSyncResult:
     """Schedule and run only the Ubuntu OVAL source, owning database resources."""
-    decision, sync_result = _run_source_sync(
+    decision, sync_result, post_sync_assessment = _run_source_sync(
         "ubuntu_oval_cve_resolute",
         settings,
         collector_type=UbuntuOvalCollector,
         client_factory=create_ubuntu_oval_http_client,
         not_registered_error=UbuntuOvalSourceNotRegisteredError,
     )
-    return UbuntuOvalSyncResult(decision=decision, sync_result=sync_result)
+    return UbuntuOvalSyncResult(
+        decision=decision,
+        sync_result=sync_result,
+        post_sync_assessment=post_sync_assessment,
+    )
+
+
+def _run_post_sync_ubuntu_assessment(
+    engine,
+    *,
+    source_code: str,
+    session,
+    terminal_vulnerability_ids: tuple[int, ...],
+) -> PostSyncAssessmentSummary:
+    """Assess Ubuntu-correlated vulnerabilities correlated by a terminal sync.
+
+    The phase is best-effort with respect to the sync result: phase-level
+    errors are reported as ``assessment_phase_failed`` and never turn a
+    successful synchronization into a failure. Individual Assessments own one
+    ``BEGIN IMMEDIATE`` transaction each, so one failure rolls back only that
+    vulnerability and the remaining candidates still run.
+    """
+    try:
+        inventory_snapshot_id = _latest_sealed_inventory_snapshot_id(engine)
+        if inventory_snapshot_id is None:
+            return PostSyncAssessmentSummary(
+                status="skipped",
+                reason_code="inventory_snapshot_missing",
+            )
+
+        vulnerability_ids = _post_sync_assessment_vulnerability_ids(
+            engine,
+            source_code=source_code,
+            session=session,
+            terminal_vulnerability_ids=terminal_vulnerability_ids,
+        )
+
+        persisted = 0
+        unchanged = 0
+        skipped = 0
+        failed = 0
+        for vulnerability_id in vulnerability_ids:
+            connection = engine.connect()
+            try:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                try:
+                    result = _assess_ubuntu_vulnerability(
+                        connection,
+                        vulnerability_id=vulnerability_id,
+                        cve_id=None,
+                        inventory_snapshot_id=inventory_snapshot_id,
+                    )
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+                    failed += 1
+                    continue
+            finally:
+                connection.close()
+
+            if result.persisted:
+                persisted += 1
+            elif result.skip_reason == "unchanged_input_fingerprint":
+                unchanged += 1
+            else:
+                skipped += 1
+
+        return PostSyncAssessmentSummary(
+            status="completed",
+            inventory_snapshot_id=inventory_snapshot_id,
+            considered_vulnerabilities=len(vulnerability_ids),
+            persisted_assessments=persisted,
+            unchanged_assessments=unchanged,
+            skipped_assessments=skipped,
+            failed_assessments=failed,
+        )
+    except Exception:
+        return PostSyncAssessmentSummary(
+            status="failed",
+            reason_code="assessment_phase_failed",
+        )
+
+
+def _latest_sealed_inventory_snapshot_id(engine) -> int | None:
+    with engine.connect() as connection:
+        return connection.execute(
+            select(InventorySnapshot.id)
+            .join(
+                InventorySnapshotSeal,
+                InventorySnapshotSeal.snapshot_id == InventorySnapshot.id,
+            )
+            .order_by(InventorySnapshot.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+
+
+def _post_sync_assessment_vulnerability_ids(
+    engine,
+    *,
+    source_code: str,
+    session,
+    terminal_vulnerability_ids: tuple[int, ...],
+) -> tuple[int, ...]:
+    candidates = set(terminal_vulnerability_ids)
+    with engine.connect() as connection:
+        source_id = connection.execute(
+            select(Source.id).where(Source.code == source_code)
+        ).scalar_one_or_none()
+        if source_id is not None and session is not None:
+            rows = connection.execute(
+                select(VulnerabilitySourceRecord.vulnerability_id)
+                .join(
+                    SourceRecord,
+                    SourceRecord.id == VulnerabilitySourceRecord.source_record_id,
+                )
+                .where(
+                    SourceRecord.source_id == source_id,
+                    VulnerabilitySourceRecord.created_at
+                    >= _post_sync_session_cutoff(session.created_at),
+                )
+                .distinct()
+            ).scalars()
+            candidates.update(rows)
+        if not candidates:
+            return ()
+
+        ubuntu_source_id = connection.execute(
+            select(Source.id).where(Source.code == UBUNTU_OVAL_SOURCE_CODE)
+        ).scalar_one_or_none()
+        if ubuntu_source_id is None:
+            return ()
+        ubuntu_vulnerability_ids = set(
+            connection.execute(
+                select(VulnerabilitySourceRecord.vulnerability_id)
+                .join(
+                    SourceRecord,
+                    SourceRecord.id == VulnerabilitySourceRecord.source_record_id,
+                )
+                .where(SourceRecord.source_id == ubuntu_source_id)
+                .distinct()
+            ).scalars()
+        )
+    return tuple(sorted(candidates & ubuntu_vulnerability_ids))
+
+
+def _post_sync_session_cutoff(created_at: datetime) -> str:
+    return created_at.astimezone(timezone.utc).isoformat(
+        timespec="microseconds"
+    ).replace("+00:00", "Z")
 
 
 class UbuntuAssessmentError(RuntimeError):
@@ -318,11 +525,12 @@ def run_ubuntu_assessment(
 ) -> UbuntuAssessmentResult:
     """Assess one vulnerability against the Inventory in the Ubuntu scope.
 
-    Exactly one of ``vulnerability_id`` or ``cve_id`` is required. The run is
-    ecosystem-scoped to ``ubuntu:26.04`` on every extractor pair and
-    product-scoped to the Inventory-supported nginx package, per the approved
-    Ubuntu Assessment design. Assessment and Outbox append share one
-    caller-owned physical SQLite transaction.
+    Exactly one of ``vulnerability_id`` or ``cve_id`` is required. Ubuntu OVAL
+    Claims are ecosystem-scoped to ``ubuntu:26.04`` and product-scoped to the
+    Inventory-supported nginx package; NVD Claims are selected without an
+    ecosystem filter but product-scoped the same way, and contribute only as
+    CONTEXTUAL_EVIDENCE. Assessment and Outbox append share one caller-owned
+    physical SQLite transaction.
     """
     settings = Settings.from_env() if settings is None else settings
     if not isinstance(settings, Settings):
@@ -409,12 +617,8 @@ def _assess_ubuntu_vulnerability(
             vulnerability_id=vulnerability_id,
             extractor_code=extractor_code,
             extractor_version=extractor_version,
-            ecosystem=UBUNTU_ASSESSMENT_ECOSYSTEM,
-            product_names=(
-                UBUNTU_SUPPORTED_PRODUCT_NAMES
-                if extractor_code == UBUNTU_OVAL_EXTRACTOR_CODE
-                else None
-            ),
+            ecosystem=_selection_ecosystem(extractor_code, extractor_version),
+            product_names=_selection_product_names(extractor_code, extractor_version),
         )
         for extractor_code, extractor_version in sorted(
             {
@@ -475,10 +679,7 @@ def _assess_ubuntu_vulnerability(
     ).prepare(
         selection_coverage=coverage,
         components=(nginx_component,),
-        version_sources={
-            (claim.claim_id, nginx_component.ref): InventoryVersionSource.PACKAGE
-            for claim in coverage.selected_claims
-        },
+        version_sources=_version_sources(coverage, nginx_component.ref),
     )
     prepared_by_claim = {item.selected_claim.claim_id: item for item in prepared}
 
@@ -493,37 +694,58 @@ def _assess_ubuntu_vulnerability(
             expectation.extractor_code,
             expectation.extractor_version,
         )
-        if declaration is None or declaration.structure is not ConditionStructure.CONDITION_FREE:
-            # Unreachable under the production ecosystem scope: only the
-            # Ubuntu pair (CONDITION_FREE) can hold Claims, because every
-            # other pair's ecosystem-less Claims are filtered out. Fail
-            # closed instead of silently mis-evaluating.
+        if declaration is None:
+            # Unreachable: every applicable pair carries a policy declaration.
+            # Fail closed instead of silently mis-evaluating.
             raise UbuntuAssessmentError(
                 "Coverage entry for source/extractor {!r}/{} has selected "
-                "Claims, but the scoped Ubuntu runner only evaluates "
-                "CONDITION_FREE pairs.".format(
+                "Claims without a policy declaration.".format(
                     expectation.source_code, expectation.extractor_code
                 )
             )
         for selected in entry.selected_claims:
             prepared_item = prepared_by_claim[selected.claim_id]
-            context = producer.produce(
-                declaration=declaration,
-                source_code=expectation.source_code,
-                extractor_code=expectation.extractor_code,
-                extractor_version=expectation.extractor_version,
-                provenance=ClaimConditionProvenance(
-                    claim_id=selected.claim_id,
-                    component_id=nginx_component.ref.component_id,
-                    component_type=nginx_component.ref.component_type,
-                    is_virtual=nginx_component.ref.is_virtual,
-                    vulnerability_id=vulnerability_id,
-                    source_record_id=selected.source_record_id,
-                    source_record_revision_id=selected.source_record_revision_id,
-                    extraction_id=selected.extraction_id,
-                ),
-                policy_version=PRODUCTION_POLICY_VERSION,
+            provenance = ClaimConditionProvenance(
+                claim_id=selected.claim_id,
+                component_id=nginx_component.ref.component_id,
+                component_type=nginx_component.ref.component_type,
+                is_virtual=nginx_component.ref.is_virtual,
+                vulnerability_id=vulnerability_id,
+                source_record_id=selected.source_record_id,
+                source_record_revision_id=selected.source_record_revision_id,
+                extraction_id=selected.extraction_id,
             )
+            if declaration.structure is ConditionStructure.CONDITION_FREE:
+                context = producer.produce(
+                    declaration=declaration,
+                    source_code=expectation.source_code,
+                    extractor_code=expectation.extractor_code,
+                    extractor_version=expectation.extractor_version,
+                    provenance=provenance,
+                    policy_version=PRODUCTION_POLICY_VERSION,
+                )
+            elif _is_nvd_pair(
+                expectation.source_code,
+                expectation.extractor_code,
+                expectation.extractor_version,
+            ):
+                # Condition-tree evaluation is deliberately deferred: NVD
+                # Claims are contextual evidence and cannot reach the verdict.
+                # Mint the same leaf-less SOURCE_TREE shape the evaluator uses
+                # for unmatched Claims, with an explicit "not performed"
+                # reason; a leaf-less context fails closed if applicability
+                # ever becomes TRUE.
+                context = _deferred_source_tree_context(provenance=provenance)
+            else:
+                # Fail closed instead of silently mis-evaluating a source-tree
+                # pair that this runner does not evaluate.
+                raise UbuntuAssessmentError(
+                    "Coverage entry for source/extractor {!r}/{} has selected "
+                    "Claims, but the scoped Ubuntu runner only evaluates "
+                    "CONDITION_FREE pairs and NVD source-tree pairs.".format(
+                        expectation.source_code, expectation.extractor_code
+                    )
+                )
             claim_results.append(
                 ClaimEvaluator().evaluate(
                     ClaimEvaluationInput(
@@ -631,6 +853,90 @@ def _assess_ubuntu_vulnerability(
     )
 
 
+def _is_nvd_pair(source_code: str, extractor_code: str, extractor_version: str) -> bool:
+    return (
+        source_code == NVD_SOURCE_CODE
+        and extractor_code == NVD_EXTRACTOR_CODE
+        and extractor_version == NVD_EXTRACTOR_VERSION
+    )
+
+
+def _selection_ecosystem(extractor_code: str, extractor_version: str) -> str | None:
+    # NVD Claims carry no ecosystem: they must be selected without a release
+    # filter and are bounded by product scope instead.
+    if _is_nvd_pair(NVD_SOURCE_CODE, extractor_code, extractor_version):
+        return None
+    return UBUNTU_ASSESSMENT_ECOSYSTEM
+
+
+def _selection_product_names(
+    extractor_code: str, extractor_version: str
+) -> frozenset[str] | None:
+    if _is_nvd_pair(NVD_SOURCE_CODE, extractor_code, extractor_version):
+        return NVD_SUPPORTED_PRODUCT_NAMES
+    if extractor_code == UBUNTU_OVAL_EXTRACTOR_CODE:
+        return UBUNTU_SUPPORTED_PRODUCT_NAMES
+    return None
+
+
+def _version_sources(
+    coverage: SelectionCoverage, component_ref: InventoryComponentRef
+) -> dict[tuple[int, InventoryComponentRef], InventoryVersionSource | None]:
+    # NVD Claims are contextual evidence and never compared against the
+    # Inventory version, so their version source is explicitly absent.
+    version_sources = {}
+    for entry in coverage.entries:
+        expectation = entry.expectation
+        source = (
+            None
+            if _is_nvd_pair(
+                expectation.source_code,
+                expectation.extractor_code,
+                expectation.extractor_version,
+            )
+            else InventoryVersionSource.PACKAGE
+        )
+        for selected in entry.selected_claims:
+            version_sources[(selected.claim_id, component_ref)] = source
+    return version_sources
+
+
+def _deferred_source_tree_context(
+    *, provenance: ClaimConditionProvenance
+) -> ClaimConditionContextResult:
+    """Mint the fail-closed placeholder used while NVD tree wiring is deferred.
+
+    NVD Claims are CONTEXTUAL_EVIDENCE: their own applicability already has to
+    be TRUE before the condition tree matters, and today it cannot be (no
+    alias rule). The leaf-less shape keeps the strict ``SOURCE_TREE``
+    invariants and yields ``claim_condition_leaf_missing`` if a future
+    applicability change ever reaches the condition gate.
+    """
+    return ClaimConditionContextResult(
+        claim_id=provenance.claim_id,
+        component_id=provenance.component_id,
+        component_type=provenance.component_type,
+        is_virtual=provenance.is_virtual,
+        vulnerability_id=provenance.vulnerability_id,
+        source_record_id=provenance.source_record_id,
+        source_record_revision_id=provenance.source_record_revision_id,
+        extraction_id=provenance.extraction_id,
+        configuration_index=None,
+        leaf_result=None,
+        leaf_truth=ConditionTruth.UNKNOWN,
+        configuration_truth=ConditionTruth.UNKNOWN,
+        claim_context_truth=ConditionTruth.UNKNOWN,
+        completeness=ExpressionCompleteness.UNKNOWN,
+        reason_code="condition_tree_evaluation_not_performed",
+        explanation=(
+            "NVD condition-tree evaluation is deferred; the Claim is "
+            "contextual evidence and cannot cast a verdict vote."
+        ),
+        structure=ConditionStructure.SOURCE_TREE,
+        declaration=None,
+    )
+
+
 def _resolve_ubuntu_assessment_vulnerability(
     connection, *, vulnerability_id: int | None, cve_id: str | None
 ) -> int:
@@ -730,7 +1036,6 @@ def _ubuntu_record_facts(
     extraction_ids = {
         record.selected_extraction_id
         for result in selection_results
-        if result.extractor_code == UBUNTU_OVAL_EXTRACTOR_CODE
         for record in result.source_records
         if record.selected_extraction_id is not None
     }
@@ -843,6 +1148,7 @@ __all__ = [
     "CisaKevSyncResult",
     "NginxSecuritySourceNotRegisteredError",
     "NginxSecuritySyncResult",
+    "PostSyncAssessmentSummary",
     "UbuntuOvalSourceNotRegisteredError",
     "UbuntuOvalSyncResult",
     "UbuntuAssessmentError",

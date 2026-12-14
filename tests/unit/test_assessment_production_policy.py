@@ -23,6 +23,7 @@ from security_agent.assessment.production_policy import (
     NGINX_UPSTREAM_VERSION_SCHEME,
     NVD_EXTRACTOR_CODE,
     NVD_SOURCE_CODE,
+    NVD_SUPPORTED_PRODUCT_NAMES,
     OS_DISTRIBUTION_VERSION_SCHEME,
     PRODUCTION_ASSESSMENT_POLICY,
     PRODUCTION_INVENTORY_VERSION_SCHEMES,
@@ -47,10 +48,10 @@ def _rule(source_code, extractor_code, extractor_version="1"):
 
 
 def test_assessment_policy_matches_approved_matrix():
-    """C1: the approved role matrix, unchanged."""
+    """C1: the approved v2 role matrix."""
     nvd = _rule(NVD_SOURCE_CODE, NVD_EXTRACTOR_CODE)
     assert nvd.applicability is ExtractorApplicability.APPLICABLE
-    assert nvd.semantic_role is ClaimSemanticRole.PRODUCT_VERSION_APPLICABILITY_ASSERTION
+    assert nvd.semantic_role is ClaimSemanticRole.CONTEXTUAL_EVIDENCE
     assert nvd.condition_structure is ConditionStructure.SOURCE_TREE
 
     nginx = _rule(NGINX_SECURITY_SOURCE_CODE, NGINX_SECURITY_EXTRACTOR_CODE)
@@ -130,6 +131,7 @@ def test_interpretation_policy_has_only_the_ubuntu_range_dpkg_rule():
 
 
 def test_both_production_policies_share_one_version():
+    assert PRODUCTION_POLICY_VERSION == "assessment-production-v2"
     assert PRODUCTION_ASSESSMENT_POLICY.policy_version == PRODUCTION_POLICY_VERSION
     assert (
         PRODUCTION_VERSION_INTERPRETATION_POLICY.policy_version == PRODUCTION_POLICY_VERSION
@@ -156,6 +158,7 @@ def test_inventory_version_scheme_mapping_is_complete_and_fail_closed():
 def test_ecosystem_constant_matches_the_extractor():
     assert UBUNTU_ASSESSMENT_ECOSYSTEM == UBUNTU_OVAL_ECOSYSTEM == "ubuntu:26.04"
     assert UBUNTU_SUPPORTED_PRODUCT_NAMES == frozenset({"nginx"})
+    assert NVD_SUPPORTED_PRODUCT_NAMES == frozenset({"nginx"})
 
 
 def test_comparator_registry_registers_only_dpkg():

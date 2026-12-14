@@ -7,9 +7,14 @@ entry point shares one fail-closed configuration.
 
 Scope decisions encoded here (approved 2026-12):
 
-- The assessment runs ecosystem-scoped to ``ubuntu:26.04`` on every extractor
-  pair; NVD, NGINX Security and CISA KEV Claims carry no ecosystem and are
-  excluded at Claim Selection with explicit reasons.
+- Ubuntu OVAL Claims are ecosystem-scoped to ``ubuntu:26.04``. NGINX Security
+  and CISA KEV Claims carry no ecosystem and stay excluded at Claim Selection
+  with explicit reasons.
+- NVD Claims are selected without an ecosystem filter but product-scoped to
+  ``nginx``. They are CONTEXTUAL_EVIDENCE (policy v2): they never cast a
+  verdict vote, so CPE-only evidence cannot downgrade or override the Ubuntu
+  OVAL assertion. This is deliberate while no ``cpe-2.3`` comparator and no
+  NVD version interpretation rule exist.
 - Only the Inventory-supported ``nginx`` package is evaluated. Other Ubuntu
   package Claims (including nginx-source siblings such as nginx-common and
   nginx-core, and separate-source packages such as njs) are excluded at Claim
@@ -17,7 +22,8 @@ Scope decisions encoded here (approved 2026-12):
   from being reported when any Ubuntu Claim was excluded.
 - The Inventory alias rule matches the recorded package name exactly; variant
   packages (nginx-full, nginx-light, nginx-extras) stay UNKNOWN until an
-  explicit extension decision.
+  explicit extension decision. No NVD alias rule is configured yet, so NVD
+  Claim identity stays ambiguous instead of being inferred.
 - ``dpkg`` is the only version scheme with a registered comparator. The
   upstream/OS-release schemes are placeholders without comparators: any
   accidental comparison fails closed as UNSUPPORTED_SCHEME.
@@ -55,7 +61,7 @@ from security_agent.vulnerability.ubuntu_oval_affected_products import (
     UBUNTU_OVAL_ECOSYSTEM,
 )
 
-PRODUCTION_POLICY_VERSION: Final = "assessment-production-v1"
+PRODUCTION_POLICY_VERSION: Final = "assessment-production-v2"
 
 NVD_SOURCE_CODE: Final = "nvd"
 NVD_EXTRACTOR_CODE: Final = "nvd-cpe"
@@ -79,6 +85,10 @@ UBUNTU_ASSESSMENT_ECOSYSTEM: Final = UBUNTU_OVAL_ECOSYSTEM
 # Inventory-supported Ubuntu packages. Only these may produce positive
 # evaluation; everything else is excluded at Claim Selection (D-B).
 UBUNTU_SUPPORTED_PRODUCT_NAMES: Final = frozenset({"nginx"})
+
+# NVD Claims are selected without an ecosystem filter, so the product scope is
+# what keeps NVD evidence bounded to the evaluated product.
+NVD_SUPPORTED_PRODUCT_NAMES: Final = frozenset({"nginx"})
 
 # The Inventory snapshot must identify this distribution for the assessment to
 # run (no multi-distribution support).
@@ -115,7 +125,7 @@ PRODUCTION_ASSESSMENT_POLICY: Final = AssessmentPolicy(
             NVD_EXTRACTOR_CODE,
             NVD_EXTRACTOR_VERSION,
             ExtractorApplicability.APPLICABLE,
-            ClaimSemanticRole.PRODUCT_VERSION_APPLICABILITY_ASSERTION,
+            ClaimSemanticRole.CONTEXTUAL_EVIDENCE,
         ),
         SourceExtractorRule(
             NGINX_SECURITY_SOURCE_CODE,
@@ -145,8 +155,10 @@ PRODUCTION_ASSESSMENT_POLICY: Final = AssessmentPolicy(
 # Only the Ubuntu pair needs an interpretation rule: its fixed-version Claims
 # carry exclusive dpkg upper bounds (RANGE/PACKAGE/dpkg). Unfixed Ubuntu Claims
 # have no version assertion and stay UNSPECIFIED -> UNKNOWN by construction.
-# No NVD rule exists under the current ecosystem scoping; an NVD assessment
-# would need its own CPE_2_3 rule as a separate decision.
+# NVD CPE Claims are contextual evidence and intentionally have no rule: without
+# one their version scope is UNSUPPORTED (version_interpretation_rule_missing),
+# which fails closed. A CPE_2_3 rule belongs to the deferred CPE-comparison
+# decision, together with a cpe-2.3 comparator.
 PRODUCTION_VERSION_INTERPRETATION_POLICY: Final = VersionInterpretationPolicy(
     PRODUCTION_POLICY_VERSION,
     (
@@ -210,6 +222,7 @@ __all__ = [
     "NVD_EXTRACTOR_CODE",
     "NVD_EXTRACTOR_VERSION",
     "NVD_SOURCE_CODE",
+    "NVD_SUPPORTED_PRODUCT_NAMES",
     "OS_DISTRIBUTION_VERSION_SCHEME",
     "PRODUCT_ALIAS_RULESET_VERSION",
     "PRODUCTION_ASSESSMENT_POLICY",

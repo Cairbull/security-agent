@@ -49,7 +49,7 @@ For Nginx and OS packages use upstream and applicable distro advisories: distros
 
 ### Condition structure declaration
 
-Every `AssessmentPolicy` rule carries a `condition_structure` declaration, strict `source_tree` by default. `source_tree` means condition evaluation runs through a leaf-based configuration tree (the NVD path: `NvdConditionInputBuilder` → `ConditionEvaluator`, which hard-requires the exact `nvd`/`nvd-cpe`/`1` pair). `condition_free` is reachable only through an explicit policy declaration: sources without configuration trees (e.g. distro OVAL package claims) can then reach a verdict without a condition leaf.
+Every `AssessmentPolicy` rule carries a `condition_structure` declaration, strict `source_tree` by default. `source_tree` means condition evaluation runs through a leaf-based configuration tree (e.g. the NVD builder `NvdConditionInputBuilder` → `ConditionEvaluator`, which hard-requires the exact `nvd`/`nvd-cpe`/`1` pair). `condition_free` is reachable only through an explicit policy declaration: sources without configuration trees (e.g. distro OVAL package claims) can then reach a verdict without a condition leaf.
 
 The declaration is bound end to end and fails closed:
 
@@ -61,27 +61,42 @@ The declaration is bound end to end and fails closed:
 
 Condition contexts are in-memory evaluation types: no fingerprint, persistence, or migration impact. The production policy (`assessment/production_policy.py`) declares `condition_free` for the Ubuntu OVAL pair; every other policy pair stays strict `source_tree`.
 
-### Ubuntu assessment assembly (implemented)
+### Ubuntu-scope assessment assembly (implemented)
 
-`assessment/production_policy.py` freezes the approved Ubuntu-scope configuration as policy `assessment-production-v1`:
+`assessment/production_policy.py` freezes the approved Ubuntu-scope configuration as policy `assessment-production-v2`:
 
-- Role matrix: NVD `nvd-cpe` APPLICABLE + PRODUCT_VERSION_APPLICABILITY_ASSERTION (`source_tree`); NGINX and CISA KEV APPLICABLE + CONTEXTUAL_EVIDENCE; Ubuntu OVAL `ubuntu-oval-affected-products` APPLICABLE + PRODUCT_VERSION_APPLICABILITY_ASSERTION + CONDITION_FREE — the only condition-free declaration.
-- Version interpretation: one rule for the Ubuntu pair, RANGE / PACKAGE / dpkg (fixed EVR values are exclusive upper bounds). Unfixed Ubuntu Claims carry no version assertion and evaluate UNKNOWN by construction. No NVD interpretation rule exists under the current ecosystem scoping; an NVD assessment would need its own CPE rule as a separate decision.
+- Role matrix: NVD `nvd-cpe` APPLICABLE + CONTEXTUAL_EVIDENCE (`source_tree`); NGINX and CISA KEV APPLICABLE + CONTEXTUAL_EVIDENCE; Ubuntu OVAL `ubuntu-oval-affected-products` APPLICABLE + PRODUCT_VERSION_APPLICABILITY_ASSERTION + CONDITION_FREE — the only condition-free declaration.
+- Selection scoping: the Ubuntu pair is ecosystem-scoped to `ubuntu:26.04` and product-scoped to `nginx`; NVD is selected without an ecosystem filter (its Claims carry none) but product-scoped to `nginx`. NGINX/KEV pairs keep ecosystem-only scoping and stay empty.
+- Version interpretation: one rule for the Ubuntu pair, RANGE / PACKAGE / dpkg (fixed EVR values are exclusive upper bounds). Unfixed Ubuntu Claims carry no version assertion and evaluate UNKNOWN by construction. NVD has no interpretation rule and no `cpe-2.3` comparator: a CPE rule belongs to the deferred CPE-comparison decision.
+- NVD Claims are CONTEXTUAL_EVIDENCE: they never cast a verdict vote, so CPE-only evidence cannot downgrade or override the Ubuntu OVAL assertion. Without an NVD alias rule their product identity stays ambiguous (`product_identity_ambiguous`), and their condition tree is deliberately not evaluated: the runner mints a leaf-less `source_tree` context with reason `condition_tree_evaluation_not_performed`, which fails closed (`claim_condition_leaf_missing`) if applicability ever becomes TRUE.
 - Inventory version schemes: `("nginx", "package_version") → dpkg` is the only registered comparator; `("nginx", "upstream_version") → nginx-upstream` and `("operating_system", "distribution_version") → ubuntu-release` are fail-closed placeholders with no comparator.
-- Alias rules: inventory side keyed strictly on `component_type="nginx"` + `package_name="nginx"`; claim side on `vendor="Canonical"` + `product="nginx"` + `ecosystem="ubuntu:26.04"`. Variant packages (nginx-full, nginx-core, njs, lua-nginx-*) are separate sources or packages with independent versions and are never aliased; they stay UNKNOWN pending an explicit extension.
+- Alias rules: inventory side keyed strictly on `component_type="nginx"` + `package_name="nginx"`; claim side on `vendor="Canonical"` + `product="nginx"` + `ecosystem="ubuntu:26.04"`. Variant packages (nginx-full, nginx-core, njs, lua-nginx-*) are separate sources or packages with independent versions and are never aliased; they stay UNKNOWN pending an explicit extension. No NVD alias rule exists yet.
 - The production comparator registry registers dpkg only, and `PRODUCTION_VERSION_SCOPE_COMPATIBILITY_REGISTRY` is deliberately empty: no cross-domain (CPE/dpkg) compatibility rules.
 
 `application.run_ubuntu_assessment` (CLI: `security-agent assess --vulnerability-id | --cve-id [--inventory-snapshot-id]`) assembles one verdict per run inside one caller-owned `BEGIN IMMEDIATE` transaction:
 
 1. Resolve the target (exactly one of vulnerability id / CVE id) and the Inventory snapshot (explicit id or the latest sealed one).
-2. Materialize policy expectations for the vulnerability's correlated records; select Claims per applicable extractor pair with `ecosystem="ubuntu:26.04"`. The Ubuntu pair additionally scopes to product name `nginx` via `ClaimSelectionPolicy.select(product_names=...)`; other pairs keep ecosystem-only scoping.
+2. Materialize policy expectations for the vulnerability's correlated records; select Claims per applicable extractor pair. The Ubuntu pair is scoped to `ecosystem="ubuntu:26.04"` and product name `nginx`; NVD is selected without an ecosystem filter and product-scoped to `nginx`; other pairs keep ecosystem-only scoping.
 3. Load the snapshot; a run whose OS component is not Ubuntu 26.04 skips with `inventory_distribution_not_supported` (no persistence).
-4. Prepare claim contexts against the nginx component only (PACKAGE version source), evaluate CONDITION_FREE contexts via `ConditionContextProducer`/`ClaimEvaluator`, then run product evaluation and aggregation with the empty compatibility registry.
+4. Prepare claim contexts against the nginx component only (PACKAGE version source for Ubuntu Claims, no version source for NVD Claims). Evaluate Ubuntu CONDITION_FREE contexts via `ConditionContextProducer`/`ClaimEvaluator`; NVD Claims get the deferred leaf-less `source_tree` context described above. Then run product evaluation and aggregation with the empty compatibility registry.
 5. Build the draft (`assessment/assessment_draft_builder.py`): inputs, evidence and a frozen decision trace with scope, aggregation and guard sections. Negative guard: an aggregate `NOT_AFFECTED` carrying ≥1 product-scoped Ubuntu exclusion persists as `unknown` (`product_scope_excluded_claims`) — a negative verdict is only as strong as the exclusion evidence behind it. `affected`, `needs_review` and `unknown` pass through untouched.
 6. Fingerprint skip gate: the input manifest covers vulnerability, snapshot, policy version and hashed inputs only (no status, trace or evaluation time), so an unchanged rerun matches the chain-head fingerprint and skips persistence (`unchanged_input_fingerprint`). A changed input persists a successor linked by `supersedes_assessment_id` = chain head; persistence raises if the head moved in the meantime.
 7. Persist through `AssessmentNotificationIntegration` (Assessment plus optional Outbox row in the same transaction).
 
 Correlation evidence resolves per source record's latest revision (the correlation stage stores one evidence row per revision; the materializer and selection pick the max revision). Reruns of identical inputs are no-ops; a new source revision or a newer sealed snapshot produces a successor Assessment.
+
+### Post-sync Ubuntu Assessment phase (implemented)
+
+`application._run_source_sync` triggers the Ubuntu Assessment phase after every successful sync whose `SyncResult.session_pending` is `False` (a terminal pass of the session; bounded passes leave the summary `None`). The phase is best-effort with respect to the sync: it never changes the sync status or decision.
+
+Candidate derivation, per batch:
+
+1. Capture the pre-run `active_sync_session` before the Sync Engine can finish it (terminal finalization clears it).
+2. Candidates = terminal `SyncResult.vulnerability_ids` ∪ vulnerabilities correlated by the current source during the session (`vulnerability_source_record.created_at >= session.created_at`, scoped to the current source; the exact session processed-ID set is not persisted, so the timestamp derivation is a subset and earlier-pass unchanged inputs are fingerprint no-ops).
+3. Intersect with Ubuntu OVAL-correlated vulnerabilities (`ubuntu_oval_cve_resolute` correlations); non-Ubuntu candidates are never assessed.
+4. Pin the latest sealed Inventory snapshot once per batch; no sealed snapshot skips the phase once with `inventory_snapshot_missing`.
+
+Each candidate runs `_assess_ubuntu_vulnerability` inside its own `BEGIN IMMEDIATE` transaction: one failure rolls back only that vulnerability and the loop continues (`failed_assessments`); an unchanged input fingerprint is a no-op (`unchanged_assessments`). Unexpected phase-level errors are reported as `assessment_phase_failed` without failing the sync. The outcome is exposed as `PostSyncAssessmentSummary` on the `*SyncResult` DTOs and rendered by the `sync nvd|cisa-kev|nginx-security` CLI commands. There is no durable retry queue for failed Assessments; the next terminal sync of the same source re-derives and re-assesses them (fingerprint idempotency makes unchanged reruns no-ops).
 
 ## Idempotency and dedup
 
@@ -127,7 +142,7 @@ Not implemented at the storage layer: significance rules for global events and p
 
 `AssessmentNotificationIntegration.persist` accepts a caller-owned physical SQLite `Connection`, an `AssessmentDraft`, an explicit channel and optional CVE ID, source and Inventory Snapshot time. It persists the Assessment with `AssessmentPersistenceService`, uses the returned input fingerprint to call `generate_notification_event`, serializes a generated event with payload schema v1 and appends it with `OutboxStore.append` on the same Connection.
 
-The service does not open, commit or roll back transactions; failures are propagated for the caller to roll back the outer transaction. `affected` and `needs_review` create an Outbox record; `not_affected` and `unknown` persist only the Assessment. Optional values are passed through unchanged and missing values remain missing. The integration does not query the database to infer optional values, change the event key, connect Sync Engine or CLI, or act as a runtime Orchestrator.
+The service does not open, commit or roll back transactions; failures are propagated for the caller to roll back the outer transaction. `affected` and `needs_review` create an Outbox record; `not_affected` and `unknown` persist only the Assessment. Optional values are passed through unchanged and missing values remain missing. The integration does not query the database to infer optional values, change the event key, or act as a runtime Orchestrator; it is called by the application layer (the `assess` CLI runner and the post-sync phase described above), never by the Sync Engine itself.
 
 ### Telegram delivery (implemented)
 

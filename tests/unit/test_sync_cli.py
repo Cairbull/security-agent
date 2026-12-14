@@ -6,6 +6,7 @@ from security_agent.application import (
     CisaKevSyncResult,
     NvdSourceNotRegisteredError,
     NvdSyncResult,
+    PostSyncAssessmentSummary,
 )
 from security_agent.config import ConfigurationError, Settings
 from security_agent.sync.errors import SyncExecutionError
@@ -144,6 +145,89 @@ def test_sync_nvd_success_loads_settings_once_and_hides_secrets(
     assert api_key not in output
     assert cursor not in output
     assert page_error_key not in output
+
+
+def test_sync_nvd_renders_post_sync_assessment_summary(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = NvdSyncResult(
+        decision=_decision(),
+        sync_result=_sync_result(),
+        post_sync_assessment=PostSyncAssessmentSummary(
+            status="completed",
+            inventory_snapshot_id=7,
+            considered_vulnerabilities=3,
+            persisted_assessments=1,
+            unchanged_assessments=1,
+            skipped_assessments=1,
+            failed_assessments=0,
+        ),
+    )
+    monkeypatch.setattr(cli, "run_nvd_sync", lambda _settings: outcome)
+
+    result = cli.main(["sync", "nvd"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert (
+        "Post-sync Assessment: completed; snapshot=7; considered=3; "
+        "persisted=1; unchanged=1; skipped=1; failed=0" in output
+    )
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected_line"),
+    [
+        (
+            PostSyncAssessmentSummary(
+                status="skipped", reason_code="inventory_snapshot_missing"
+            ),
+            "Post-sync Assessment: skipped; reason=inventory_snapshot_missing",
+        ),
+        (
+            PostSyncAssessmentSummary(
+                status="failed", reason_code="assessment_phase_failed"
+            ),
+            "Post-sync Assessment: failed; reason=assessment_phase_failed",
+        ),
+    ],
+)
+def test_sync_nvd_renders_skipped_and_failed_post_sync_assessment(
+    monkeypatch, capsys, summary, expected_line
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = NvdSyncResult(
+        decision=_decision(),
+        sync_result=_sync_result(),
+        post_sync_assessment=summary,
+    )
+    monkeypatch.setattr(cli, "run_nvd_sync", lambda _settings: outcome)
+
+    result = cli.main(["sync", "nvd"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert expected_line in output
+
+
+def test_sync_nvd_without_post_sync_summary_renders_nothing(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = NvdSyncResult(
+        decision=_decision(),
+        sync_result=_sync_result(session_pending=True),
+    )
+    monkeypatch.setattr(cli, "run_nvd_sync", lambda _settings: outcome)
+
+    result = cli.main(["sync", "nvd"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert "Post-sync Assessment" not in output
 
 
 @pytest.mark.parametrize(

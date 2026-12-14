@@ -37,7 +37,7 @@ Scheduled CLI → collectors → source records/revisions with provenance → Vu
 | `config` | Settings and `SyncPolicy` from env vars. |
 | `cli` | Sync, inventory, sources, config validation, DB migrations. |
 | `outbox` | Outbox storage: idempotent append per `(event_key, channel)`, claim of due messages, delivery-state transitions, read helpers, stale-claim recovery. |
-| `assessment notification integration` | Application-level service connecting Assessment persistence, notification event generation, payload serialization and Outbox append inside one caller-owned transaction; not wired into Sync Engine or CLI. |
+| `assessment notification integration` | Application-level service connecting Assessment persistence, notification event generation, payload serialization and Outbox append inside one caller-owned transaction; wired into the `assess` CLI (Ubuntu-scope runner), not into Sync Engine. |
 | `events` | Notification event generation from Assessment results: one event per `affected`/`needs_review` Assessment, versioned key. No persistence. |
 | `notifications` | Strict versioned payload encoding, plain-text formatting (4096-character limit, missing values explicit), Telegram Bot API notifier with conservative error classification, bounded dispatcher with retry/backoff/jitter and stale-claim recovery. Triggered by `notify run`; no daemon. |
 

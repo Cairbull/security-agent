@@ -15,6 +15,7 @@ from security_agent.application import (
     NginxSecuritySyncResult,
     NvdSourceNotRegisteredError,
     NvdSyncResult,
+    PostSyncAssessmentSummary,
     UbuntuAssessmentError,
     run_cisa_kev_sync,
     run_nginx_security_sync,
@@ -557,6 +558,38 @@ def _render_record_validation_diagnostic(
     print("Record validation: {}".format("; ".join(details)), file=file)
 
 
+def _render_post_sync_assessment(
+    summary: PostSyncAssessmentSummary | None,
+) -> None:
+    if summary is None:
+        return
+    if summary.status == "skipped":
+        print(
+            "Post-sync Assessment: skipped; reason={}".format(
+                summary.reason_code or "unspecified"
+            )
+        )
+        return
+    if summary.status == "failed":
+        print(
+            "Post-sync Assessment: failed; reason={}".format(
+                summary.reason_code or "unspecified"
+            )
+        )
+        return
+    print(
+        "Post-sync Assessment: completed; snapshot={}; considered={}; "
+        "persisted={}; unchanged={}; skipped={}; failed={}".format(
+            summary.inventory_snapshot_id,
+            summary.considered_vulnerabilities,
+            summary.persisted_assessments,
+            summary.unchanged_assessments,
+            summary.skipped_assessments,
+            summary.failed_assessments,
+        )
+    )
+
+
 def _render_nvd_scheduler_skip(outcome: NvdSyncResult) -> None:
     decision = outcome.decision
     print("NVD synchronization skipped.")
@@ -646,6 +679,7 @@ def _run_nvd_sync_until_complete(
             for name in totals:
                 totals[name] += getattr(sync_result, name)
             _render_nvd_run(sync_result, run_number=run_number)
+            _render_post_sync_assessment(outcome.post_sync_assessment)
 
             if not sync_result.session_pending:
                 report("complete")
@@ -731,6 +765,7 @@ def _run_nvd_sync_command(
         return 0
 
     _render_nvd_run(sync_result)
+    _render_post_sync_assessment(outcome.post_sync_assessment)
     if decision.session_id is not None and decision.action in {
         ScheduleAction.CONTINUE_SESSION,
         ScheduleAction.RETRY_PAGE,
@@ -806,6 +841,7 @@ def _run_cisa_sync_until_complete(
             for name in totals:
                 totals[name] += getattr(sync_result, name)
             _render_cisa_run(sync_result, run_number=run_number)
+            _render_post_sync_assessment(outcome.post_sync_assessment)
             if not sync_result.session_pending:
                 report("complete")
                 return 0
@@ -884,6 +920,7 @@ def _run_cisa_kev_sync_command(
         _render_cisa_scheduler_skip(outcome)
         return 0
     _render_cisa_run(outcome.sync_result)
+    _render_post_sync_assessment(outcome.post_sync_assessment)
     if outcome.decision.session_id is not None and outcome.decision.action in {
         ScheduleAction.CONTINUE_SESSION,
         ScheduleAction.RETRY_PAGE,
@@ -963,6 +1000,7 @@ def _run_nginx_security_until_complete(
             for name in totals:
                 totals[name] += getattr(sync_result, name)
             _render_nginx_security_run(sync_result, run_number=run_number)
+            _render_post_sync_assessment(outcome.post_sync_assessment)
             if not sync_result.session_pending:
                 report("complete")
                 return 0
@@ -1041,6 +1079,7 @@ def _run_nginx_security_sync_command(
         _render_nginx_security_scheduler_skip(outcome)
         return 0
     _render_nginx_security_run(outcome.sync_result)
+    _render_post_sync_assessment(outcome.post_sync_assessment)
     if outcome.decision.session_id is not None and outcome.decision.action in {
         ScheduleAction.CONTINUE_SESSION,
         ScheduleAction.RETRY_PAGE,

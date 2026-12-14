@@ -198,33 +198,54 @@ def _seed_ubuntu_claims(
         )
 
 
-def _seed_nvd_claim(connection, *, vulnerability_id, record_id, revision_id, extraction_id):
-    connection.execute(
+def _seed_nvd_claim(
+    connection,
+    *,
+    vulnerability_id,
+    record_id,
+    revision_id,
+    extraction_id,
+    vendor="canonical",
+    product="nginx",
+    vulnerable=1,
+    cpe_2_3="cpe:2.3:a:nginx:nginx:*:*:*:*:*:*:*:*",
+    upper_version="1.2.4",
+    upper_inclusive=0,
+    parser_status="parsed",
+    source_locator="/configurations/0/nodes/0/cpeMatch/0",
+    configuration_context=None,
+):
+    return connection.execute(
         insert(AffectedProductClaim.__table__)
         .values(
             vulnerability_id=vulnerability_id,
             source_record_id=record_id,
             source_record_revision_id=revision_id,
             extraction_id=extraction_id,
-            vendor="canonical",
-            product="nginx",
-            vulnerable=1,
-            cpe_2_3="cpe:2.3:a:nginx:nginx:*:*:*:*:*:*:*:*",
+            vendor=vendor,
+            product=product,
+            vulnerable=vulnerable,
+            cpe_2_3=cpe_2_3,
             ecosystem=None,
             package_identifier=None,
             version_scheme="cpe-2.3",
             version_expression=None,
             lower_version=None,
             lower_inclusive=None,
-            upper_version="1.2.4",
-            upper_inclusive=0,
+            upper_version=upper_version,
+            upper_inclusive=upper_inclusive,
             fixed_versions=None,
-            parser_status="parsed",
-            source_locator="/configurations/0/nodes/0/cpeMatch/0",
-            configuration_context={"configuration_index": 0},
+            parser_status=parser_status,
+            source_locator=source_locator,
+            configuration_context=(
+                {"configuration_index": 0}
+                if configuration_context is None
+                else configuration_context
+            ),
             created_at=NOW,
         )
-    )
+        .returning(AffectedProductClaim.id)
+    ).scalar_one()
 
 
 def _seed_unfixed_ubuntu_claim(connection, *, vulnerability_id, record_id, revision_id, extraction_id):
@@ -557,8 +578,9 @@ def test_nvd_ecosystem_exclusions_are_not_counted(tmp_path):
         _set_inventory(engine, nginx_version="1.2.5")
 
         result = _run(database, vulnerability_id=vulnerability_id)
-        # The NVD record's ecosystem-filtered Claim contributes zero exclusions;
-        # the single Ubuntu Claim was fully evaluated, so the negative stands.
+        # The NVD Claim is selected (no ecosystem filter) but contextual, so it
+        # contributes zero exclusions; the single Ubuntu Claim was fully
+        # evaluated, so the negative stands.
         assert result.status == "not_affected"
         assert result.excluded_claims == 0
         assert result.guard_applied is False
@@ -568,6 +590,8 @@ def test_nvd_ecosystem_exclusions_are_not_counted(tmp_path):
             row["source_code"]: row for row in trace["scope"]["records"]
         }
         assert rows["nvd"]["excluded_claims"] == 0
+        assert rows["nvd"]["stored_claims"] == 1
+        assert rows["nvd"]["selected_claims"] == 1
         assert rows["ubuntu_oval_cve_resolute"]["excluded_claims"] == 0
         assert _outbox(engine) == []
     finally:
@@ -976,9 +1000,347 @@ def test_vulnerability_without_ubuntu_records_is_unknown(tmp_path):
         result = _run(database, vulnerability_id=vulnerability_id)
         assert result.skipped is False
         assert result.status == "unknown"
-        assert result.reason_code == "no_current_claims"
+        assert result.reason_code == "component_unknown"
         assert result.excluded_claims == 0
+        # The NVD Claim is selected but contextual: it cannot cast a verdict
+        # vote, so the product stays UNKNOWN for insufficient applicability.
+        (product_result,) = result.aggregation.product_results
+        assert product_result.status.value == "UNKNOWN"
+        assert "insufficient_applicability_evidence" in product_result.reason_codes
         assert _outbox(engine) == []
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# N: NVD Claims as CONTEXTUAL_EVIDENCE (policy v2)
+# ---------------------------------------------------------------------------
+
+
+def _seed_mixed_records(connection, *, cve_id, nvd_claims):
+    """Seed one Ubuntu and one NVD record for the same Vulnerability.
+
+    ``nvd_claims`` is a sequence of keyword overrides passed to
+    ``_seed_nvd_claim``; each gets a distinct source locator.
+    """
+    vulnerability_id, identifier_id = _seed_vulnerability(
+        connection, cve_id=cve_id
+    )
+    ubuntu_record, ubuntu_revision, *_ = _seed_record(
+        connection,
+        source_code="ubuntu_oval_cve_resolute",
+        vulnerability_id=vulnerability_id,
+        identifier_id=identifier_id,
+        external_id="oval:com.ubuntu.resolute:def:{}".format(cve_id),
+    )
+    ubuntu_extraction = _seed_extraction(
+        connection,
+        record_id=ubuntu_record,
+        revision_id=ubuntu_revision,
+        extractor_code=UBUNTU_EXTRACTOR,
+        claims_count=1,
+    )
+    _seed_ubuntu_claims(
+        connection,
+        vulnerability_id=vulnerability_id,
+        record_id=ubuntu_record,
+        revision_id=ubuntu_revision,
+        extraction_id=ubuntu_extraction,
+        products=["nginx"],
+    )
+    nvd_record, nvd_revision, *_ = _seed_record(
+        connection,
+        source_code="nvd",
+        vulnerability_id=vulnerability_id,
+        identifier_id=identifier_id,
+        external_id=cve_id,
+    )
+    nvd_extraction = _seed_extraction(
+        connection,
+        record_id=nvd_record,
+        revision_id=nvd_revision,
+        extractor_code=NVD_EXTRACTOR,
+        claims_count=len(nvd_claims),
+    )
+    for index, overrides in enumerate(nvd_claims):
+        _seed_nvd_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            record_id=nvd_record,
+            revision_id=nvd_revision,
+            extraction_id=nvd_extraction,
+            source_locator="/configurations/0/nodes/{}/cpeMatch/0".format(index),
+            configuration_context={"configuration_index": index},
+            **overrides,
+        )
+    return vulnerability_id
+
+
+def _trace_claims_by_role(trace):
+    roles = {}
+    for claim in trace["aggregation"]["claims"]:
+        roles.setdefault(claim["semantic_role"], []).append(claim)
+    return roles
+
+
+def test_ubuntu_affected_with_nvd_contextual_claim_stays_affected(tmp_path):
+    """N1: an in-range NVD Claim never changes an Ubuntu AFFECTED verdict."""
+    database = tmp_path / "n1.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id = _seed_mixed_records(
+                connection,
+                cve_id="CVE-2026-91001",
+                nvd_claims=[{}],
+            )
+        _set_inventory(engine, nginx_version="1.2.3")
+
+        result = _run(database, vulnerability_id=vulnerability_id)
+        assert result.status == "affected"
+        assert result.reason_code == "component_affected"
+        assert result.excluded_claims == 0
+        assert result.guard_applied is False
+
+        messages = _outbox(engine)
+        assert len(messages) == 1
+        assert ":affected:" in messages[0]["event_key"]
+
+        trace = _assessments(engine)[0]["decision_trace"]
+        roles = _trace_claims_by_role(trace)
+        (nvd_claim,) = roles["contextual_evidence"]
+        assert nvd_claim["outcome"] == "unknown"
+        assert nvd_claim["reason_code"] == (
+            "contextual_evidence_not_applicability_vote"
+        )
+        (ubuntu_claim,) = roles["product_version_applicability_assertion"]
+        assert ubuntu_claim["outcome"] == "affected"
+    finally:
+        engine.dispose()
+
+
+def test_nvd_contextual_claim_cannot_override_ubuntu_negative(tmp_path):
+    """N2: a would-be affected NVD Claim does not turn NOT_AFFECTED positive."""
+    database = tmp_path / "n2.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id = _seed_mixed_records(
+                connection,
+                cve_id="CVE-2026-91002",
+                nvd_claims=[{"upper_version": "9.9.9"}],
+            )
+        # Beyond the exclusive Ubuntu upper bound 1.2.4, inside the NVD bound.
+        _set_inventory(engine, nginx_version="1.2.5")
+
+        result = _run(database, vulnerability_id=vulnerability_id)
+        assert result.status == "not_affected"
+        assert result.reason_code == "all_components_not_affected"
+        assert result.excluded_claims == 0
+        assert result.guard_applied is False
+        assert _outbox(engine) == []
+
+        trace = _assessments(engine)[0]["decision_trace"]
+        assert trace["aggregation"]["components"][0]["status"] == "NOT_AFFECTED"
+        (nvd_claim,) = _trace_claims_by_role(trace)["contextual_evidence"]
+        assert nvd_claim["outcome"] == "unknown"
+    finally:
+        engine.dispose()
+
+
+def test_nvd_claim_outside_the_product_scope_is_not_selected(tmp_path):
+    """N3: product scope keeps NVD evidence bounded to the tracked product."""
+    database = tmp_path / "n3.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id = _seed_mixed_records(
+                connection,
+                cve_id="CVE-2026-91003",
+                nvd_claims=[
+                    {"product": "http_server", "vendor": "apache"},
+                    {},
+                ],
+            )
+        _set_inventory(engine, nginx_version="1.2.3")
+
+        result = _run(database, vulnerability_id=vulnerability_id)
+        assert result.status == "affected"
+
+        trace = _assessments(engine)[0]["decision_trace"]
+        rows = {row["source_code"]: row for row in trace["scope"]["records"]}
+        assert rows["nvd"]["stored_claims"] == 2
+        assert rows["nvd"]["selected_claims"] == 1
+        assert rows["nvd"]["excluded_claims"] == 0
+        assert len(_trace_claims_by_role(trace)["contextual_evidence"]) == 1
+    finally:
+        engine.dispose()
+
+
+def test_malformed_nvd_claim_does_not_add_a_failure_mode(tmp_path):
+    """N4: deferred tree evaluation tolerates an incomplete NVD Claim."""
+    database = tmp_path / "n4.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id = _seed_mixed_records(
+                connection,
+                cve_id="CVE-2026-91004",
+                nvd_claims=[
+                    {
+                        "parser_status": "incomplete",
+                        "upper_version": None,
+                        "upper_inclusive": None,
+                    }
+                ],
+            )
+        _set_inventory(engine, nginx_version="1.2.3")
+
+        result = _run(database, vulnerability_id=vulnerability_id)
+        assert result.status == "affected"
+        assert result.persisted is True
+
+        (nvd_claim,) = _trace_claims_by_role(
+            _assessments(engine)[0]["decision_trace"]
+        )["contextual_evidence"]
+        assert nvd_claim["outcome"] == "unknown"
+        assert nvd_claim["decision_basis"] == "insufficient_evidence"
+    finally:
+        engine.dispose()
+
+
+def test_nvd_only_claim_is_component_unknown_with_explicit_reason(tmp_path):
+    """N5: contextual evidence alone is insufficient applicability evidence."""
+    database = tmp_path / "n5.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id, identifier_id = _seed_vulnerability(
+                connection, cve_id="CVE-2026-91005"
+            )
+            record_id, revision_id, *_ = _seed_record(
+                connection,
+                source_code="nvd",
+                vulnerability_id=vulnerability_id,
+                identifier_id=identifier_id,
+                external_id="CVE-2026-91005",
+            )
+            extraction_id = _seed_extraction(
+                connection,
+                record_id=record_id,
+                revision_id=revision_id,
+                extractor_code=NVD_EXTRACTOR,
+                claims_count=1,
+            )
+            _seed_nvd_claim(
+                connection,
+                vulnerability_id=vulnerability_id,
+                record_id=record_id,
+                revision_id=revision_id,
+                extraction_id=extraction_id,
+            )
+        _set_inventory(engine, nginx_version="1.2.3")
+
+        result = _run(database, vulnerability_id=vulnerability_id)
+        assert result.status == "unknown"
+        assert result.reason_code == "component_unknown"
+        assert result.aggregation.reason_codes == (
+            "component_unknown",
+        )
+        (product_result,) = result.aggregation.product_results
+        assert product_result.reason_codes == (
+            "insufficient_applicability_evidence",
+        )
+        assert _outbox(engine) == []
+    finally:
+        engine.dispose()
+
+
+def test_adding_an_nvd_claim_supersedes_the_previous_assessment(tmp_path):
+    """N6: selected NVD Claims are fingerprinted inputs (bounded replay)."""
+    database = tmp_path / "n6.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id, identifier_id = _seed_vulnerability(
+                connection, cve_id="CVE-2026-91006"
+            )
+            ubuntu_record, ubuntu_revision, *_ = _seed_record(
+                connection,
+                source_code="ubuntu_oval_cve_resolute",
+                vulnerability_id=vulnerability_id,
+                identifier_id=identifier_id,
+                external_id="oval:com.ubuntu.resolute:def:6",
+            )
+            ubuntu_extraction = _seed_extraction(
+                connection,
+                record_id=ubuntu_record,
+                revision_id=ubuntu_revision,
+                extractor_code=UBUNTU_EXTRACTOR,
+                claims_count=1,
+            )
+            _seed_ubuntu_claims(
+                connection,
+                vulnerability_id=vulnerability_id,
+                record_id=ubuntu_record,
+                revision_id=ubuntu_revision,
+                extraction_id=ubuntu_extraction,
+                products=["nginx"],
+            )
+        _set_inventory(engine, nginx_version="1.2.3")
+
+        first = _run(database, vulnerability_id=vulnerability_id)
+        assert first.status == "affected"
+        first_assessment = _assessments(engine)[0]
+
+        with engine.begin() as connection:
+            nvd_record, nvd_revision, *_ = _seed_record(
+                connection,
+                source_code="nvd",
+                vulnerability_id=vulnerability_id,
+                identifier_id=identifier_id,
+                external_id="CVE-2026-91006",
+            )
+            nvd_extraction = _seed_extraction(
+                connection,
+                record_id=nvd_record,
+                revision_id=nvd_revision,
+                extractor_code=NVD_EXTRACTOR,
+                claims_count=1,
+            )
+            _seed_nvd_claim(
+                connection,
+                vulnerability_id=vulnerability_id,
+                record_id=nvd_record,
+                revision_id=nvd_revision,
+                extraction_id=nvd_extraction,
+            )
+
+        second = _run(database, vulnerability_id=vulnerability_id)
+        assert second.status == "affected"
+        assert second.skipped is False
+        assessments = _assessments(engine)
+        assert len(assessments) == 2
+        assert assessments[1]["supersedes_assessment_id"] == first_assessment["id"]
+        assert assessments[1]["input_fingerprint"] != first_assessment["input_fingerprint"]
     finally:
         engine.dispose()
 
