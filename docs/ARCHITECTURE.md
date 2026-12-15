@@ -1,6 +1,6 @@
 # Architecture
 
-Canonical for data model, applicability rules, events, Outbox and deployment. Stack and modules: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md). Sync: [SYNC_ENGINE.md](SYNC_ENGINE.md). Record storage rules: [SOURCES.md](SOURCES.md). Status: [PROJECT_STATUS.md](PROJECT_STATUS.md).
+Canonical for data model, applicability rules, events and Outbox. Deployment, backup/restore and rollback runbook: [DEPLOYMENT.md](DEPLOYMENT.md). Stack and modules: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md). Sync: [SYNC_ENGINE.md](SYNC_ENGINE.md). Record storage rules: [SOURCES.md](SOURCES.md). Status: [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## Events and notifications
 
@@ -187,6 +187,6 @@ Optional LLM evaluation is separate and manually opted in with explicit provider
 
 ## Backup, restore, deployment
 
-Document consistent SQLite backup (safe snapshot mechanism or stopped state), location/permissions, schedule, and restore verified on a separate copy (integrity + data access). Retention and RPO/RTO are open.
+Approved deployment path: one VPS, Docker Engine + Docker Compose running one-shot application containers (`python:3.13-slim`, UID/GID `10001:10001`, read-only root filesystem, `/tmp` tmpfs 64 MB, resource limits, no published ports, privileged mode, host namespaces or Docker socket). Systemd timers are planned to own scheduled one-shot execution in a later operations step; there is no resident daemon. SQLite uses `DELETE` journal mode only; never enable WAL. Migrations are explicit operator commands, never automatic at container start. Containerized `inventory discover` observes the container, not the Ubuntu host VPS.
 
-One VPS, Python environment, Systemd Timer; Docker not required. OS, process user, directories defined separately. Never connect to or change a real VPS without permission.
+Runtime layout: SQLite at `/var/lib/security-agent/security-agent.sqlite3` bind-mounted from host runtime data; secrets mounted read-only at `/run/secrets/security-agent.env`. Host layout and ownership provisioning, production image tag convention, backup schedule/retention/RPO/RTO/offsite, systemd timer details and host inventory discovery remain open. Canonical runbook including image build/save/load, consistent SQLite backup via `sqlite3.Connection.backup`, verification, restore/promotion preserving the original and rollback rules: [DEPLOYMENT.md](DEPLOYMENT.md). Alembic downgrade is not a production rollback. Never connect to or change a real VPS without permission.

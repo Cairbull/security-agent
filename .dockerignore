@@ -25,9 +25,9 @@ credentials/
 *.db
 *.sqlite
 *.sqlite3
-*.sqlite-journal
-*.sqlite-wal
-*.sqlite-shm
+*.db-*
+*.sqlite-*
+*.sqlite3-*
 
 data/
 logs/
@@ -40,4 +40,6 @@ tmp/
 opencode.jsonc
 AGENTS.md
 docs/
+runtime-data/
+runtime-test/
 runtime-secrets/

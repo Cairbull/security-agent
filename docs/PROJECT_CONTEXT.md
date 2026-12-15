@@ -9,11 +9,13 @@ Personal defensive tool: monitors official vulnerability sources, correlates the
 - Explainable assessment with evidence and explicit uncertainty.
 - Telegram delivery with retries (at-least-once).
 
-Out of MVP: automated inventory (Stage 6), full Nginx config audit (possible future scope), exploitation/PoC, scanning, automatic remediation or VPS config changes, microservices/brokers/k8s/mandatory Docker/web panel. Any scope expansion needs a separate decision.
+Out of MVP: automated inventory (Stage 6), full Nginx config audit (possible future scope), exploitation/PoC, scanning, automatic remediation or VPS config changes, microservices/brokers/k8s, mandatory Docker for local development/tests, web panel. Docker Engine + Compose is the approved VPS deployment path (see [DEPLOYMENT.md](DEPLOYMENT.md)). Any scope expansion needs a separate decision.
 
 ## Stack
 
-Modular monolith · Python >= 3.11 · `httpx` · SQLAlchemy 2 + Alembic · SQLite · Pydantic (planned, not a dependency yet) · CLI + Systemd Timer (Docker optional) · Telegram Bot API (`notify run`, settings via env) · pytest.
+Modular monolith · Python >= 3.11 · `httpx` · SQLAlchemy 2 + Alembic · SQLite (`DELETE` journal mode) · Pydantic (planned, not a dependency yet) · CLI · Docker Engine + Compose one-shot containers (approved VPS deployment path; no daemon) · Systemd Timer (future scheduling, not implemented) · Telegram Bot API (`notify run`, settings via env) · pytest.
+
+Local development and tests run directly in the Python environment; Docker is not required for local tests. Deployment architecture and runbook: [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Testing policy
 
@@ -46,7 +48,8 @@ Scheduled CLI → collectors → source records/revisions with provenance → Vu
 | Need | Read |
 |---|---|
 | Current state, next task, open decisions | [PROJECT_STATUS.md](PROJECT_STATUS.md) |
-| Data model, applicability rules, events, Outbox, deployment | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Data model, applicability rules, events, Outbox architecture | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Deployment, image build/save/load, backup/restore, rollback | [DEPLOYMENT.md](DEPLOYMENT.md) |
 | A specific source, record storage, provenance | [SOURCES.md](SOURCES.md) |
 | Scheduler/Engine, sessions, checkpoints, sync errors | [SYNC_ENGINE.md](SYNC_ENGINE.md) |
 | Network, secrets, logging, untrusted data | [SECURITY_MODEL.md](SECURITY_MODEL.md) |

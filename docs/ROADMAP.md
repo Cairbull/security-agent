@@ -46,8 +46,10 @@ Approve mechanism, VPS, permissions, boundaries first; read-only least-privilege
 
 **Done when:** incomplete/stale snapshot visible; collection changes nothing; uncertain versions/backports stay `unknown`/`needs_review`.
 
-## Stage 7 — Operations and recovery
+## Stage 7 — Operations and recovery (started)
 
 Systemd Timer with overlap protection; status/health summary (collectors, inventory, assessments, Outbox); SQLite backup/restore, permissions, retention, RPO/RTO; ops instructions.
+
+Started — local deployment readiness (2026-12-15, not production deployment): Docker Engine + Compose one-shot deployment path approved and validated locally (image build, rendered Compose limits/isolation, `docker save`/`load`, CLI smoke); consistent SQLite backup/verification/restore/promotion procedure and image vs post-migration rollback documented in [DEPLOYMENT.md](DEPLOYMENT.md); entrypoint hardening implemented and tested — fail-fast checks for missing/unreadable/directory/symlink/non-regular secret paths and a restricted `KEY=VALUE` parser without shell sourcing, with redacted diagnostics and focused/full/Docker smoke validation. Remaining: Systemd timer units/schedules/overlap protection, status/health summary, recovery CLI and full page-error lifecycle, backup scheduling/retention/RPO/RTO/offsite, production image tag convention, host layout/provisioning, host inventory discovery mechanism, VPS production verification.
 
 **Done when:** parallel runs don't corrupt state; backup restored and verified on a separate copy; errors and stale data detectable.

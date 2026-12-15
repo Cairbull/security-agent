@@ -1,6 +1,6 @@
 # Security Model
 
-Canonical for trust boundaries, network safety, secrets and logging. Applicability rules: [ARCHITECTURE.md](ARCHITECTURE.md).
+Canonical for trust boundaries, network safety, secrets and logging. Applicability rules: [ARCHITECTURE.md](ARCHITECTURE.md). Deployment, secret mount permissions and backup/restore procedures: [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Trust boundaries
 
@@ -24,7 +24,7 @@ Concrete timeout, size and redirect budgets are chosen at implementation, finite
 
 ## Secrets and logs
 
-- No tokens, passwords or keys in repo, payloads, migrations, fixtures. Secrets come from protected env/secret config (mechanism undecided); secret files never committed.
+- No tokens, passwords or keys in repo, payloads, migrations, fixtures or the image/build context. Secrets come from a protected host env file bind-mounted read-only at `/run/secrets/security-agent.env` into the one-shot container (owner-only regular file, mode `0600`, readable by UID `10001`); secret files are never committed. The entrypoint requires that path to be a readable regular file (rejecting missing, symlink, directory, non-regular and unreadable paths), parses restricted `KEY=VALUE` lines without shell sourcing or evaluation, rejects malformed/invalid/duplicate entries without printing values, and exports assignments (overriding container environment variables) before `exec`; optional NVD/Telegram/sync settings remain optional, and application-value validation stays in the CLI. Details: [DEPLOYMENT.md](DEPLOYMENT.md).
 - Don't log secrets, secret URLs, `Authorization`, or request/response bodies by default. Mask tokens, secret query params, private keys and sensitive inventory fields — also in diagnostic mode.
 - Logs: run/source IDs, status, time, classified error. Full payloads only for justified diagnostics with safe storage.
 
@@ -33,5 +33,5 @@ Concrete timeout, size and redirect budgets are chosen at implementation, finite
 - Missing component in manual inventory ≠ not installed.
 - Future automated collection: read-only, least privilege, no arbitrary commands, changes or privileged access without approval.
 - Never collect secrets, Nginx config content or user data.
-- DB and backups accessible only to the app's system user; paths/permissions in deployment design.
+- DB and backups accessible only to the app's system user (UID/GID `10001:10001`; directories `0700`, files `0600`). Consistent SQLite backups use `sqlite3.Connection.backup`, are verified and restored to a separate path before promotion; paths, permissions and rollback procedures are defined in [DEPLOYMENT.md](DEPLOYMENT.md).
 - A result retains source, advisory link, vulnerability, component/package version, Evidence and inventory time.
