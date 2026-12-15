@@ -14,4 +14,5 @@ COPY src ./src
 RUN pip install --no-cache-dir -c constraints.txt . \
     && rm -rf /app/src /app/constraints.txt
 USER 10001:10001
-ENTRYPOINT ["security-agent"]
+COPY --chown=10001:10001 --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

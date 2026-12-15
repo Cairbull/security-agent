@@ -40,3 +40,4 @@ tmp/
 opencode.jsonc
 AGENTS.md
 docs/
+runtime-secrets/

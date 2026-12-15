@@ -1,0 +1,15 @@
+services:
+  security-agent:
+    image: security-agent:local
+    volumes:
+      - ./runtime-data:/var/lib/security-agent
+      - ./runtime-secrets/security-agent.env:/run/secrets/security-agent.env:ro
+    mem_limit: 768m
+    cpus: 1.5
+    pids_limit: 256
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    environment:
+      SECURITY_AGENT_DATABASE_PATH: /var/lib/security-agent/security-agent.sqlite3
