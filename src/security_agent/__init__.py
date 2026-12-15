@@ -1,3 +1,6 @@
 """Security Agent application package."""
 
-__version__ = "0.1.0"
+# Single source of truth for the application version. Packaging metadata
+# (pyproject.toml) derives from this value; the production image tag
+# (compose.production.yaml) must match it.
+__version__ = "1.0.0"

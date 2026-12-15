@@ -1,0 +1,23 @@
+# Production Compose configuration for the owner's single VPS.
+#
+# Standalone file: deploy from /opt/security-agent on the VPS, for example
+#   docker compose -f /opt/security-agent/compose.production.yaml run --rm -T security-agent --version
+#
+# The image is built and tagged on a controlled build host as
+# security-agent:<version> (currently 1.0.0) and transferred with docker save/load.
+# Never use the latest tag. Runbook: docs/DEPLOYMENT.md.
+services:
+  security-agent:
+    image: security-agent:1.0.0
+    volumes:
+      - /var/lib/security-agent:/var/lib/security-agent
+      - /etc/security-agent/security-agent.env:/run/secrets/security-agent.env:ro
+    mem_limit: 768m
+    cpus: 1.5
+    pids_limit: 256
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    environment:
+      SECURITY_AGENT_DATABASE_PATH: /var/lib/security-agent/security-agent.sqlite3

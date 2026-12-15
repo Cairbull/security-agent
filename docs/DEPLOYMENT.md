@@ -8,7 +8,7 @@ This document describes the approved deployment architecture and the locally ver
 
 - Verified locally on 2026-12-15 on macOS with Docker 29.10.1 and Docker Compose v5.8.1 (see [Local validation record](#19-local-validation-record)).
 - No production VPS was accessed; no SSH, firewall, systemd, Docker installation, migration, backup, restore, secret change or real Telegram/NVD request was performed against production.
-- No production image tag convention, host directory layout/owner provisioning, backup cadence/retention/offsite policy, RPO/RTO, systemd timer schedule, host inventory discovery mechanism or BeAdmin capability is decided here. Open items remain open in [PROJECT_STATUS.md](PROJECT_STATUS.md).
+- The production image tag convention is decided: `security-agent:<version>` (currently `1.0.0`), never `latest`; the production host paths are fixed in Section 6. Host ownership provisioning method, backup cadence/retention/offsite policy, RPO/RTO, systemd timer schedule, host inventory discovery mechanism and BeAdmin capability remain open in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## 2. Approved deployment architecture
 
@@ -30,7 +30,7 @@ Runtime shape defined by `Dockerfile`, `compose.yaml` and `docker/entrypoint.sh`
 | SQLite journal mode | `DELETE` only; never enable WAL |
 | Migrations | Explicit operator command only; never automatic on container start |
 
-`compose.yaml` currently declares `image: security-agent:local` for local builds. Production must pin an explicitly versioned image reference through the owner's chosen production tag convention and compose override/tag workflow; `latest` must never be used. The exact production tag convention is an open decision (Section 18).
+`compose.yaml` declares `image: security-agent:local` for local development and tests; releases do not change it. `compose.production.yaml` is the standalone production Compose file: it pins `image: security-agent:1.0.0`, uses the absolute host paths in Section 6 and is run from `/opt/security-agent`. The production image tag is `security-agent:<version>`, where `<version>` is `security_agent.__version__` — the single source of truth in `src/security_agent/__init__.py`; `latest` must never be used. Release sequence: bump `__version__`, rebuild and tag `security-agent:<version>`, update the pin in `compose.production.yaml`, and record the release in [CHANGELOG.md](../CHANGELOG.md).
 
 Run application commands as one-shot Compose invocations, for example:
 
@@ -63,6 +63,8 @@ Build on the development machine (or another controlled Docker host) from the re
 # Replace <versioned-image-ref> with the owner-approved versioned tag; never use latest.
 docker build --platform <target-platform> -t <versioned-image-ref> .
 ```
+
+Tag the image with the application version from `src/security_agent/__init__.py` (`security-agent:1.0.0` for this release). The package version installed into the image is read from the same value, so `--version` inside the image must match the tag. The 2026-12-15 local validation used a `-test` suffix (`security-agent:0.1.0-test`) so the local `security-agent:local` tag stayed untouched; that record is historical and unchanged.
 
 The build context is filtered by `.dockerignore`: `.git/`, `.venv/`, caches, build artifacts, `.env`/real env files, credentials/private keys, SQLite databases and sidecars, local runtime data, backups and temporary files are excluded. `runtime-data/`, `runtime-test/` and `runtime-secrets/` are explicitly excluded. Source files needed by the build (and tests needed by any future test stage) remain in the build context; the runtime Dockerfile only installs the application package and packaged migrations.
 
@@ -118,18 +120,24 @@ BeAdmin TAR import is unconfirmed. Do not instruct the owner to rely on BeAdmin 
 
 ## 6. Host layout and permissions
 
-The bind-mount sources are relative to the Compose project directory as declared in `compose.yaml`:
+The bind-mount sources in `compose.yaml` are relative to the local Compose project directory as declared in `compose.yaml`:
 
 - `./runtime-data/` mounts to `/var/lib/security-agent/`. It contains the live database `security-agent.sqlite3` and is the natural host location for `backups/` created by the backup runbook. Backups stored here are outside the image but inside the host data volume; offsite copies/retention are open.
 - `./runtime-secrets/security-agent.env` mounts read-only to `/run/secrets/security-agent.env`. It must be a regular file created by the owner on the host before the first run.
 
-The exact absolute path, directory layout beyond the Compose-relative mounts, and host provisioning method are open decisions. For any actual layout, enforce least privilege:
+Production instead uses the absolute host paths declared in `compose.production.yaml` (approved 2026-12-16):
+
+- `/opt/security-agent/` — Compose project directory on the VPS holding `compose.production.yaml`; it contains no runtime data, secrets or image archives that must be preserved separately.
+- `/var/lib/security-agent/` — runtime data (live database, backups, restore copies), bind-mounted read-write to the same container path.
+- `/etc/security-agent/security-agent.env` — secret file, bind-mounted read-only to `/run/secrets/security-agent.env`.
+
+Ownership provisioning method and preflight automation remain open. For any actual layout, enforce least privilege:
 
 - runtime data directory and backup/restore directories: mode `0700`, owner matching container UID/GID `10001:10001`;
 - live database, backup files and restored copies: mode `0600`, owner matching `10001:10001`;
 - secret file: regular file, mode `0600`, readable by UID `10001`, never in Git and never world-readable.
 
-If a bind-mounted secret source file is missing, Docker can create a directory at the source path. Always check that `runtime-secrets/security-agent.env` is a regular file (`test -f`) before running; never leave a directory there. Compose-relative paths in commands below assume the operator runs from the Compose project directory; use the actual project path if different.
+If a bind-mounted secret source file is missing, Docker can create a directory at the source path. Always check that the secret source is a regular file (`test -f ./runtime-secrets/security-agent.env` locally, `test -f /etc/security-agent/security-agent.env` in production) before running; never leave a directory there. Compose-relative paths in local commands assume the operator runs from the local Compose project directory; production commands use `-f /opt/security-agent/compose.production.yaml` and absolute paths.
 
 ## 7. Secrets and configuration
 
@@ -166,7 +174,7 @@ The host must still provision `runtime-secrets/security-agent.env` as a regular 
 
 ## 9. Database lifecycle and explicit migrations
 
-The only application database is SQLite at `/var/lib/security-agent/security-agent.sqlite3` in the container (host `./runtime-data/security-agent.sqlite3` under the Compose layout). The database journal mode is `DELETE`; never enable WAL. WAL sidecar files are not part of this deployment.
+The only application database is SQLite at `/var/lib/security-agent/security-agent.sqlite3` in the container (host `/var/lib/security-agent/security-agent.sqlite3` in production, `./runtime-data/security-agent.sqlite3` under the local Compose layout). The database journal mode is `DELETE`; never enable WAL. WAL sidecar files are not part of this deployment.
 
 There is no automatic migration at container startup or entrypoint. Apply migrations only as an explicit operator action against the named path, after taking and verifying a backup (Section 14) and ensuring no overlapping application runs:
 
@@ -435,12 +443,13 @@ Post-change checks:
 Open decisions (do not silently resolve in docs or code):
 
 - Docker Engine/Compose installation source on the VPS; BeAdmin capabilities for Compose and TAR import (currently unconfirmed).
-- Exact production image tag convention (versioned, never `latest`) and how the production Compose override pins it.
-- Host absolute directory layout, ownership provisioning method and preflight automation.
+- Host directory ownership provisioning method and preflight automation (absolute paths are decided; see Section 6).
 - Backup schedule/cadence, retention, RPO/RTO and offsite storage; no backup scheduling is implemented.
 - Systemd timer unit names/schedules/overlap protection and host execution user/permissions; Systemd scheduling is not complete.
 - Host inventory discovery mechanism across the container boundary; containerized `inventory discover` observes the container, not the VPS.
 - VPS architecture confirmation for image platform selection.
+
+Decided (2026-12-16) and no longer open: the production image tag convention (`security-agent:<version>`, never `latest`, pinned in `compose.production.yaml`) and the production host paths (`/opt/security-agent`, `/var/lib/security-agent`, `/etc/security-agent/security-agent.env`).
 
 Non-goals of this readiness task: production VPS deployment, SSH/remote changes, firewall/SSH/user/systemd/system package changes, dependency changes, real DB migrations/backups/restores on the owner's local DB, real secret handling, real Telegram/NVD network calls, automatic backup scheduling, a resident scheduler/daemon, WAL mode, and Alembic downgrade as rollback.
 
@@ -464,7 +473,7 @@ Not verified locally: production VPS deployment, real VPS architecture match, Be
 
 - Secret-file validation remains application-value-agnostic: the entrypoint checks file existence/type/readability and restricted syntax, but does not inspect or validate setting values and does not require optional NVD/Telegram values. Verify each deployment's secret file with `check-config` and the invoked command's CLI validation; an owner-only secret file using shell syntax (such as `export`, quotes or expansion) is intentionally rejected.
 - Local image is `linux/arm64`; build for the VPS platform and verify before loading.
-- Compose currently uses local image tag; pin a production versioned tag and keep the previous image for rollback.
+- Compose uses the local `security-agent:local` tag; production pins `security-agent:1.0.0` in `compose.production.yaml`. Keep the previous image for rollback and never deploy `latest`.
 - Containerized `inventory discover` is not host inventory (Section 11); keep manual VPS inventory until the host mechanism is approved.
 - Never copy a live SQLite file; use the documented backup API and verify before relying on a backup. Restore only through a separate verified copy and preserve the original.
 - Never use systemd status/automation claims until timers actually exist and are verified; no deployment or recovery has yet occurred on production.

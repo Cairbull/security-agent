@@ -48,6 +48,7 @@ Scheduled CLI → collectors → source records/revisions with provenance → Vu
 | Need | Read |
 |---|---|
 | Current state, next task, open decisions | [PROJECT_STATUS.md](PROJECT_STATUS.md) |
+| Release contents and notable changes per version | [CHANGELOG.md](../CHANGELOG.md) |
 | Data model, applicability rules, events, Outbox architecture | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Deployment, image build/save/load, backup/restore, rollback | [DEPLOYMENT.md](DEPLOYMENT.md) |
 | A specific source, record storage, provenance | [SOURCES.md](SOURCES.md) |
