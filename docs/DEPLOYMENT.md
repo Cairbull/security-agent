@@ -8,7 +8,7 @@ This document describes the approved deployment architecture and the locally ver
 
 - Verified locally on 2026-12-15 on macOS with Docker 29.10.1 and Docker Compose v5.8.1 (see [Local validation record](#19-local-validation-record)).
 - No production VPS was accessed; no SSH, firewall, systemd, Docker installation, migration, backup, restore, secret change or real Telegram/NVD request was performed against production.
-- The production image tag convention is decided: `security-agent:<version>` (currently `1.0.0`), never `latest`; the production host paths are fixed in Section 6. Host ownership provisioning method, backup cadence/retention/offsite policy, RPO/RTO, systemd timer schedule, host inventory discovery mechanism and BeAdmin capability remain open in [PROJECT_STATUS.md](PROJECT_STATUS.md).
+- The production image tag convention is decided: `security-agent:<version>` (currently `1.1.0`), never `latest`; the production host paths are fixed in Section 6. Local backup retention of the newest 7 backups is implemented by `backup run`; host ownership provisioning method, backup scheduling/cadence, offsite storage, RPO/RTO, systemd timer schedule, host inventory discovery mechanism and BeAdmin capability remain open in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## 2. Approved deployment architecture
 
@@ -30,7 +30,7 @@ Runtime shape defined by `Dockerfile`, `compose.yaml` and `docker/entrypoint.sh`
 | SQLite journal mode | `DELETE` only; never enable WAL |
 | Migrations | Explicit operator command only; never automatic on container start |
 
-`compose.yaml` declares `image: security-agent:local` for local development and tests; releases do not change it. `compose.production.yaml` is the standalone production Compose file: it pins `image: security-agent:1.0.0`, uses the absolute host paths in Section 6 and is run from `/opt/security-agent`. The production image tag is `security-agent:<version>`, where `<version>` is `security_agent.__version__` — the single source of truth in `src/security_agent/__init__.py`; `latest` must never be used. Release sequence: bump `__version__`, rebuild and tag `security-agent:<version>`, update the pin in `compose.production.yaml`, and record the release in [CHANGELOG.md](../CHANGELOG.md).
+`compose.yaml` declares `image: security-agent:local` for local development and tests; releases do not change it. `compose.production.yaml` is the standalone production Compose file: it pins `image: security-agent:1.1.0`, uses the absolute host paths in Section 6 and is run from `/opt/security-agent`. The production image tag is `security-agent:<version>`, where `<version>` is `security_agent.__version__` — the single source of truth in `src/security_agent/__init__.py`; `latest` must never be used. Release sequence: bump `__version__`, rebuild and tag `security-agent:<version>`, update the pin in `compose.production.yaml`, and record the release in [CHANGELOG.md](../CHANGELOG.md).
 
 Run application commands as one-shot Compose invocations, for example:
 
@@ -64,7 +64,7 @@ Build on the development machine (or another controlled Docker host) from the re
 docker build --platform <target-platform> -t <versioned-image-ref> .
 ```
 
-Tag the image with the application version from `src/security_agent/__init__.py` (`security-agent:1.0.0` for this release). The package version installed into the image is read from the same value, so `--version` inside the image must match the tag. The 2026-12-15 local validation used a `-test` suffix (`security-agent:0.1.0-test`) so the local `security-agent:local` tag stayed untouched; that record is historical and unchanged.
+Tag the image with the application version from `src/security_agent/__init__.py` (`security-agent:1.1.0` for this release). The package version installed into the image is read from the same value, so `--version` inside the image must match the tag. The 2026-12-15 local validation used a `-test` suffix (`security-agent:0.1.0-test`) so the local `security-agent:local` tag stayed untouched; that record is historical and unchanged.
 
 The build context is filtered by `.dockerignore`: `.git/`, `.venv/`, caches, build artifacts, `.env`/real env files, credentials/private keys, SQLite databases and sidecars, local runtime data, backups and temporary files are excluded. `runtime-data/`, `runtime-test/` and `runtime-secrets/` are explicitly excluded. Source files needed by the build (and tests needed by any future test stage) remain in the build context; the runtime Dockerfile only installs the application package and packaged migrations.
 
@@ -122,7 +122,7 @@ BeAdmin TAR import is unconfirmed. Do not instruct the owner to rely on BeAdmin 
 
 The bind-mount sources in `compose.yaml` are relative to the local Compose project directory as declared in `compose.yaml`:
 
-- `./runtime-data/` mounts to `/var/lib/security-agent/`. It contains the live database `security-agent.sqlite3` and is the natural host location for `backups/` created by the backup runbook. Backups stored here are outside the image but inside the host data volume; offsite copies/retention are open.
+- `./runtime-data/` mounts to `/var/lib/security-agent/`. It contains the live database `security-agent.sqlite3` and is the natural host location for `backups/` created by the backup runbook. Backups stored here are outside the image but inside the host data volume; `backup run` implements local retention of the newest 7 backups, while offsite copies remain open.
 - `./runtime-secrets/security-agent.env` mounts read-only to `/run/secrets/security-agent.env`. It must be a regular file created by the owner on the host before the first run.
 
 Production instead uses the absolute host paths declared in `compose.production.yaml` (approved 2026-12-16):
@@ -220,11 +220,24 @@ Scheduling is not implemented. Systemd timers are planned to own scheduled runs 
 
 ## 13. Backup procedure (consistent SQLite backup)
 
-Backups are not scheduled by this task; cadence, retention, RPO/RTO and offsite copies remain open. Take a backup before every migration, image upgrade and restore/rollback, and on whatever manual schedule the owner approves.
+Backups are not scheduled yet; cadence, RPO/RTO and offsite copies remain open. Take a backup before every migration, image upgrade and restore/rollback, and on whatever manual schedule the owner approves.
 
-Use the Python standard-library `sqlite3.Connection.backup` API; never copy the live SQLite database with `cp`, `scp` or `tar` while the application may be writing, and never enable WAL. Run the backup when no overlapping sync/assessment/notification command is active; the backup API produces a consistent snapshot and handles source changes, but avoiding concurrent writers keeps the backup point-in-time unambiguous.
+The supported command creates, verifies and prunes a consistent backup in one run:
 
-The target directory is `/var/lib/security-agent/backups/` in the container, corresponding to `runtime-data/backups/` on the host under the Compose layout. Backups are outside the image. Choose a unique backup id, for example a UTC timestamp; the script refuses to overwrite an existing target. Because `--entrypoint python` bypasses the entrypoint's `umask 0077`, the script sets `os.umask(0o077)` and creates directories `0700` and files `0600`:
+```sh
+docker compose run --rm -T security-agent backup run
+```
+
+Defaults: source `/var/lib/security-agent/security-agent.sqlite3` from `SECURITY_AGENT_DATABASE_PATH`, target directory `/var/lib/security-agent/backups/` (host `runtime-data/backups/`), and retention of the newest 7 backups. `--keep N` changes retention and `--backup-dir PATH` changes the target directory. The command:
+
+- opens the source read-only through a SQLite URI with a bounded timeout and uses the Python standard-library `sqlite3.Connection.backup` API; the live database is never written, renamed, truncated or deleted;
+- creates the backup directory `0700` and the backup file `0600`, uses the UTC name `security-agent-<YYYYMMDDTHHMMSSZ>.sqlite3`, refuses to overwrite an existing target, writes to a `.partial` file, verifies it, and publishes it with an atomic link;
+- prints the published path, size, SHA-256 and the verification result;
+- prunes only after the new backup is verified and published, keeping the newest 7 files that match the exact backup name pattern. Unrelated files, `.partial` files, unparseable names and the source database are never deletion targets.
+
+Exit codes: `0` success, `1` backup/verification/retention failure, `2` configuration or usage error. If retention fails, the new verified backup is preserved and the error is reported (exit `1`). Run the command when no overlapping sync/assessment/notification command is active; the backup API produces a consistent snapshot and handles source changes, but avoiding concurrent writers keeps the backup point-in-time unambiguous. No systemd timer, overlap lock or offsite copy is implemented.
+
+If the CLI cannot be used, the equivalent manual fallback is the validated `--entrypoint python` procedure below. Never copy the live SQLite database with `cp`, `scp` or `tar` while the application may be writing, and never enable WAL. Because `--entrypoint python` bypasses the entrypoint's `umask 0077`, the fallback sets `os.umask(0o077)` and creates directories `0700` and files `0600`:
 
 ```sh
 docker compose run --rm -T --entrypoint python security-agent - \
@@ -262,7 +275,18 @@ The backup file and its directory must remain restricted to the app owner (`0600
 
 ## 14. Backup verification
 
-Verify every backup before relying on it (and before/after restore). The verifier checks `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, the expected application tables, a single non-empty `alembic_version` row and `journal_mode=delete`. Keep the expected-table set in sync if a future migration changes the schema; it lists the schema at revision `0016_inventory_codename` (21 tables).
+Verify every backup before relying on it (and before/after restore). The verifier checks `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, that all 21 expected application tables are present (additional tables are allowed), that exactly one non-empty row exists in `alembic_version`, and `journal_mode=delete`. Keep the expected-table set in sync if a future migration changes the schema; it lists the schema at revision `0016_inventory_codename` (21 tables).
+
+The supported command verifies one published backup read-only:
+
+```sh
+docker compose run --rm -T security-agent backup verify \
+  /var/lib/security-agent/backups/security-agent-<backup-id>.sqlite3
+```
+
+It prints verification status (`Expected tables: present (21)`), the actual Alembic revision value, `journal_mode` and confirmation that integrity and foreign-key checks passed. It does not compare the Alembic revision value against a hardcoded expected revision. Exit codes: `0` verified, `1` verification failure. The command never modifies the backup. Inspect the printed Alembic revision and confirm it matches the image/schema being deployed (local validation observed `0016_inventory_codename`). Also confirm file permissions (`0600`) and that the original live database file was not modified by backup/verification.
+
+The equivalent manual fallback is:
 
 ```sh
 docker compose run --rm -T --entrypoint python security-agent - \
@@ -330,8 +354,6 @@ finally:
     con.close()
 PY
 ```
-
-Record the printed Alembic revision and confirm it matches the image/schema being deployed (local validation observed `0016_inventory_codename`). Also confirm file permissions (`0600`) and that the original live database file was not modified by backup/verification.
 
 ## 15. Restore procedure (separate copy, verify, then promote)
 
@@ -444,18 +466,18 @@ Open decisions (do not silently resolve in docs or code):
 
 - Docker Engine/Compose installation source on the VPS; BeAdmin capabilities for Compose and TAR import (currently unconfirmed).
 - Host directory ownership provisioning method and preflight automation (absolute paths are decided; see Section 6).
-- Backup schedule/cadence, retention, RPO/RTO and offsite storage; no backup scheduling is implemented.
+- Backup schedule/cadence, RPO/RTO and offsite storage; no backup scheduling is implemented. Backup creation/verification/retention defaults (newest 7, `/var/lib/security-agent/backups/`) are implemented in `security-agent backup run`; restore remains the manual Section 15 procedure.
 - Systemd timer unit names/schedules/overlap protection and host execution user/permissions; Systemd scheduling is not complete.
 - Host inventory discovery mechanism across the container boundary; containerized `inventory discover` observes the container, not the VPS.
 - VPS architecture confirmation for image platform selection.
 
-Decided (2026-12-16) and no longer open: the production image tag convention (`security-agent:<version>`, never `latest`, pinned in `compose.production.yaml`) and the production host paths (`/opt/security-agent`, `/var/lib/security-agent`, `/etc/security-agent/security-agent.env`).
+Decided (2026-12-16) and no longer open: the production image tag convention (`security-agent:<version>`, never `latest`, pinned in `compose.production.yaml`), the production host paths (`/opt/security-agent`, `/var/lib/security-agent`, `/etc/security-agent/security-agent.env`), and the backup CLI surface (`backup run` / `backup verify`, default directory next to the database, UTC filenames, retention of the newest 7). Scheduling, overlap protection, offsite copies and RPO/RTO remain open.
 
 Non-goals of this readiness task: production VPS deployment, SSH/remote changes, firewall/SSH/user/systemd/system package changes, dependency changes, real DB migrations/backups/restores on the owner's local DB, real secret handling, real Telegram/NVD network calls, automatic backup scheduling, a resident scheduler/daemon, WAL mode, and Alembic downgrade as rollback.
 
 ## 19. Local validation record
 
-Validated on 2026-12-15 on macOS (Docker 29.10.1, Docker Compose v5.8.1, local image test tag `security-agent:0.1.0-test`; `security-agent:local` preserved unchanged):
+Validated on 2026-12-15 (and 2026-12-16 for the backup CLI) on macOS (Docker 29.10.1, Docker Compose v5.8.1, local image test tag `security-agent:0.1.0-test`; `security-agent:local` preserved unchanged):
 
 - Ignore rules: `.dockerignore` now excludes `runtime-data/`, `runtime-test/`, `runtime-secrets/` and SQLite sidecars (`*.db-*`, `*.sqlite-*`, `*.sqlite3-*`); `.gitignore` ignores the same sidecar patterns while keeping `.env.example` tracked and `.env`/`.env.*`/runtime dirs ignored. Verified with `git check-ignore` and build-context checks.
 - Image build (before entrypoint hardening): `docker build -t security-agent:0.1.0-test .` succeeded (cached layers); image is `linux/arm64` (do not assume the VPS architecture matches), Python 3.13.18, SQLite 3.46.1, version `0.1.0`, `User=10001:10001`, entrypoint `/usr/local/bin/entrypoint.sh`. Runtime check confirmed read-only root (`touch /app/...` denied), `/tmp` writable, no `.git`, `.venv`, `.env`, `runtime-data`, `runtime-secrets`, DB or other forbidden context paths in `/app`.
@@ -465,15 +487,16 @@ Validated on 2026-12-15 on macOS (Docker 29.10.1, Docker Compose v5.8.1, local i
 - Entrypoint hardening image build and smoke: rebuilt `security-agent:0.1.0-test` with the hardened entrypoint (`sha256:d1bf42010b6b0e4a69b175dd3dceab1f70ff98600de8edcd0507dc43af282a5d`, `linux/arm64`, `User=10001:10001`, Python 3.13.18, SQLite 3.46.1, version `0.1.0`). With a disposable readable placeholder secret file, one-shot read-only invocations of `--version`, `--help` and `check-config` (with `SECURITY_AGENT_DATABASE_PATH=/tmp/security-agent.sqlite3`) exited 0; literal special-character values and empty optional assignments were accepted for `--help`. Missing mount exited 1 with `required secret file /run/secrets/security-agent.env is missing`; a directory at the secret path exited 1 with a directory diagnostic; malformed content failed at line 2 with `expected KEY=VALUE`; duplicate keys failed at line 3 without printing the key or values; a symlink inside a mounted directory was rejected with `is a symbolic link, not a regular file`. Docker Desktop followed a directly bind-mounted host symlink before the container saw it (macOS host limitation; the mounted-directory symlink test exercises container-side rejection). A mode-000 file in a mounted directory was not exposed/stat-able by Docker Desktop (entrypoint saw it as missing); the direct unit test covers unreadable-file behavior on a real filesystem. Test tag removed after smoke; `security-agent:local` untouched.
 - Compose smoke with a temporary Compose file using disposable paths and the rebuilt test image: repository `docker compose config --quiet` passed; `docker compose run --rm --no-deps security-agent --version` and `check-config` exited 0 with the disposable secret file; a missing bind source was created as a host directory by Compose and the entrypoint exited 1 with the directory diagnostic (no silent skip).
 - Focused checks: `.venv/bin/pytest -q tests/unit/test_entrypoint.py tests/unit/test_cli.py tests/unit/test_config.py` — `34 passed in 0.95s`; `sh -n docker/entrypoint.sh` passed; `git diff --check` passed.
-- Full test suite: `.venv/bin/pytest -q` — `2533 passed in 51.54s` (verified 2026-12-15); entrypoint hardening changed no application source code (`src/` unchanged); it changed `docker/entrypoint.sh`, added `tests/unit/test_entrypoint.py` and updated deployment/status/roadmap/security-model docs.
+- Full test suite: `.venv/bin/pytest -q` — `2569 passed in 52.50s` (verified 2026-12-16, including the 33 new backup tests); entrypoint hardening changed no application source code (`src/` unchanged); it changed `docker/entrypoint.sh`, added `tests/unit/test_entrypoint.py` and updated deployment/status/roadmap/security-model docs.
+- Backup CLI (2026-12-16, local only): `security_agent.backup` service plus `backup run` / `backup verify` CLI implemented and covered by 33 offline tests over temporary migrated databases (`0016_inventory_codename`): creation with unchanged source content and SHA-256, `0700`/`0600` permissions, UTC filenames, overwrite refusal, corrupted/truncated/incomplete-backup rejection, Alembic-row and WAL checks, retention/decoy handling, source protection, prune failure preserving the new backup, failed backups leaving existing backups untouched, default directory resolution, exit codes `0`/`1`/`2`, and a drift-guard test comparing the expected-table constant with the migrated schema. No VPS, production DB, network or provider access; no image rebuild and no version bump (still `1.0.0`, compose pin unchanged).
 
-Not verified locally: production VPS deployment, real VPS architecture match, BeAdmin Compose/TAR behavior, systemd timers, scheduled backups/retention/offsite, real Telegram/NVD requests, production restore, or live local database backup/restore. These require owner access/approval.
+Not verified locally: production VPS deployment, real VPS architecture match, BeAdmin Compose/TAR behavior, systemd timers, scheduled backups and offsite copies, real Telegram/NVD requests, production restore, or live local database backup/restore. These require owner access/approval.
 
 ## 20. Remaining risks and operational checklist
 
 - Secret-file validation remains application-value-agnostic: the entrypoint checks file existence/type/readability and restricted syntax, but does not inspect or validate setting values and does not require optional NVD/Telegram values. Verify each deployment's secret file with `check-config` and the invoked command's CLI validation; an owner-only secret file using shell syntax (such as `export`, quotes or expansion) is intentionally rejected.
 - Local image is `linux/arm64`; build for the VPS platform and verify before loading.
-- Compose uses the local `security-agent:local` tag; production pins `security-agent:1.0.0` in `compose.production.yaml`. Keep the previous image for rollback and never deploy `latest`.
+- Compose uses the local `security-agent:local` tag; production pins `security-agent:1.1.0` in `compose.production.yaml`. Keep the previous image for rollback and never deploy `latest`.
 - Containerized `inventory discover` is not host inventory (Section 11); keep manual VPS inventory until the host mechanism is approved.
 - Never copy a live SQLite file; use the documented backup API and verify before relying on a backup. Restore only through a separate verified copy and preserve the original.
 - Never use systemd status/automation claims until timers actually exist and are verified; no deployment or recovery has yet occurred on production.

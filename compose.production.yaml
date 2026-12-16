@@ -4,11 +4,11 @@
 #   docker compose -f /opt/security-agent/compose.production.yaml run --rm -T security-agent --version
 #
 # The image is built and tagged on a controlled build host as
-# security-agent:<version> (currently 1.0.0) and transferred with docker save/load.
+# security-agent:<version> (currently 1.1.0) and transferred with docker save/load.
 # Never use the latest tag. Runbook: docs/DEPLOYMENT.md.
 services:
   security-agent:
-    image: security-agent:1.0.0
+    image: security-agent:1.1.0
     volumes:
       - /var/lib/security-agent:/var/lib/security-agent
       - /etc/security-agent/security-agent.env:/run/secrets/security-agent.env:ro

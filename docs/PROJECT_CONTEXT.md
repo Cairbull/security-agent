@@ -37,7 +37,8 @@ Scheduled CLI → collectors → source records/revisions with provenance → Vu
 | `inventory` | Manual inventory and snapshots. |
 | `application` | Composition root for source runs. |
 | `config` | Settings and `SyncPolicy` from env vars. |
-| `cli` | Sync, inventory, sources, config validation, DB migrations. |
+| `backup` | Consistent SQLite backup via the Online Backup API: read-only source, `.partial` + verified atomic publish, UTC names, `0600`/`0700` permissions, SHA-256, newest-7 retention scoped to the exact filename pattern. Restore remains manual. |
+| `cli` | Sync, inventory, sources, config validation, DB migrations, backups. |
 | `outbox` | Outbox storage: idempotent append per `(event_key, channel)`, claim of due messages, delivery-state transitions, read helpers, stale-claim recovery. |
 | `assessment notification integration` | Application-level service connecting Assessment persistence, notification event generation, payload serialization and Outbox append inside one caller-owned transaction; wired into the `assess` CLI (Ubuntu-scope runner), not into Sync Engine. |
 | `events` | Notification event generation from Assessment results: one event per `affected`/`needs_review` Assessment, versioned key. No persistence. |

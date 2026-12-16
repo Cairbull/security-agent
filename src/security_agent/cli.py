@@ -22,6 +22,16 @@ from security_agent.application import (
     run_nvd_sync,
     run_ubuntu_assessment,
 )
+from security_agent.backup import (
+    DEFAULT_KEEP,
+    EXPECTED_TABLES,
+    BackupConfigurationError,
+    BackupError,
+    BackupVerificationError,
+    create_backup,
+    default_backup_dir,
+    verify_backup,
+)
 from security_agent.config import ConfigurationError, Settings
 from security_agent.logging_config import configure_logging
 from security_agent.sync.errors import (
@@ -206,6 +216,32 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly confirm the target for non-interactive execution.",
     )
+
+    backup_parser = commands.add_parser(
+        "backup", help="Create and verify consistent SQLite backups."
+    )
+    backup_commands = backup_parser.add_subparsers(
+        dest="backup_command", required=True
+    )
+    backup_run_parser = backup_commands.add_parser(
+        "run", help="Create, verify and prune SQLite backups."
+    )
+    backup_run_parser.add_argument(
+        "--keep",
+        type=_positive_integer,
+        default=DEFAULT_KEEP,
+        help="Number of newest backups to keep (default: {}).".format(DEFAULT_KEEP),
+    )
+    backup_run_parser.add_argument(
+        "--backup-dir",
+        type=Path,
+        default=None,
+        help="Backup directory (default: <database parent>/backups).",
+    )
+    backup_verify_parser = backup_commands.add_parser(
+        "verify", help="Verify an existing SQLite backup."
+    )
+    backup_verify_parser.add_argument("path", type=Path)
 
     from security_agent.outbox.models import OUTBOX_STATUSES
 
@@ -1427,6 +1463,74 @@ def _run_assess_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_backup_command(args: argparse.Namespace) -> int:
+    if args.backup_command == "verify":
+        try:
+            result = verify_backup(args.path)
+        except BackupVerificationError as error:
+            print("Backup verification failed: {}".format(error), file=sys.stderr)
+            return 1
+        except OSError:
+            print(
+                "Backup verification failed: unable to access the backup file.",
+                file=sys.stderr,
+            )
+            return 1
+
+        print("Backup verified.")
+        print("Path: {}".format(result.path))
+        print("Integrity: ok")
+        print("Foreign keys: ok")
+        print("Expected tables: present ({})".format(len(EXPECTED_TABLES)))
+        print("Alembic version: {}".format(result.alembic_version))
+        print("Journal mode: {}".format(result.journal_mode))
+        return 0
+
+    try:
+        settings = Settings.from_env()
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+
+    backup_dir = (
+        args.backup_dir
+        if args.backup_dir is not None
+        else default_backup_dir(settings.database_path)
+    )
+    try:
+        result = create_backup(settings.database_path, backup_dir, keep=args.keep)
+    except BackupConfigurationError as error:
+        print("Backup cannot run: {}".format(error), file=sys.stderr)
+        return 2
+    except BackupError as error:
+        print("Backup failed: {}".format(error), file=sys.stderr)
+        return 1
+    except OSError:
+        print("Backup failed: unable to access the configured paths.", file=sys.stderr)
+        return 1
+
+    print("Backup created: {}".format(result.path))
+    print("Size: {} bytes".format(result.size_bytes))
+    print("SHA-256: {}".format(result.sha256))
+    print("Integrity: ok")
+    print("Foreign keys: ok")
+    print("Expected tables: present ({})".format(len(EXPECTED_TABLES)))
+    print("Alembic version: {}".format(result.verification.alembic_version))
+    print("Journal mode: {}".format(result.verification.journal_mode))
+
+    if result.prune_error is not None:
+        print("Retention failed: {}".format(result.prune_error), file=sys.stderr)
+        print("The new verified backup was preserved.", file=sys.stderr)
+        return 1
+
+    print(
+        "Retention: kept {}; pruned {}.".format(
+            len(result.kept), len(result.pruned)
+        )
+    )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1477,6 +1581,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "db" and args.db_command == "upgrade":
         return _run_database_upgrade(args.database, args.yes)
+
+    if args.command == "backup":
+        return _run_backup_command(args)
 
     parser.print_help()
     return 0
