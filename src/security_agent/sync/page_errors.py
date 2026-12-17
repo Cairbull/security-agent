@@ -1,7 +1,40 @@
-"""Stable page error identity helpers."""
+"""Stable page error identity helpers and retry lifecycle constants."""
+
+from datetime import datetime, timedelta
 
 import hashlib
 import json
+
+
+# First qualifying failure on a page schedules its retry this long after the
+# failure time. A second failure on the same page sets needs_review instead of
+# moving this timestamp; the recovery path is manual (see docs/SYNC_ENGINE.md).
+PAGE_ERROR_RETRY_DELAY = timedelta(minutes=15)
+
+# Only these controlled codes count as page failures for the retry lifecycle.
+# Network, rate-limit, response, cursor, database, extraction, lease,
+# configuration and internal errors never create or advance a page error.
+PAGE_ERROR_QUALIFYING_ERROR_CODES = frozenset(
+    {
+        "COLLECTOR_PARSING_ERROR",
+        "INVALID_COLLECTOR_PAGE",
+        "SOURCE_RECORD_INVALID",
+    }
+)
+
+
+def is_qualifying_page_error_code(error_code: object) -> bool:
+    """Return whether a controlled code counts as a page failure."""
+    return isinstance(error_code, str) and error_code in PAGE_ERROR_QUALIFYING_ERROR_CODES
+
+
+def page_retry_due_at(failure_time: datetime) -> datetime:
+    """Return the deterministic first-retry time for one page failure."""
+    if not isinstance(failure_time, datetime):
+        raise TypeError("failure_time must be a datetime.")
+    if failure_time.tzinfo is None or failure_time.utcoffset() is None:
+        raise ValueError("failure_time must be timezone-aware.")
+    return failure_time + PAGE_ERROR_RETRY_DELAY
 
 
 def cursor_fingerprint(cursor: str | None) -> str:
@@ -36,4 +69,11 @@ def make_page_error_key(
     return hashlib.sha256(identity).hexdigest()
 
 
-__all__ = ["cursor_fingerprint", "make_page_error_key"]
+__all__ = [
+    "PAGE_ERROR_QUALIFYING_ERROR_CODES",
+    "PAGE_ERROR_RETRY_DELAY",
+    "cursor_fingerprint",
+    "is_qualifying_page_error_code",
+    "make_page_error_key",
+    "page_retry_due_at",
+]

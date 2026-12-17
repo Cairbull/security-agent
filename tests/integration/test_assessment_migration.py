@@ -11,7 +11,7 @@ from security_agent.db import create_sqlite_engine
 
 PROJECT_ROOT = Path(__file__).parents[2]
 PREVIOUS_REVISION = "0012_affected_product_claims"
-NEW_REVISION = "0016_inventory_codename"
+NEW_REVISION = "0018_sync_recovery_audit"
 NOW = "2026-01-02T03:04:05.123456Z"
 
 

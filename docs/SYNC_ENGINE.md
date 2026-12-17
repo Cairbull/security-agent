@@ -128,31 +128,41 @@ cursor_fingerprint = SHA256("cursor:text:" + UTF8(cursor)) # cursor is text
 page_error_key = SHA256(UTF8(JSON([session_id, phase, window_index, cursor_fingerprint])))
 ```
 
-Compact JSON, `ensure_ascii=False`; lowercase hex; raw cursor not stored. Different phase/window → different key. First error → retry in 15 min; second on the same page → NVD `needs_review`. Counter not reset by normal SourceRun completion. `needs_review` is a boolean in SourceSyncState; blocks new NVD sessions, other sources continue; exit only via recovery (§9).
+Compact JSON, `ensure_ascii=False`; lowercase hex; raw cursor not stored. Different phase/window → different key. Counter not reset by normal SourceRun completion. `needs_review` is a boolean in SourceSyncState; blocks scheduled sessions until recovery (§9).
+
+**Page-error lifecycle (implemented for scheduled Ubuntu OVAL sessions).** Only `COLLECTOR_PARSING_ERROR`, `INVALID_COLLECTOR_PAGE` and `SOURCE_RECORD_INVALID` qualify; network, rate-limit, response, cursor, database, extraction, lease, configuration and internal errors never count. First qualifying failure: after the page transaction rolls back, the engine records the page error in a separate fenced transaction (lease, running state, session and cursor verified) with `next_retry_at = failure_time + 15 min` from `clock.now()`, preserving session and cursor. The recording is committed before failure finalization, so it survives a finalization failure, and a recording failure never replaces the primary error. Before `next_retry_at` the Scheduler returns `NOT_DUE` (no run acquisition, HTTP or page processing); at/after it, `RETRY_PAGE` retries the exact same page. A second failure on the same page atomically sets `needs_review = 1` and leaves the existing `next_retry_at` unchanged. A successful retry deletes only the matching page-error row transactionally with the page persistence. An existing row for a different page (or a malformed row) fails closed: recording is refused without mutating the row. Automatic recording for the other sources remains unimplemented; their scheduler-side `NOT_DUE`/`RETRY_PAGE` enforcement is unchanged.
 
 **Codes.** Collector: `COLLECTOR_NETWORK_ERROR`, `COLLECTOR_TIMEOUT_ERROR`, `COLLECTOR_RATE_LIMIT_ERROR`, `COLLECTOR_RESPONSE_ERROR`, `COLLECTOR_PARSING_ERROR`, `COLLECTOR_CURSOR_ERROR`. Other: `INVALID_COLLECTOR_PAGE`, `SOURCE_RECORD_INVALID`, `NVD_EXTRACTION_ERROR`, `NGINX_EXTRACTION_ERROR`, `CISA_EXTRACTION_ERROR`, `DATABASE_ERROR` (SQLAlchemy), `CURSOR_CYCLE`, `SYNC_INTERNAL_ERROR`.
 
 **Notifications.** Transient errors grouped with cooldown; parsing and persistence errors notify; integrity/checkpoint errors notify immediately.
 
-## 9. Recovery (target)
+## 9. Recovery (implemented for the Ubuntu OVAL page-error lifecycle)
 
-A legacy cursor without a valid session is not a checkpoint → fail closed. Recovery CLI, operator-confirmed, transactional, with lease/fencing:
-- **resume** — continue the valid session, bounds unchanged;
-- **reset** — close the session in a controlled way, start a new one at the mode's initial position.
+A legacy cursor without a valid session is not a checkpoint → fail closed. Same path required to leave `needs_review`. Automatic reset of state or counters is forbidden.
 
-Same path required to leave `needs_review`. Automatic reset of state or counters is forbidden.
+The operator recovery CLI (`security-agent recovery`) is operator-confirmed, transactional, and audited:
+
+- `recovery show <source>` — read-only diagnostics for any registered source: session id, mode/phase, cursor fingerprint (the raw cursor is never displayed), page-error state, `needs_review`, active run and lease expiry, the Scheduler next-action preview, the five most recent audit events, and detected inconsistencies (reported, never repaired). It exits 0 even when findings are reported.
+- `recovery retry <source> --reason TEXT [--yes]` — clears `needs_review` so the next normal sync retries the exact same page through the regular Scheduler/Engine `RETRY_PAGE` path; session, cursor, page-error identity, committed records and historical runs are preserved. State-only: recovery never invokes the engine, the Scheduler or the network; retry due-ness is re-derived from persisted state at sync time, so no guard is bypassed and the cursor cannot silently advance.
+- `recovery abandon <source> --reason TEXT [--yes]` — gives up a failed session for good: clears the active session, cursor, `needs_review` and the matching page-error state; finalizes an expired orphaned run exactly like the engine's lease-expiry handling (`RUN_INTERRUPTED`, one counted failure); refuses unexpired leases. It never deletes source records, revisions, correlations, claims, assessments, Outbox entries, success timestamps or historical runs, never marks an incomplete snapshot successful, does not enable the source and starts no new sync.
+
+`retry`/`abandon` are restricted to `ubuntu_oval_cve_resolute` (the only source with the implemented page-error lifecycle); other sources fail closed. Preconditions are re-validated inside the action's transaction: `needs_review=1`, valid active session, cursor matching the page-error identity (recomputed `page_error_key` matches the stored key), no unexpired lease. Confirmation follows the `db upgrade` precedent: `--yes` for non-interactive execution or an interactive `[y/N]` prompt on a tty; cancel exits 1, a refused precondition exits 1, usage/config errors exit 2.
+
+Every mutating action commits its state mutation together with one `sync_recovery_audit` event (old session id, phase, window index, cursor fingerprint, failure count, action, relevant run id, operator reason, UTC timestamp) in a single `BEGIN IMMEDIATE` transaction. The audit table is append-only (never updated or deleted) and its downgrade refuses while rows exist.
 
 ## 10. Implementation
 
-**Implemented:** SourceRun, SourceSyncState, SQLite lease/fencing, transactional page + cursor persistence, `SyncContext`, versioned `ActiveSyncSession` codec, `SyncPolicy`, Clock/Sleeper, SyncScheduler, `SqliteSchedulerRepository`, `run_scheduled_sync()`, `SyncStaleDecisionError`, page-error identity/retry/`needs_review` enforcement. Initial/Incremental/Reconciliation lifecycle per §3–5, §7: plan created atomically with lease acquisition; resume validates JSON/version/session ID; per-Fetch fenced checks; terminal finalization (incremental also writes `last_incremental_completed_at`, reconciliation `last_reconciliation_completed_at`). Legacy `run_source_sync` without ScheduleDecision keeps old behavior.
+**Implemented:** SourceRun, SourceSyncState, SQLite lease/fencing, transactional page + cursor persistence, `SyncContext`, versioned `ActiveSyncSession` codec, `SyncPolicy`, Clock/Sleeper, SyncScheduler, `SqliteSchedulerRepository`, `run_scheduled_sync()`, `SyncStaleDecisionError`, page-error identity/retry/`needs_review` enforcement, the scheduled Ubuntu OVAL page-error recording lifecycle of §8 (qualifying-code allowlist, 15-minute cooldown, `NOT_DUE`/`RETRY_PAGE` cycle, second-failure `needs_review`, transactional retry cleanup, fail-closed mismatch refusal), and the operator recovery CLI of §9 (`recovery show/retry/abandon` with atomic `sync_recovery_audit` events). Initial/Incremental/Reconciliation lifecycle per §3–5, §7: plan created atomically with lease acquisition; resume validates JSON/version/session ID; per-Fetch fenced checks; terminal finalization (incremental also writes `last_incremental_completed_at`, reconciliation `last_reconciliation_completed_at`). Legacy `run_source_sync` without ScheduleDecision keeps old behavior and never records page errors.
 
 **Migrations** (never edit existing; present ≠ applied):
 - `0006_source_sync_session_state` — nullable `data_watermark`, `active_sync_session`, `last_reconciliation_upper_bound`; doesn't backfill, touch cursor or `last_success_at`, or assert prior completeness. Old cursor without session needs explicit recovery.
 - `0007_scheduler_state` — `SyncPageError` (page identity, retry metadata).
 - `0008_source_run_diagnostic_context` — safe SourceRun diagnostic context.
+- `0017_page_error_full_snapshot` — widens `ck_sync_page_errors_phase` to include `full_snapshot` via table reconstruction that preserves all rows and the other constraints; downgrade restores the original CHECK and refuses while `full_snapshot` page errors exist.
+- `0018_sync_recovery_audit` — adds the append-only `sync_recovery_audit` table (one durable event per confirmed recovery action, committed with the state mutation in one transaction); stores the cursor fingerprint, never the raw cursor; downgrade refuses while audit events exist.
 
 Statuses: `SourceRun` `running|succeeded|failed`; `SourceSyncState` also `never_run`. No `partial`.
 
-**Not implemented:** recovery CLI; full page-error counter lifecycle; `totalResults` hand-off to Notification Service.
+**Not implemented:** recovery for legacy cursors without a valid session (the §9 resume/reset target); page-error recording for sources other than scheduled Ubuntu OVAL sessions; recovery CLI for sources other than `ubuntu_oval_cve_resolute`; `totalResults` hand-off to Notification Service.
 
 **Limit:** deadline is checked after Fetch and after persistence; it can't interrupt a blocking `fetch_page()`. If pages remain, SourceRun ends with the saved cursor.

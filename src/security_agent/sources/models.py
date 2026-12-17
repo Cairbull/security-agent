@@ -14,6 +14,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from security_agent.inventory.models import Base, utc_timestamp
+from security_agent.outbox.models import utc_timestamp_format_check
 
 
 class Source(Base):
@@ -133,7 +134,8 @@ class SyncPageError(Base):
             name="ck_sync_page_errors_session_id_nonempty",
         ),
         CheckConstraint(
-            "phase IN ('initial_history', 'initial_catchup', 'incremental', 'reconciliation')",
+            "phase IN ('initial_history', 'initial_catchup', 'incremental', "
+            "'reconciliation', 'full_snapshot')",
             name="ck_sync_page_errors_phase",
         ),
         CheckConstraint("window_index >= 0", name="ck_sync_page_errors_window_index"),
@@ -158,6 +160,78 @@ class SyncPageError(Base):
     last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)
     updated_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class SyncRecoveryAudit(Base):
+    """Append-only audit history of confirmed operator recovery actions.
+
+    One row per ``recovery retry``/``recovery abandon``, committed in the same
+    caller-owned SQLite transaction as the recovery state mutation. The row
+    records the abandoned/retried session identity without the raw cursor:
+    only the SHA-256 cursor fingerprint is stored. Rows are never updated or
+    deleted; the downgrade of migration 0018 refuses while rows exist.
+    """
+
+    __tablename__ = "sync_recovery_audit"
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('retry', 'abandon')",
+            name="ck_sync_recovery_audit_action",
+        ),
+        CheckConstraint(
+            "length(trim(session_id)) > 0",
+            name="ck_sync_recovery_audit_session_id_nonempty",
+        ),
+        CheckConstraint(
+            "phase IN ('initial_history', 'initial_catchup', 'incremental', "
+            "'reconciliation', 'full_snapshot')",
+            name="ck_sync_recovery_audit_phase",
+        ),
+        CheckConstraint(
+            "window_index >= 0", name="ck_sync_recovery_audit_window_index"
+        ),
+        CheckConstraint(
+            "failure_count >= 1", name="ck_sync_recovery_audit_failure_count"
+        ),
+        CheckConstraint(
+            "length(cursor_fingerprint) = 64 AND "
+            "cursor_fingerprint NOT GLOB '*[^0-9a-f]*'",
+            name="ck_sync_recovery_audit_cursor_fingerprint_sha256_hex",
+        ),
+        CheckConstraint(
+            "length(trim(operator_reason)) > 0",
+            name="ck_sync_recovery_audit_operator_reason_nonempty",
+        ),
+        CheckConstraint(
+            utc_timestamp_format_check("created_at"),
+            name="ck_sync_recovery_audit_created_at_utc_format",
+        ),
+        ForeignKeyConstraint(
+            ["source_id"],
+            ["source.id"],
+            ondelete="RESTRICT",
+            name="fk_sync_recovery_audit_source",
+        ),
+        ForeignKeyConstraint(
+            ["run_id", "source_id"],
+            ["source_run.id", "source_run.source_id"],
+            ondelete="RESTRICT",
+            name="fk_sync_recovery_audit_run_source",
+        ),
+        Index("ix_sync_recovery_audit_source", "source_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    phase: Mapped[str] = mapped_column(String(32), nullable=False)
+    window_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    cursor_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    run_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    operator_reason: Mapped[str] = mapped_column(String(512), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
 class SourceRun(Base):

@@ -275,7 +275,7 @@ The backup file and its directory must remain restricted to the app owner (`0600
 
 ## 14. Backup verification
 
-Verify every backup before relying on it (and before/after restore). The verifier checks `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, that all 21 expected application tables are present (additional tables are allowed), that exactly one non-empty row exists in `alembic_version`, and `journal_mode=delete`. Keep the expected-table set in sync if a future migration changes the schema; it lists the schema at revision `0016_inventory_codename` (21 tables).
+Verify every backup before relying on it (and before/after restore). The verifier checks `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, that all 22 expected application tables are present (additional tables are allowed), that exactly one non-empty row exists in `alembic_version`, and `journal_mode=delete`. Keep the expected-table set in sync if a future migration changes the schema; it lists the schema at revision `0018_sync_recovery_audit` (22 tables).
 
 The supported command verifies one published backup read-only:
 
@@ -284,7 +284,7 @@ docker compose run --rm -T security-agent backup verify \
   /var/lib/security-agent/backups/security-agent-<backup-id>.sqlite3
 ```
 
-It prints verification status (`Expected tables: present (21)`), the actual Alembic revision value, `journal_mode` and confirmation that integrity and foreign-key checks passed. It does not compare the Alembic revision value against a hardcoded expected revision. Exit codes: `0` verified, `1` verification failure. The command never modifies the backup. Inspect the printed Alembic revision and confirm it matches the image/schema being deployed (local validation observed `0016_inventory_codename`). Also confirm file permissions (`0600`) and that the original live database file was not modified by backup/verification.
+It prints verification status (`Expected tables: present (22)`), the actual Alembic revision value, `journal_mode` and confirmation that integrity and foreign-key checks passed. It does not compare the Alembic revision value against a hardcoded expected revision. Exit codes: `0` verified, `1` verification failure. The command never modifies the backup. Inspect the printed Alembic revision and confirm it matches the image/schema being deployed (local validation observed `0016_inventory_codename`). Also confirm file permissions (`0600`) and that the original live database file was not modified by backup/verification.
 
 The equivalent manual fallback is:
 
@@ -313,6 +313,7 @@ EXPECTED_TABLES = {
     "source_run",
     "source_sync_state",
     "sync_page_errors",
+    "sync_recovery_audit",
     "system_state",
     "vulnerability",
     "vulnerability_identifier",

@@ -28,12 +28,12 @@ occurred.
     file and leaves existing backups untouched.
   - Successful output includes the published path, size and SHA-256.
   - Verification runs `PRAGMA integrity_check`, `PRAGMA foreign_key_check`,
-    requires all 21 expected tables from schema revision
-    `0016_inventory_codename` (extra tables allowed), requires exactly one
-    non-empty `alembic_version` row, and requires `journal_mode=delete`. It
-    does not enforce a specific Alembic revision value; the actual value is
-    reported for manual comparison. A drift-guard test keeps the table constant
-    aligned with the migrated schema.
+    requires all expected tables from the migrated schema (extra tables
+    allowed; 22 tables as of revision `0018_sync_recovery_audit`), requires
+    exactly one non-empty `alembic_version` row, and requires
+    `journal_mode=delete`. It does not enforce a specific Alembic revision
+    value; the actual value is reported for manual comparison. A drift-guard
+    test keeps the table constant aligned with the migrated schema.
   - Retention keeps the newest 7 backups by default and prunes only after the
     new backup is verified and published. Only files matching the exact
     backup name pattern with valid timestamps are candidates; unrelated files,
@@ -45,12 +45,58 @@ occurred.
   (`/var/lib/security-agent/backups/` in production). Exit codes: `0` success,
   `1` backup/verification/retention failure, `2` configuration or usage error.
   No new environment variables, dependencies, or `backup list` command.
+- **Ubuntu OVAL sync CLI**: `security-agent sync ubuntu_oval [--until-complete]
+  [--max-runs N]` (alias `ubuntu-oval`, default `--max-runs 1000`), reusing
+  `application.run_ubuntu_oval_sync`, the Scheduler and Sync Engine. Single-run
+  output includes run ID, counts, session status and the post-sync assessment
+  summary; Scheduler skips exit 0, sync/configuration/usage errors exit 2 and
+  interrupt exits 130. Does not enable the source or change scheduling.
 - **Tests**: offline service and CLI tests over temporary migrated databases
   covering successful creation, unchanged source (content and SHA-256),
   permissions, corrupted/truncated/incomplete backups, missing or multiple
   Alembic rows, WAL rejection, overwrite refusal, retention and decoy files,
   source protection, prune failure, failed-backup no-prune, default directory
   and CLI exit codes. No network, provider, VPS or production database access.
+- **Tests**: Ubuntu OVAL CLI unit and integration coverage over mocked HTTP and
+  temporary SQLite; no real API or provider calls.
+- **Page-error lifecycle for scheduled Ubuntu OVAL sessions**: migration
+  `0017_page_error_full_snapshot` widens `ck_sync_page_errors_phase` to include
+  `full_snapshot` (table reconstruction preserves all rows and constraints;
+  downgrade restores the original CHECK and refuses `full_snapshot` rows).
+  Qualifying failures (`COLLECTOR_PARSING_ERROR`, `INVALID_COLLECTOR_PAGE`,
+  `SOURCE_RECORD_INVALID`) of scheduled Ubuntu OVAL runs are recorded in a
+  separate fenced transaction before failure finalization: first failure sets
+  a 15-minute retry cooldown preserving session/cursor; the Scheduler returns
+  `NOT_DUE` until due and `RETRY_PAGE` for the exact page afterwards; a second
+  failure on the same page atomically sets `needs_review` while the retry
+  timestamp stays; a successful retry deletes the row with the page
+  persistence; mismatched rows fail closed. Network/rate-limit/response/
+  cursor/database/extraction/lease/config/internal errors and other sources
+  never record page errors. No production database was touched.
+- **Operator recovery CLI for Ubuntu OVAL page errors**: migration
+  `0018_sync_recovery_audit` adds the append-only `sync_recovery_audit` table
+  (one durable event per confirmed action, committed with the state mutation
+  in one `BEGIN IMMEDIATE` transaction; stores the cursor fingerprint, never
+  the raw cursor; downgrade refuses while audit events exist).
+  `security-agent recovery show <source>` is read-only diagnostics for any
+  registered source (session, mode/phase, cursor fingerprint, page-error
+  state, `needs_review`, active run/lease, Scheduler next-action preview, five
+  most recent audit events, and detected inconsistencies reported but never
+  repaired; exits 0 even with findings). `recovery retry` and `recovery
+  abandon` are restricted to `ubuntu_oval_cve_resolute`, require `--reason`
+  and operator confirmation (`--yes` or interactive `[y/N]`, following the
+  `db upgrade` precedent), and re-validate preconditions inside the mutating
+  transaction. `retry` is state-only: it clears `needs_review` so the next
+  normal `sync ubuntu_oval` retries the exact same page through the regular
+  Scheduler/Engine `RETRY_PAGE` path, preserving session/cursor/page-error
+  identity/committed records/historical runs; recovery never invokes the
+  engine or the network. `abandon` clears the session/cursor/`needs_review`/
+  matching page-error, finalizes an expired orphaned run like the engine's
+  lease-expiry handling (`RUN_INTERRUPTED`, one counted failure), refuses
+  unexpired leases, and never deletes records/revisions/correlations/claims/
+  assessments/outbox/success timestamps/historical runs, never marks an
+  incomplete snapshot successful, does not enable the source and starts no new
+  sync. No production database was touched.
 
 ### Documentation
 
@@ -63,6 +109,10 @@ occurred.
   [docs/PROJECT_CONTEXT.md](docs/PROJECT_CONTEXT.md) and
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) record the implemented backup
   surface and what remains open.
+- [docs/SYNC_ENGINE.md](docs/SYNC_ENGINE.md) §9–§10 record the implemented
+  recovery CLI and migration `0018_sync_recovery_audit`;
+  [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) §14 lists the 22-table expected
+  set at revision `0018`.
 
 ### Not included
 

@@ -80,7 +80,7 @@ def test_0003_upgrades_existing_0002_database_without_losing_registry_or_invento
             ).one() == (1, "failed", "keep-me")
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-                ).scalar_one() == "0016_inventory_codename"
+                ).scalar_one() == "0018_sync_recovery_audit"
     finally:
         engine.dispose()
 

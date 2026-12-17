@@ -31,7 +31,7 @@ Scheduled CLI → collectors → source records/revisions with provenance → Vu
 |---|---|
 | `collectors` | Fetch one page from one source. Stateless: no DB, `SourceRun` or scheduling. |
 | `sources` | Registry, append-only records/revisions, run/status history. |
-| `sync` | `SyncScheduler`, `SyncEngine`, lease/fencing, sessions, windows, checkpoints, page errors. |
+| `sync` | `SyncScheduler`, `SyncEngine`, lease/fencing, sessions, windows, checkpoints, page errors, operator recovery (`recovery` CLI with audit). |
 | `vulnerability` | Correlation to vulnerabilities; Affected Product claim extraction. |
 | `assessment` | Claim selection, product/version matching, evaluation, evidence, persistence. |
 | `inventory` | Manual inventory and snapshots. |

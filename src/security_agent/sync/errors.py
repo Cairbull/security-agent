@@ -51,7 +51,7 @@ _DIAGNOSTIC_CATEGORIES = frozenset(
     }
 )
 _DIAGNOSTIC_PHASES = frozenset(
-    {"initial_history", "initial_catchup", "incremental", "reconciliation"}
+    {"initial_history", "initial_catchup", "incremental", "reconciliation", "full_snapshot"}
 )
 
 

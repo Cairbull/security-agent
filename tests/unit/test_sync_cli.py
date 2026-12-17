@@ -7,6 +7,8 @@ from security_agent.application import (
     NvdSourceNotRegisteredError,
     NvdSyncResult,
     PostSyncAssessmentSummary,
+    UbuntuOvalSourceNotRegisteredError,
+    UbuntuOvalSyncResult,
 )
 from security_agent.config import ConfigurationError, Settings
 from security_agent.sync.errors import SyncExecutionError
@@ -38,6 +40,22 @@ def _cisa_decision(
 ):
     return ScheduleDecision(
         source_id=2, action=action, reason=reason, session_id=session_id
+    )
+
+
+def _ubuntu_decision(
+    action=ScheduleAction.START_INITIAL,
+    *,
+    reason="initial_ubuntu_oval_snapshot_not_completed",
+    session_id=None,
+    page_error_key=None,
+):
+    return ScheduleDecision(
+        source_id=4,
+        action=action,
+        reason=reason,
+        session_id=session_id,
+        page_error_key=page_error_key,
     )
 
 
@@ -763,3 +781,426 @@ def test_until_complete_ctrl_c_during_run_excludes_interrupted_run_totals(
     assert "Records received: 7" in captured.out
     assert "Session status: interrupted" in captured.out
     assert "Session status: complete" not in captured.out
+
+
+def test_sync_ubuntu_oval_is_registered_with_until_complete_options(capsys):
+    parsed = cli._build_parser().parse_args(
+        ["sync", "ubuntu_oval", "--until-complete", "--max-runs", "4"]
+    )
+
+    assert parsed.command == "sync"
+    assert parsed.sync_command == "ubuntu_oval"
+    assert parsed.until_complete is True
+    assert parsed.max_runs == 4
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["sync", "ubuntu_oval", "--max-runs", "0"])
+    assert exc_info.value.code == 2
+    assert "positive integer" in capsys.readouterr().err
+
+
+def test_sync_ubuntu_oval_accepts_hyphenated_alias(monkeypatch, capsys):
+    parsed = cli._build_parser().parse_args(["sync", "ubuntu-oval"])
+
+    assert parsed.command == "sync"
+    assert parsed.sync_command == "ubuntu-oval"
+    assert parsed.until_complete is False
+    assert parsed.max_runs == 1000
+
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    run_calls = []
+
+    def run(actual_settings):
+        run_calls.append(actual_settings)
+        return UbuntuOvalSyncResult(
+            _ubuntu_decision(),
+            _sync_result(source_code="ubuntu_oval_cve_resolute"),
+        )
+
+    monkeypatch.setattr(cli, "run_ubuntu_oval_sync", run)
+
+    result = cli.main(["sync", "ubuntu-oval"])
+
+    assert result == 0
+    assert run_calls == [settings]
+    assert "Ubuntu OVAL synchronization completed." in capsys.readouterr().out
+
+
+def test_sync_ubuntu_oval_success_loads_settings_once(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    calls = _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = UbuntuOvalSyncResult(
+        _ubuntu_decision(),
+        _sync_result(source_code="ubuntu_oval_cve_resolute", session_pending=False),
+    )
+    run_calls = []
+
+    def run(actual_settings):
+        run_calls.append(actual_settings)
+        return outcome
+
+    monkeypatch.setattr(cli, "run_ubuntu_oval_sync", run)
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert calls == [True]
+    assert run_calls == [settings]
+    assert "Ubuntu OVAL synchronization completed" in output
+    assert "Run ID: 42" in output
+    assert "Session continues: no" in output
+
+
+def test_sync_ubuntu_oval_renders_post_sync_assessment_summary(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = UbuntuOvalSyncResult(
+        _ubuntu_decision(),
+        _sync_result(source_code="ubuntu_oval_cve_resolute", session_pending=False),
+        PostSyncAssessmentSummary(
+            status="completed",
+            inventory_snapshot_id=7,
+            considered_vulnerabilities=3,
+            persisted_assessments=1,
+            unchanged_assessments=1,
+            skipped_assessments=1,
+            failed_assessments=0,
+        ),
+    )
+    monkeypatch.setattr(cli, "run_ubuntu_oval_sync", lambda _settings: outcome)
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert (
+        "Post-sync Assessment: completed; snapshot=7; considered=3; "
+        "persisted=1; unchanged=1; skipped=1; failed=0" in output
+    )
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (ScheduleAction.NOT_DUE, "ubuntu_oval_full_snapshot_not_due"),
+        (ScheduleAction.SOURCE_DISABLED, "source_disabled"),
+        (ScheduleAction.NEEDS_REVIEW, "operator_review_required"),
+    ],
+)
+def test_sync_ubuntu_oval_scheduler_skip_returns_zero(
+    monkeypatch, capsys, action, reason
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: UbuntuOvalSyncResult(
+            _ubuntu_decision(action, reason=reason), None
+        ),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert "Ubuntu OVAL synchronization skipped" in output
+    assert "Action: {}".format(action.value) in output
+    assert "Reason: {}".format(reason) in output
+
+
+def test_sync_ubuntu_oval_retry_page_renders_session_id(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = UbuntuOvalSyncResult(
+        _ubuntu_decision(
+            ScheduleAction.RETRY_PAGE,
+            reason="page_retry_due",
+            session_id="ubuntu-session-1",
+            page_error_key="ubuntu-page-error-1",
+        ),
+        _sync_result(
+            source_code="ubuntu_oval_cve_resolute", session_pending=True
+        ),
+    )
+    monkeypatch.setattr(cli, "run_ubuntu_oval_sync", lambda _settings: outcome)
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert "Session ID: ubuntu-session-1" in output
+    assert "Session continues: yes" in output
+
+
+def test_sync_ubuntu_oval_unregistered_source_returns_two(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: (_ for _ in ()).throw(
+            UbuntuOvalSourceNotRegisteredError("private registry detail")
+        ),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Ubuntu OVAL is not registered" in captured.err
+    assert "private registry detail" not in captured.err
+
+
+def test_sync_ubuntu_oval_configuration_error_returns_two(monkeypatch, capsys):
+    def invalid_configuration(cls):
+        raise ConfigurationError("invalid secret configuration value")
+
+    monkeypatch.setattr(
+        cli.Settings, "from_env", classmethod(invalid_configuration)
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: pytest.fail("Application must not run."),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Invalid application configuration" in captured.err
+    assert "secret" not in captured.err
+
+
+def test_sync_ubuntu_oval_missing_database_returns_two(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: (_ for _ in ()).throw(FileNotFoundError("private path")),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "database file was not found" in captured.err
+    assert "private path" not in captured.err
+
+
+def test_sync_ubuntu_oval_sync_error_returns_two(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: (_ for _ in ()).throw(
+            SyncExecutionError("ubuntu_oval_cve_resolute", 42, "COLLECTOR_NETWORK_ERROR")
+        ),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Ubuntu OVAL synchronization failed" in captured.err
+    assert "COLLECTOR_NETWORK_ERROR" in captured.err
+
+
+def test_sync_ubuntu_oval_sqlalchemy_error_returns_two_without_details(
+    monkeypatch, capsys
+):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: (_ for _ in ()).throw(
+            SQLAlchemyError("database secret details")
+        ),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Ubuntu OVAL database operation failed" in captured.err
+    assert "database secret details" not in captured.err
+
+
+def test_sync_ubuntu_oval_until_complete_runs_until_session_is_terminal(
+    monkeypatch, capsys
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    outcomes = iter(
+        [
+            UbuntuOvalSyncResult(
+                _ubuntu_decision(),
+                _sync_result(
+                    source_code="ubuntu_oval_cve_resolute",
+                    records_received=3,
+                    records_processed=3,
+                    records_created=3,
+                    records_updated=0,
+                    session_pending=True,
+                ),
+            ),
+            UbuntuOvalSyncResult(
+                _ubuntu_decision(
+                    ScheduleAction.CONTINUE_SESSION,
+                    reason="active_session",
+                    session_id="ubuntu-session",
+                ),
+                _sync_result(
+                    source_code="ubuntu_oval_cve_resolute",
+                    records_received=2,
+                    records_processed=2,
+                    records_created=1,
+                    records_updated=1,
+                    session_pending=False,
+                ),
+            ),
+        ]
+    )
+    monkeypatch.setattr(cli, "run_ubuntu_oval_sync", lambda _settings: next(outcomes))
+
+    result = cli.main(["sync", "ubuntu_oval", "--until-complete", "--max-runs", "2"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert output.count("Ubuntu OVAL synchronization pass ") == 2
+    assert "Records received: 5" in output
+    assert "Session status: complete" in output
+
+
+def test_sync_ubuntu_oval_until_complete_stops_on_not_due(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: UbuntuOvalSyncResult(
+            _ubuntu_decision(
+                ScheduleAction.NOT_DUE, reason="ubuntu_oval_full_snapshot_not_due"
+            ),
+            None,
+        ),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "Action: {}".format(ScheduleAction.NOT_DUE.value) in captured.out
+    assert "not started (NOT_DUE)" in captured.out
+
+
+def test_sync_ubuntu_oval_until_complete_stops_on_disabled_source(
+    monkeypatch, capsys
+):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: UbuntuOvalSyncResult(
+            _ubuntu_decision(ScheduleAction.SOURCE_DISABLED, reason="source_disabled"),
+            None,
+        ),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Action: {}".format(ScheduleAction.SOURCE_DISABLED.value) in captured.out
+    assert "not confirmed complete" in captured.err
+    assert "Session status: incomplete (stopped: {})".format(
+        ScheduleAction.SOURCE_DISABLED.value
+    ) in captured.out
+
+
+def test_sync_ubuntu_oval_until_complete_stops_at_max_runs(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    sleep_calls = []
+    monkeypatch.setattr(cli.time, "sleep", sleep_calls.append)
+    calls = []
+
+    def run(_settings):
+        calls.append(True)
+        return UbuntuOvalSyncResult(
+            _ubuntu_decision(),
+            _sync_result(
+                source_code="ubuntu_oval_cve_resolute",
+                source_run_id=42 + len(calls),
+                session_pending=True,
+            ),
+        )
+
+    monkeypatch.setattr(cli, "run_ubuntu_oval_sync", run)
+
+    result = cli.main(
+        ["sync", "ubuntu_oval", "--until-complete", "--max-runs", "2"]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert calls == [True, True]
+    assert sleep_calls == [1]
+    assert "max-runs limit (2) reached" in captured.err
+    assert "Runs: 2" in captured.out
+    assert "Session status: incomplete (max-runs reached)" in captured.out
+
+
+def test_sync_ubuntu_oval_until_complete_ctrl_c_returns_130(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    calls = []
+    monkeypatch.setattr(
+        cli,
+        "run_ubuntu_oval_sync",
+        lambda _settings: (
+            calls.append(True),
+            UbuntuOvalSyncResult(
+                _ubuntu_decision(),
+                _sync_result(
+                    source_code="ubuntu_oval_cve_resolute", session_pending=True
+                ),
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        cli.time,
+        "sleep",
+        lambda _seconds: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+
+    result = cli.main(["sync", "ubuntu_oval", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 130
+    assert calls == [True]
+    assert "interrupted" in captured.err
+    assert "Session status: interrupted" in captured.out

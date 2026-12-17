@@ -29,7 +29,7 @@ _BACKUP_NAME_PATTERN = re.compile(
     )
 )
 
-# Schema at Alembic revision 0016_inventory_codename. Update this set together
+# Schema at Alembic revision 0018_sync_recovery_audit. Update this set together
 # with a migration that changes the schema; the drift-guard test fails otherwise.
 EXPECTED_TABLES = frozenset(
     {
@@ -50,6 +50,7 @@ EXPECTED_TABLES = frozenset(
         "source_run",
         "source_sync_state",
         "sync_page_errors",
+        "sync_recovery_audit",
         "system_state",
         "vulnerability",
         "vulnerability_identifier",

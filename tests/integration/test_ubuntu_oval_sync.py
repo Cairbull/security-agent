@@ -15,7 +15,7 @@ import httpx
 import pytest
 from sqlalchemy import select, text
 
-from security_agent import application
+from security_agent import application, cli
 from security_agent.collectors import ubuntu_oval
 from security_agent.collectors.ubuntu_oval import UBUNTU_OVAL_FEED_URL
 from security_agent.config import Settings
@@ -34,6 +34,7 @@ from security_agent.vulnerability.models import (
 
 NOW = datetime(2026, 1, 10, tzinfo=timezone.utc)
 SOURCE_CODE = "ubuntu_oval_cve_resolute"
+_ORIGINAL_SETTINGS_FROM_ENV = Settings.from_env
 
 _OVAL_NS_DECL = 'xmlns="http://oval.mitre.org/XMLSchema/oval-definitions-5"'
 _LINUX_NS_DECL = (
@@ -493,6 +494,141 @@ def test_malformed_feed_fails_run_and_preserves_last_success(
     assert clients[0].is_closed
     assert _record_rows(inventory_engine) == []
 
+    status, last_success_at, cursor = _state_row(inventory_engine)
+    assert status == "failed"
+    assert last_success_at == previous_success
+    assert cursor is None
+
+def _run_cli(monkeypatch, database_path, argv):
+    settings = _ORIGINAL_SETTINGS_FROM_ENV(
+        {"SECURITY_AGENT_DATABASE_PATH": str(database_path)}
+    )
+    monkeypatch.setattr(
+        cli.Settings,
+        "from_env",
+        classmethod(lambda cls: settings),
+    )
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    return cli.main(argv)
+
+
+def test_cli_sync_ubuntu_oval_initial_snapshot_and_repeat_skip(
+    inventory_database, inventory_engine, monkeypatch, capsys
+):
+    _enable_source(inventory_engine)
+    monkeypatch.setattr(application, "SystemClock", lambda: FakeClock(NOW))
+    monkeypatch.setattr(ubuntu_oval, "UBUNTU_OVAL_PAGE_SIZE", 2)
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, content=bz2.compress(_feed_xml().encode()))
+
+    _mock_http(monkeypatch, handler)
+
+    first = _run_cli(
+        monkeypatch, inventory_database, ["sync", "ubuntu_oval"]
+    )
+
+    first_output = capsys.readouterr()
+    assert first == 0
+    assert "Ubuntu OVAL synchronization completed." in first_output.out
+    assert "Run ID:" in first_output.out
+    assert "Records received: 3" in first_output.out
+    assert "Created: 3" in first_output.out
+    assert len(requests) == 1
+    assert requests[0].url == UBUNTU_OVAL_FEED_URL
+    status, last_success_at, cursor = _state_row(inventory_engine)
+    assert status == "succeeded"
+    assert last_success_at is not None
+    assert cursor is None
+
+    second = _run_cli(
+        monkeypatch, inventory_database, ["sync", "ubuntu-oval"]
+    )
+
+    second_output = capsys.readouterr()
+    assert second == 0
+    assert "Ubuntu OVAL synchronization skipped." in second_output.out
+    assert "Action: NOT_DUE" in second_output.out
+    assert "Reason: ubuntu_oval_full_snapshot_not_due" in second_output.out
+    assert len(requests) == 1
+    assert len(_record_rows(inventory_engine)) == 3
+
+
+def test_cli_sync_ubuntu_oval_disabled_source_makes_no_request(
+    inventory_database, monkeypatch, capsys
+):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, content=b"unexpected")
+
+    _mock_http(monkeypatch, handler)
+
+    result = _run_cli(
+        monkeypatch, inventory_database, ["sync", "ubuntu_oval"]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "Ubuntu OVAL synchronization skipped." in captured.out
+    assert "Action: SOURCE_DISABLED" in captured.out
+    assert "Reason: source_disabled" in captured.out
+    assert requests == []
+
+
+def test_cli_sync_ubuntu_oval_until_complete_reports_terminal_summary(
+    inventory_database, inventory_engine, monkeypatch, capsys
+):
+    _enable_source(inventory_engine)
+    monkeypatch.setattr(application, "SystemClock", lambda: FakeClock(NOW))
+    monkeypatch.setattr(ubuntu_oval, "UBUNTU_OVAL_PAGE_SIZE", 2)
+    _mock_http(
+        monkeypatch,
+        lambda _request: httpx.Response(
+            200, content=bz2.compress(_feed_xml().encode())
+        ),
+    )
+
+    result = _run_cli(
+        monkeypatch,
+        inventory_database,
+        ["sync", "ubuntu_oval", "--until-complete"],
+    )
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "Ubuntu OVAL synchronization pass 1." in captured.out
+    assert "Runs: 1" in captured.out
+    assert "Records received: 3" in captured.out
+    assert "Session status: complete" in captured.out
+
+
+def test_cli_sync_ubuntu_oval_malformed_feed_exits_two_and_preserves_state(
+    inventory_database, inventory_engine, monkeypatch, capsys
+):
+    previous_success = "2026-01-09T00:00:00Z"
+    _enable_source(inventory_engine, last_success_at=previous_success)
+    monkeypatch.setattr(application, "SystemClock", lambda: FakeClock(NOW))
+    clients = _mock_http(
+        monkeypatch,
+        lambda _request: httpx.Response(
+            200, content=bz2.compress(b"<oval_definitions>broken")
+        ),
+    )
+
+    result = _run_cli(
+        monkeypatch, inventory_database, ["sync", "ubuntu_oval"]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Ubuntu OVAL synchronization failed" in captured.err
+    assert "COLLECTOR_PARSING_ERROR" in captured.err
+    assert clients[0].is_closed
+    assert _record_rows(inventory_engine) == []
     status, last_success_at, cursor = _state_row(inventory_engine)
     assert status == "failed"
     assert last_success_at == previous_success

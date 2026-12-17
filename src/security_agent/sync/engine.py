@@ -47,7 +47,11 @@ from security_agent.sync.clock import Clock
 from security_agent.sync.models import SyncResult
 from security_agent.sync.policy import SyncPolicy
 from security_agent.sync.scheduler_models import ScheduleAction, ScheduleDecision
-from security_agent.sync.page_errors import make_page_error_key
+from security_agent.sync.page_errors import (
+    is_qualifying_page_error_code,
+    make_page_error_key,
+    page_retry_due_at,
+)
 from security_agent.sync.session_state import (
     ActiveSyncSession,
     SyncSessionFormatError,
@@ -119,6 +123,9 @@ _CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_CODE = "cisa-kev-affected-products"
 _CISA_KEV_AFFECTED_PRODUCT_EXTRACTOR_VERSION = "1"
 _UBUNTU_OVAL_AFFECTED_PRODUCT_EXTRACTOR_CODE = "ubuntu-oval-affected-products"
 _UBUNTU_OVAL_AFFECTED_PRODUCT_EXTRACTOR_VERSION = "1"
+# Only scheduled Ubuntu OVAL sessions record page-error retry state; other
+# sources keep their existing behavior (see docs/SYNC_ENGINE.md §8).
+_PAGE_ERROR_RECORDING_SOURCE_CODE = "ubuntu_oval_cve_resolute"
 logger = logging.getLogger(__name__)
 
 
@@ -1350,6 +1357,19 @@ def run_source_sync(
     except SyncExecutionError as error:
         if error.error_code == "SOURCE_DISABLED" or terminal_lifecycle_page:
             raise
+        # Record before finalization so the cooldown survives a finalization
+        # failure; recording never replaces the primary error below.
+        _record_scheduled_page_error(
+            engine,
+            decision=decision,
+            source_id=acquired.source_id,
+            source_run_id=acquired.source_run_id,
+            source_code=source_code,
+            session=current_session,
+            cursor=cursor,
+            original_error=error,
+            clock=clock,
+        )
         _raise_after_failure_finalization(
             engine,
             source_id=acquired.source_id,
@@ -1360,6 +1380,17 @@ def run_source_sync(
     except Exception as error:
         if terminal_lifecycle_page:
             raise
+        _record_scheduled_page_error(
+            engine,
+            decision=decision,
+            source_id=acquired.source_id,
+            source_run_id=acquired.source_run_id,
+            source_code=source_code,
+            session=current_session,
+            cursor=cursor,
+            original_error=error,
+            clock=clock,
+        )
         _raise_after_failure_finalization(
             engine,
             source_id=acquired.source_id,
@@ -1741,6 +1772,179 @@ def _finalize_failure(
             raise SyncLeaseLostError(
                 "SourceSyncState changed before failure finalization."
             )
+
+
+def _record_scheduled_page_error(
+    engine: Engine,
+    *,
+    decision: ScheduleDecision | None,
+    source_id: int,
+    source_run_id: int,
+    source_code: str,
+    session: ActiveSyncSession | None,
+    cursor: str | None,
+    original_error: Exception,
+    clock: Clock | None,
+) -> None:
+    """Record one qualifying scheduled page failure for the retry lifecycle.
+
+    Runs in its own fenced transaction before failure finalization, so the
+    cooldown and review state survive a finalization failure. Never raises:
+    a recording problem must not replace the primary error or the normal
+    failure finalization. Only scheduled Ubuntu OVAL sessions are recorded.
+    """
+    if decision is None or session is None:
+        return
+    if source_code != _PAGE_ERROR_RECORDING_SOURCE_CODE:
+        return
+    primary_error = _to_sync_execution_error(
+        original_error, source_code=source_code, source_run_id=source_run_id
+    )
+    if not is_qualifying_page_error_code(primary_error.error_code):
+        return
+    if clock is None or not callable(getattr(clock, "now", None)):
+        logger.warning(
+            "Cannot record page error without Clock (source_run_id=%s).",
+            source_run_id,
+        )
+        return
+
+    try:
+        failure_time = clock.now()
+        if (
+            not isinstance(failure_time, datetime)
+            or failure_time.tzinfo is None
+            or failure_time.utcoffset() is None
+        ):
+            raise ValueError("Clock.now() must return an aware datetime.")
+        failure_time = failure_time.astimezone(timezone.utc)
+    except Exception as error:
+        logger.warning(
+            "Could not read a valid failure time for page-error recording "
+            "(source_run_id=%s, error_type=%s).",
+            source_run_id,
+            type(error).__name__,
+        )
+        return
+
+    errors = SyncPageError.__table__
+    state = SourceSyncState.__table__
+    try:
+        with _begin_immediate(engine) as connection:
+            _verify_lease(
+                connection,
+                source_id=source_id,
+                source_run_id=source_run_id,
+            )
+            state_row = connection.execute(
+                select(state.c.status, state.c.cursor, state.c.active_sync_session).where(
+                    state.c.source_id == source_id
+                )
+            ).mappings().one_or_none()
+            if state_row is None or state_row["status"] != "running":
+                raise SyncStateConsistencyError(
+                    "Page-error recording requires a running SourceSyncState."
+                )
+            if state_row["cursor"] != cursor:
+                raise SyncStaleDecisionError(
+                    "Cursor changed before page-error recording."
+                )
+            try:
+                saved_session = deserialize_active_sync_session(
+                    state_row["active_sync_session"]
+                )
+            except SyncSessionFormatError as error:
+                raise SyncStateConsistencyError(
+                    "ActiveSyncSession changed or became invalid during "
+                    "page-error recording."
+                ) from error
+            if saved_session != session:
+                raise SyncStateConsistencyError(
+                    "ActiveSyncSession changed before page-error recording."
+                )
+
+            page_error_key = make_page_error_key(
+                session.session_id,
+                session.phase,
+                session.window_index,
+                cursor,
+            )
+            now_text = _format_utc_timestamp(failure_time)
+            existing = connection.execute(
+                select(
+                    errors.c.id,
+                    errors.c.page_error_key,
+                    errors.c.session_id,
+                    errors.c.phase,
+                    errors.c.window_index,
+                ).where(errors.c.source_id == source_id)
+            ).mappings().one_or_none()
+            if existing is None:
+                connection.execute(
+                    errors.insert().values(
+                        source_id=source_id,
+                        page_error_key=page_error_key,
+                        session_id=session.session_id,
+                        phase=session.phase,
+                        window_index=session.window_index,
+                        failure_count=1,
+                        next_retry_at=_format_utc_timestamp(
+                            page_retry_due_at(failure_time)
+                        ),
+                        last_error_code=primary_error.error_code,
+                        created_at=now_text,
+                        updated_at=now_text,
+                    )
+                )
+                return
+
+            same_page = (
+                existing["page_error_key"] == page_error_key
+                and existing["session_id"] == session.session_id
+                and existing["phase"] == session.phase
+                and existing["window_index"] == session.window_index
+            )
+            if not same_page:
+                raise SyncStaleDecisionError(
+                    "Existing page error belongs to a different page; "
+                    "recording refused without mutating it."
+                )
+
+            updated_error = connection.execute(
+                update(errors)
+                .where(errors.c.source_id == source_id)
+                .where(errors.c.page_error_key == existing["page_error_key"])
+                .where(errors.c.session_id == existing["session_id"])
+                .where(errors.c.phase == existing["phase"])
+                .where(errors.c.window_index == existing["window_index"])
+                .values(
+                    failure_count=errors.c.failure_count + 1,
+                    last_error_code=primary_error.error_code,
+                    updated_at=now_text,
+                )
+            )
+            if updated_error.rowcount != 1:
+                raise SyncStaleDecisionError(
+                    "Page error changed during repeat-failure recording."
+                )
+            # The second failure on one page sets needs_review; the existing
+            # next_retry_at stays untouched (recovery is manual, §9).
+            updated_state = connection.execute(
+                update(state)
+                .where(state.c.source_id == source_id)
+                .where(state.c.status == "running")
+                .values(needs_review=1, updated_at=now_text)
+            )
+            if updated_state.rowcount != 1:
+                raise SyncLeaseLostError(
+                    "SourceSyncState changed before needs_review was set."
+                )
+    except Exception as recording_error:
+        logger.warning(
+            "Page-error recording failed (source_run_id=%s, error_type=%s).",
+            source_run_id,
+            type(recording_error).__name__,
+        )
 
 
 def _raise_after_failure_finalization(

@@ -17,10 +17,13 @@ from security_agent.application import (
     NvdSyncResult,
     PostSyncAssessmentSummary,
     UbuntuAssessmentError,
+    UbuntuOvalSourceNotRegisteredError,
+    UbuntuOvalSyncResult,
     run_cisa_kev_sync,
     run_nginx_security_sync,
     run_nvd_sync,
     run_ubuntu_assessment,
+    run_ubuntu_oval_sync,
 )
 from security_agent.backup import (
     DEFAULT_KEEP,
@@ -34,6 +37,7 @@ from security_agent.backup import (
 )
 from security_agent.config import ConfigurationError, Settings
 from security_agent.logging_config import configure_logging
+from security_agent.sources.store import SourceNotFoundError
 from security_agent.sync.errors import (
     RecordValidationDiagnostic,
     SyncError,
@@ -119,6 +123,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1000,
         help="Maximum runs for --until-complete (default: 1000).",
     )
+    ubuntu_oval_sync_parser = sync_commands.add_parser(
+        "ubuntu_oval",
+        aliases=["ubuntu-oval"],
+        help="Synchronize the Canonical Ubuntu 26.04 OVAL CVE feed.",
+    )
+    ubuntu_oval_sync_parser.add_argument(
+        "--until-complete",
+        action="store_true",
+        help="Continue scheduled runs until the Ubuntu OVAL snapshot session is complete.",
+    )
+    ubuntu_oval_sync_parser.add_argument(
+        "--max-runs",
+        type=_positive_integer,
+        default=1000,
+        help="Maximum runs for --until-complete (default: 1000).",
+    )
 
     inventory_parser = commands.add_parser(
         "inventory", help="Manage the manually maintained infrastructure inventory."
@@ -183,6 +203,55 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     source_history.add_argument("source_code", nargs="?")
     source_history.add_argument("--limit", type=int, default=20)
+
+    recovery_parser = commands.add_parser(
+        "recovery",
+        help="Inspect and recover failed Ubuntu OVAL page sessions.",
+    )
+    recovery_commands = recovery_parser.add_subparsers(
+        dest="recovery_command", required=True
+    )
+    recovery_show = recovery_commands.add_parser(
+        "show",
+        help="Show read-only recovery diagnostics for one source.",
+    )
+    recovery_show.add_argument("source_code")
+    recovery_retry = recovery_commands.add_parser(
+        "retry",
+        help=(
+            "Clear needs_review so the next normal sync retries the exact same "
+            "page (session and cursor preserved)."
+        ),
+    )
+    recovery_retry.add_argument("source_code")
+    recovery_retry.add_argument(
+        "--reason",
+        required=True,
+        help="Operator reason recorded in the durable audit event.",
+    )
+    recovery_retry.add_argument(
+        "--yes",
+        action="store_true",
+        help="Explicitly confirm for non-interactive execution.",
+    )
+    recovery_abandon = recovery_commands.add_parser(
+        "abandon",
+        help=(
+            "Abandon a failed session after explicit confirmation (records, "
+            "revisions, assessments and historical runs are preserved)."
+        ),
+    )
+    recovery_abandon.add_argument("source_code")
+    recovery_abandon.add_argument(
+        "--reason",
+        required=True,
+        help="Operator reason recorded in the durable audit event.",
+    )
+    recovery_abandon.add_argument(
+        "--yes",
+        action="store_true",
+        help="Explicitly confirm for non-interactive execution.",
+    )
 
     assess_parser = commands.add_parser(
         "assess",
@@ -641,6 +710,326 @@ def _render_source_status(status: dict) -> None:
     print("Cursor: {}".format("set" if status["cursor_set"] else "not set"))
     print("Last error code: {}".format(status["last_error_code"] or "none"))
     print("Consecutive failures: {}".format(status["consecutive_failures"]))
+
+
+def _run_recovery_command(args: argparse.Namespace) -> int:
+    engine = None
+    try:
+        settings = Settings.from_env()
+        if not settings.database_path.is_file():
+            print(
+                "Source Registry database is not initialized. Run the explicit db upgrade command first.",
+                file=sys.stderr,
+            )
+            return 2
+
+        from security_agent.db import create_sqlite_engine
+        from security_agent.sync import recovery as recovery_module
+        from security_agent.sync.clock import SystemClock
+
+        engine = create_sqlite_engine(settings.database_path)
+        clock = SystemClock()
+        if args.recovery_command == "show":
+            inspection = recovery_module.inspect_recovery(
+                engine, args.source_code, clock, policy=settings.sync_policy
+            )
+            _render_recovery_inspection(inspection)
+            return 0
+
+        action = args.recovery_command
+        try:
+            recovery_module.require_mutation_source(args.source_code)
+        except recovery_module.RecoveryUnsupportedSourceError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        try:
+            recovery_module.validate_operator_reason(args.reason)
+        except ValueError as error:
+            print("Invalid recovery reason: {}".format(error), file=sys.stderr)
+            return 2
+
+        inspection = recovery_module.inspect_recovery(engine, args.source_code, clock)
+        _render_recovery_action_summary(inspection, action, args.reason.strip())
+
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "Non-interactive recovery requires the explicit --yes flag.",
+                    file=sys.stderr,
+                )
+                return 2
+            prompt = (
+                "Retry this page after operator review?"
+                if action == "retry"
+                else "Abandon this failed session?"
+            )
+            try:
+                answer = input("{} [y/N] ".format(prompt))
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("Recovery cancelled.")
+                return 1
+
+        try:
+            if action == "retry":
+                result = recovery_module.retry_page(
+                    engine,
+                    args.source_code,
+                    operator_reason=args.reason,
+                    clock=clock,
+                )
+            else:
+                result = recovery_module.abandon_session(
+                    engine,
+                    args.source_code,
+                    operator_reason=args.reason,
+                    clock=clock,
+                )
+        except recovery_module.RecoveryRefused as error:
+            print(
+                "Recovery refused ({}): {}".format(error.reason_code, error),
+                file=sys.stderr,
+            )
+            return 1
+        except recovery_module.RecoveryUnsupportedSourceError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+
+        _render_recovery_result(result)
+        return 0
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+    except SourceNotFoundError:
+        print("Unknown source code.", file=sys.stderr)
+        return 2
+    except ValueError as error:
+        print("Invalid recovery input: {}".format(error), file=sys.stderr)
+        return 2
+    except OSError:
+        print(
+            "Unable to access the configured local Sources database.",
+            file=sys.stderr,
+        )
+        return 2
+    except ImportError:
+        print(
+            "Recovery dependencies are unavailable. Install the project dependencies first.",
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "Source Registry database operation failed. Check that migrations were explicitly applied.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+def _render_recovery_inspection(inspection) -> None:
+    print(
+        "Source: {} — {} — {}".format(
+            inspection.source_code,
+            inspection.source_name,
+            "enabled" if inspection.source_enabled else "disabled",
+        )
+    )
+    print("Sync status: {}".format(inspection.sync_status or "unknown"))
+    print("Last attempt: {}".format(inspection.last_attempt_at or "never"))
+    print("Last success: {}".format(inspection.last_success_at or "never"))
+    print(
+        "Consecutive failures: {}".format(
+            inspection.consecutive_failures
+            if inspection.consecutive_failures is not None
+            else "unknown"
+        )
+    )
+    print("Last error code: {}".format(inspection.last_error_code or "none"))
+    print(
+        "Needs review: {}".format(
+            "yes"
+            if inspection.needs_review
+            else ("no" if inspection.needs_review is False else "unknown")
+        )
+    )
+
+    if inspection.session is None:
+        print("Session: none")
+    else:
+        session = inspection.session
+        print(
+            "Session: {} — {}/{} — window {} — created {}".format(
+                session.session_id,
+                session.mode,
+                session.phase,
+                session.window_index,
+                session.created_at,
+            )
+        )
+    if inspection.cursor_set is None:
+        print("Cursor: unknown")
+    elif inspection.cursor_set:
+        print(
+            "Cursor: set — fingerprint {}".format(inspection.cursor_fingerprint)
+        )
+    else:
+        print("Cursor: not set")
+
+    if inspection.page_error is None:
+        print("Page error: none")
+    else:
+        page_error = inspection.page_error
+        print(
+            "Page error: {} — {} window {} — session {}".format(
+                page_error.page_error_key,
+                page_error.phase,
+                page_error.window_index,
+                page_error.session_id,
+            )
+        )
+        print("  Failure count: {}".format(page_error.failure_count))
+        print(
+            "  Last error code: {}".format(page_error.last_error_code or "none")
+        )
+        if page_error.next_retry_at is None:
+            print("  Next retry: invalid")
+        else:
+            if page_error.retry_due is None:
+                retry_state = "unknown"
+            elif page_error.retry_due:
+                retry_state = "due"
+            else:
+                retry_state = "not due"
+            print(
+                "  Next retry: {} ({})".format(
+                    page_error.next_retry_at, retry_state
+                )
+            )
+
+    if inspection.active_run is None:
+        print("Active run: none (lease not held)")
+    else:
+        active_run = inspection.active_run
+        if active_run.lease_expired is None:
+            lease_state = "unknown"
+        elif active_run.lease_expired:
+            lease_state = "expired"
+        else:
+            lease_state = "unexpired"
+        print(
+            "Active run: {} — {} — lease expires {} ({})".format(
+                active_run.run_id,
+                active_run.status or "unknown",
+                active_run.lease_expires_at or "unknown",
+                lease_state,
+            )
+        )
+
+    if inspection.next_action is None:
+        print("Next scheduled action: undetermined (state is not scheduler-ready)")
+    else:
+        print(
+            "Next scheduled action: {}".format(
+                "{}{}".format(
+                    inspection.next_action,
+                    " — {}".format(inspection.next_action_reason)
+                    if inspection.next_action_reason
+                    else "",
+                )
+            )
+        )
+
+    if not inspection.recent_audit_events:
+        print("Recent recovery events: none")
+    else:
+        print("Recent recovery events:")
+        for event in inspection.recent_audit_events:
+            print(
+                "  {} — {} — run {} — operator reason: {}".format(
+                    event.created_at,
+                    event.action,
+                    event.run_id,
+                    event.operator_reason,
+                )
+            )
+
+    if not inspection.findings:
+        print("Findings: none")
+    else:
+        print("Findings:")
+        for finding in inspection.findings:
+            print("  - {}".format(finding))
+
+
+def _render_recovery_action_summary(inspection, action: str, reason: str) -> None:
+    print("Recovery {} requested for {}.".format(action, inspection.source_code))
+    if inspection.session is not None:
+        print("  Session: {}".format(inspection.session.session_id))
+    else:
+        print("  Session: unknown")
+    if inspection.cursor_set:
+        print(
+            "  Cursor: set — fingerprint {}".format(inspection.cursor_fingerprint)
+        )
+    elif inspection.cursor_set is False:
+        print("  Cursor: not set")
+    else:
+        print("  Cursor: unknown")
+    if inspection.page_error is not None:
+        print(
+            "  Page failure count: {} — last error code: {}".format(
+                inspection.page_error.failure_count,
+                inspection.page_error.last_error_code or "none",
+            )
+        )
+    if inspection.active_run is not None:
+        print("  Active run: {}".format(inspection.active_run.run_id))
+    print("  Needs review: {}".format("yes" if inspection.needs_review else "no"))
+    if action == "retry":
+        print(
+            "  Effect: clear needs_review; the next normal sync retries the exact "
+            "same page with the session and cursor preserved."
+        )
+    else:
+        print(
+            "  Effect: clear the failed session, cursor and matching page-error "
+            "state; source records, revisions, correlations, claims, assessments, "
+            "Outbox entries, success timestamps and historical runs are preserved; "
+            "the source is not enabled and no new sync is started."
+        )
+    print("  Operator reason: {}".format(reason))
+    for finding in inspection.findings:
+        print("  Finding: {}".format(finding))
+
+
+def _render_recovery_result(result) -> None:
+    print("Recovery {} applied.".format(result.action))
+    print("  Source: {}".format(result.source_code))
+    print("  Session: {}".format(result.session_id))
+    print("  Cursor fingerprint: {}".format(result.cursor_fingerprint))
+    print("  Page failure count: {}".format(result.failure_count))
+    print("  Audit event: {} (run {})".format(result.audit_event_id, result.run_id))
+    if result.action == "retry":
+        print(
+            "  Needs review cleared. Run 'security-agent sync ubuntu_oval' to "
+            "retry the page."
+        )
+    else:
+        if result.orphan_run_finalized:
+            print("  Expired orphan run finalized as RUN_INTERRUPTED.")
+        print(
+            "  Failed session, cursor and matching page-error state cleared."
+        )
 
 
 def _render_record_validation_diagnostic(
@@ -1192,6 +1581,163 @@ def _run_nginx_security_sync_command(
     return 0
 
 
+def _render_ubuntu_oval_scheduler_skip(outcome: UbuntuOvalSyncResult) -> None:
+    decision = outcome.decision
+    print("Ubuntu OVAL synchronization skipped.")
+    print("Action: {}".format(decision.action.value))
+    print("Reason: {}".format(decision.reason or "unspecified"))
+
+
+def _render_ubuntu_oval_run(
+    sync_result: SyncResult, *, run_number: int | None = None
+) -> None:
+    if run_number is not None:
+        print("Ubuntu OVAL synchronization pass {}.".format(run_number))
+    elif sync_result.session_pending:
+        print("Ubuntu OVAL pass completed; the snapshot session continues.")
+    else:
+        print("Ubuntu OVAL synchronization completed.")
+    print("Run ID: {}".format(sync_result.source_run_id))
+    print("Status: {}".format(sync_result.status))
+    print("Records received: {}".format(sync_result.records_received))
+    print("Records processed: {}".format(sync_result.records_processed))
+    print("Created: {}".format(sync_result.records_created))
+    print("Updated: {}".format(sync_result.records_updated))
+    print("Session continues: {}".format("yes" if sync_result.session_pending else "no"))
+
+
+def _run_ubuntu_oval_until_complete(
+    settings: Settings, max_runs: int, started: float
+) -> int:
+    totals = {
+        "records_received": 0,
+        "records_processed": 0,
+        "records_created": 0,
+        "records_updated": 0,
+    }
+    completed_runs = 0
+
+    def report(status: str) -> None:
+        print("Ubuntu OVAL synchronization summary.")
+        print("Runs: {}".format(completed_runs))
+        print("Records received: {}".format(totals["records_received"]))
+        print("Records processed: {}".format(totals["records_processed"]))
+        print("Created: {}".format(totals["records_created"]))
+        print("Updated: {}".format(totals["records_updated"]))
+        print("Session status: {}".format(status))
+        print("Duration: {:.2f} seconds".format(max(0.0, time.monotonic() - started)))
+
+    try:
+        for run_number in range(1, max_runs + 1):
+            outcome = run_ubuntu_oval_sync(settings)
+            sync_result = outcome.sync_result
+            if sync_result is None:
+                _render_ubuntu_oval_scheduler_skip(outcome)
+                action = outcome.decision.action
+                if completed_runs == 0 and action is ScheduleAction.NOT_DUE:
+                    report("not started (NOT_DUE)")
+                    return 0
+                report("incomplete (stopped: {})".format(action.value))
+                print(
+                    "Ubuntu OVAL snapshot was not confirmed complete; stopping after Scheduler action {}.".format(
+                        action.value
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+
+            completed_runs += 1
+            for name in totals:
+                totals[name] += getattr(sync_result, name)
+            _render_ubuntu_oval_run(sync_result, run_number=run_number)
+            _render_post_sync_assessment(outcome.post_sync_assessment)
+            if not sync_result.session_pending:
+                report("complete")
+                return 0
+            if run_number == max_runs:
+                print(
+                    "Ubuntu OVAL snapshot remains incomplete: --max-runs limit ({}) reached.".format(
+                        max_runs
+                    ),
+                    file=sys.stderr,
+                )
+                report("incomplete (max-runs reached)")
+                return 2
+            time.sleep(1)
+    except KeyboardInterrupt:
+        report("interrupted")
+        print(
+            "Ubuntu OVAL synchronization interrupted; completion was not confirmed.",
+            file=sys.stderr,
+        )
+        return 130
+    except Exception:
+        report("incomplete (error)")
+        raise
+    raise AssertionError("until-complete loop exited without a result.")
+
+
+def _run_ubuntu_oval_sync_command(
+    *, until_complete: bool = False, max_runs: int = 1000
+) -> int:
+    started = time.monotonic()
+    try:
+        settings = Settings.from_env()
+        configure_logging(settings.log_level)
+        if until_complete:
+            return _run_ubuntu_oval_until_complete(settings, max_runs, started)
+        outcome = run_ubuntu_oval_sync(settings)
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+    except FileNotFoundError:
+        print(
+            "Configured database file was not found. Initialize it with the explicit db upgrade command.",
+            file=sys.stderr,
+        )
+        return 2
+    except UbuntuOvalSourceNotRegisteredError:
+        print(
+            "Ubuntu OVAL is not registered in the configured database. Check that migrations were applied.",
+            file=sys.stderr,
+        )
+        return 2
+    except SyncError as error:
+        print("Ubuntu OVAL synchronization failed: {}".format(error), file=sys.stderr)
+        if isinstance(error, SyncExecutionError):
+            _render_record_validation_diagnostic(
+                error.diagnostic_context, file=sys.stderr
+            )
+        return 2
+    except OSError:
+        print("Unable to access the configured Ubuntu OVAL database.", file=sys.stderr)
+        return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "Ubuntu OVAL database operation failed. Check the database and applied migrations.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
+
+    if outcome.sync_result is None:
+        _render_ubuntu_oval_scheduler_skip(outcome)
+        return 0
+    _render_ubuntu_oval_run(outcome.sync_result)
+    _render_post_sync_assessment(outcome.post_sync_assessment)
+    if outcome.decision.session_id is not None and outcome.decision.action in {
+        ScheduleAction.CONTINUE_SESSION,
+        ScheduleAction.RETRY_PAGE,
+    }:
+        print("Session ID: {}".format(outcome.decision.session_id))
+    return 0
+
+
 def _render_outbox_message(message) -> tuple[str | None, str | None]:
     from security_agent.notifications.exceptions import (
         NotificationFormattingError,
@@ -1558,6 +2104,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "sources":
         return _run_sources_command(args)
 
+    if args.command == "recovery":
+        return _run_recovery_command(args)
+
     if args.command == "sync" and args.sync_command == "nvd":
         return _run_nvd_sync_command(
             until_complete=args.until_complete,
@@ -1572,6 +2121,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "sync" and args.sync_command == "nginx_security":
         return _run_nginx_security_sync_command(
+            until_complete=args.until_complete,
+            max_runs=args.max_runs,
+        )
+
+    if args.command == "sync" and args.sync_command in {"ubuntu_oval", "ubuntu-oval"}:
+        return _run_ubuntu_oval_sync_command(
             until_complete=args.until_complete,
             max_runs=args.max_runs,
         )
