@@ -147,6 +147,32 @@ def get_history(
     ]
 
 
+def get_source_run(engine: Engine, run_id: int) -> dict[str, Any] | None:
+    run = SourceRun.__table__
+    statement = select(
+        run.c.id,
+        run.c.source_id,
+        run.c.status,
+        run.c.records_received,
+        run.c.records_processed,
+        run.c.records_created,
+        run.c.records_updated,
+    ).where(run.c.id == run_id)
+    with engine.connect() as connection:
+        row = connection.execute(statement).mappings().one_or_none()
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "source_id": row["source_id"],
+        "status": row["status"],
+        "records_received": row["records_received"],
+        "records_processed": row["records_processed"],
+        "records_created": row["records_created"],
+        "records_updated": row["records_updated"],
+    }
+
+
 def _source_exists(engine: Engine, source_code: str) -> bool:
     with engine.connect() as connection:
         return (

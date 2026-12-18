@@ -1073,6 +1073,10 @@ _RETRYABLE_COLLECTOR_ERRORS = (
 )
 
 
+class _RunBudgetExhausted(Exception):
+    """Internal signal that a scheduled run exhausted its time budget."""
+
+
 def _fetch_page_with_retries(
     collector: Collector,
     *,
@@ -1090,10 +1094,10 @@ def _fetch_page_with_retries(
     deadline = run_started_monotonic + policy.execution.max_run_duration_seconds
     for attempt in range(attempts):
         if clock.monotonic() >= deadline:
-            raise CollectorTimeoutError("SourceRun time limit was reached.")
+            raise _RunBudgetExhausted("SourceRun time limit was reached.")
         context = before_fetch()
         if clock.monotonic() >= deadline:
-            raise CollectorTimeoutError("SourceRun time limit was reached.")
+            raise _RunBudgetExhausted("SourceRun time limit was reached.")
         if not isinstance(context, SyncContext):
             raise SyncStateConsistencyError(
                 "Scheduled Fetch requires a valid SyncContext."
@@ -1101,18 +1105,18 @@ def _fetch_page_with_retries(
         try:
             page = collector.fetch_page(cursor, context)
         except _RETRYABLE_COLLECTOR_ERRORS:
+            remaining = deadline - clock.monotonic()
+            if remaining <= 0:
+                raise _RunBudgetExhausted("SourceRun time limit was reached.")
             if attempt + 1 >= attempts:
                 raise
             delay = policy.network.retry_delays_seconds[attempt]
-            remaining = deadline - clock.monotonic()
-            if remaining <= 0:
-                raise CollectorTimeoutError("SourceRun time limit was reached.")
             if delay >= remaining:
-                raise
+                raise _RunBudgetExhausted("SourceRun time limit was reached.")
             sleeper.sleep(delay)
             continue
-        if clock.monotonic() > deadline:
-            raise CollectorTimeoutError("SourceRun time limit was reached.")
+        if clock.monotonic() >= deadline:
+            raise _RunBudgetExhausted("SourceRun time limit was reached.")
         return page
     raise SyncExecutionError(source_code, source_run_id, "SYNC_INTERNAL_ERROR")
 
@@ -1343,6 +1347,23 @@ def run_source_sync(
                     session_pending=current_session is not None,
                     vulnerability_ids=tuple(sorted(vulnerability_ids)),
                 )
+    except _RunBudgetExhausted:
+        _finalize_success(
+            engine,
+            source_id=acquired.source_id,
+            source_run_id=acquired.source_run_id,
+            pagination_complete=False,
+        )
+        return SyncResult(
+            source_code=source_code,
+            source_run_id=acquired.source_run_id,
+            status="succeeded",
+            **totals,
+            next_cursor=cursor,
+            more_pages=cursor is not None,
+            session_pending=current_session is not None,
+            vulnerability_ids=tuple(sorted(vulnerability_ids)),
+        )
     except (SyncLeaseLostError, SyncNeedsReviewError):
         raise
     except SyncStaleDecisionError:

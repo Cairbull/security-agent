@@ -1083,6 +1083,35 @@ def _render_post_sync_assessment(
     )
 
 
+def _render_failed_source_run(settings: Settings, error: Exception) -> None:
+    """Render persisted failed-run counters without masking the primary error."""
+    run_id = getattr(error, "source_run_id", None)
+    if type(run_id) is not int or run_id < 1:
+        return
+    try:
+        if not settings.database_path.is_file():
+            return
+        from security_agent.db import create_sqlite_engine
+        from security_agent.sources import store
+
+        engine = create_sqlite_engine(settings.database_path)
+        try:
+            source_run = store.get_source_run(engine, run_id)
+        finally:
+            engine.dispose()
+        if source_run is None or source_run["status"] != "failed":
+            return
+        print("Failed run: {}".format(source_run["id"]))
+        print("Failed run records received: {}".format(source_run["records_received"]))
+        print(
+            "Failed run records processed: {}".format(source_run["records_processed"])
+        )
+        print("Failed run created: {}".format(source_run["records_created"]))
+        print("Failed run updated: {}".format(source_run["records_updated"]))
+    except Exception:
+        return
+
+
 def _render_nvd_scheduler_skip(outcome: NvdSyncResult) -> None:
     decision = outcome.decision
     print("NVD synchronization skipped.")
@@ -1196,8 +1225,9 @@ def _run_nvd_sync_until_complete(
             file=sys.stderr,
         )
         return 130
-    except Exception:
+    except Exception as error:
         report("incomplete (error)")
+        _render_failed_source_run(settings, error)
         raise
 
     raise AssertionError("until-complete loop exited without a result.")
@@ -1355,8 +1385,9 @@ def _run_cisa_sync_until_complete(
             file=sys.stderr,
         )
         return 130
-    except Exception:
+    except Exception as error:
         report("incomplete (error)")
+        _render_failed_source_run(settings, error)
         raise
     raise AssertionError("until-complete loop exited without a result.")
 
@@ -1514,8 +1545,9 @@ def _run_nginx_security_until_complete(
             file=sys.stderr,
         )
         return 130
-    except Exception:
+    except Exception as error:
         report("incomplete (error)")
+        _render_failed_source_run(settings, error)
         raise
     raise AssertionError("until-complete loop exited without a result.")
 
@@ -1671,8 +1703,9 @@ def _run_ubuntu_oval_until_complete(
             file=sys.stderr,
         )
         return 130
-    except Exception:
+    except Exception as error:
         report("incomplete (error)")
+        _render_failed_source_run(settings, error)
         raise
     raise AssertionError("until-complete loop exited without a result.")
 

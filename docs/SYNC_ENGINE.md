@@ -107,7 +107,7 @@ No watermark changes without verifying current `active_run_id`, running SourceRu
 
 **Transactions.** Check enabled, lease, fencing before Fetch and before persistence. Page transaction: records, correlation, Affected Products, page cursor/checkpoint, SourceRun counters, lease renewal. Terminal transaction adds: clear cursor/session, advance checkpoint, finish SourceRun/SourceSyncState, release lease.
 
-**Bounded runs.** `max_pages` caps persisted pages per SourceRun; at the cap SourceRun succeeds, lease released, session and cursor kept, `session_pending=True`; next SourceRun continues.
+**Bounded runs.** `max_pages` caps persisted pages per SourceRun; at the cap SourceRun succeeds, lease released, session and cursor kept, `session_pending=True`; next SourceRun continues. `max_run_duration_seconds` is the second bounded-stop condition: when the monotonic run budget is exhausted, the SourceRun finalizes as succeeded with `pagination_complete=False`, releases its lease, keeps committed cursor/session and `session_pending=True`, leaves `last_success_at` and watermarks unchanged, and does not increment failure counters; the next SourceRun resumes.
 
 **Failures.**
 - Error before page commit rolls back that page's data and checkpoint; page retried.
@@ -118,7 +118,7 @@ No watermark changes without verifying current `active_run_id`, running SourceRu
 
 ## 8. Errors and notifications
 
-**Network.** 3 HTTP calls total (incl. first), delays 10 s and 30 s; 60 s = max backoff for future sequences; SourceRun limit 5 min. All configurable. When exhausted, session/checkpoint wait for the next scheduled run.
+**Network.** 3 HTTP calls total (incl. first), delays 10 s and 30 s; 60 s = max backoff for future sequences; SourceRun limit 5 min. All configurable. When exhausted, session/checkpoint wait for the next scheduled run. Reaching the run budget is a bounded successful stop (§7), not a failure. A genuine `CollectorTimeoutError` within the run budget still fails with `COLLECTOR_TIMEOUT_ERROR`. The `--until-complete` CLI keeps totals for completed runs only and reports a failed pass's persisted SourceRun counters separately on stdout; the synchronization failure still exits 2.
 
 **Parsing and `needs_review`.** Counted per problem page within a SyncSession, persisted across SourceRuns:
 
@@ -165,4 +165,4 @@ Statuses: `SourceRun` `running|succeeded|failed`; `SourceSyncState` also `never_
 
 **Not implemented:** recovery for legacy cursors without a valid session (the §9 resume/reset target); page-error recording for sources other than scheduled Ubuntu OVAL sessions; recovery CLI for sources other than `ubuntu_oval_cve_resolute`; `totalResults` hand-off to Notification Service.
 
-**Limit:** deadline is checked after Fetch and after persistence; it can't interrupt a blocking `fetch_page()`. If pages remain, SourceRun ends with the saved cursor.
+**Limit:** the run deadline is checked before Fetch, after pre-fetch validation, after Fetch returns (a response at/after the deadline is discarded as a bounded stop), after page persistence, and before each retry sleep (including a retryable error that finishes at/after the deadline). It can't interrupt a blocking `fetch_page()`. Budget exhaustion finalizes a bounded success (succeeded SourceRun, lease released, session/cursor preserved) rather than a failure; if pages remain, the next SourceRun resumes from the saved cursor. When a pass fails, `--until-complete` prints that failed SourceRun's persisted counters separately from completed-run totals.

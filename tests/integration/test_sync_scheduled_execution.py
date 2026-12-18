@@ -8,7 +8,10 @@ from sqlalchemy.exc import IntegrityError
 
 from security_agent.collectors.context import SyncContext
 from security_agent.collectors.contracts import CollectorPage, RawSourceRecord
-from security_agent.collectors.errors import CollectorNetworkError
+from security_agent.collectors.errors import (
+    CollectorNetworkError,
+    CollectorTimeoutError,
+)
 from security_agent.collectors.fake import FakeCollector
 from security_agent.sources.models import Source, SourceRun, SourceSyncState
 from security_agent.sync.clock import FakeClock
@@ -107,6 +110,40 @@ def _collector(calls=None, callback=None, context_callback=None):
             return super().fetch_page(cursor, context)
 
     return Collector("nvd", {None: CollectorPage((), None, False)})
+
+
+def _read_sync_state(engine, source_id):
+    with engine.connect() as connection:
+        return connection.execute(
+            select(SourceSyncState).where(SourceSyncState.source_id == source_id)
+        ).one()
+
+
+def _read_run(engine, run_id):
+    with engine.connect() as connection:
+        return connection.execute(
+            select(SourceRun).where(SourceRun.id == run_id)
+        ).one()
+
+
+def _assert_bounded_success(engine, source_id, result, *, expected_cursor):
+    assert result.status == "succeeded"
+    assert result.next_cursor == expected_cursor
+    assert result.more_pages is (expected_cursor is not None)
+    assert result.session_pending is True
+    run = _read_run(engine, result.source_run_id)
+    state = _read_sync_state(engine, source_id)
+    assert run.status == "succeeded"
+    assert run.error_code is None
+    assert run.finished_at is not None
+    assert state.status == "succeeded"
+    assert state.consecutive_failures == 0
+    assert state.last_error_code is None
+    assert state.active_run_id is None
+    assert state.lease_expires_at is None
+    assert state.last_success_at is None
+    assert state.active_sync_session is not None
+    assert state.cursor == expected_cursor
 
 
 @pytest.mark.parametrize(
@@ -389,30 +426,54 @@ def test_scheduled_fetch_uses_bounded_retry_policy_and_sleeper(inventory_engine)
 def test_fetch_that_returns_after_deadline_is_not_persisted(inventory_engine):
     source_id = _enable_nvd(inventory_engine)
     clock = FakeClock(NOW)
+    observed = {}
 
     def slow_page(cursor):
+        with inventory_engine.connect() as connection:
+            observed["session"] = connection.execute(
+                select(SourceSyncState.active_sync_session).where(
+                    SourceSyncState.source_id == source_id
+                )
+            ).scalar_one()
+            observed["cursor"] = connection.execute(
+                select(SourceSyncState.cursor).where(
+                    SourceSyncState.source_id == source_id
+                )
+            ).scalar_one()
         clock.advance_monotonic(301)
         return CollectorPage((RawSourceRecord("late", {"v": 1}),), None, False)
 
-    with pytest.raises(SyncExecutionError) as error:
-        run_source_sync(
-            inventory_engine,
-            _collector(callback=slow_page),
-            decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
-            policy=SyncPolicy(),
-            clock=clock,
-            sleeper=FakeSleeper(),
-        )
+    result = run_source_sync(
+        inventory_engine,
+        _collector(callback=slow_page),
+        decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
+        policy=SyncPolicy(),
+        clock=clock,
+        sleeper=FakeSleeper(),
+    )
 
-    assert error.value.error_code == "COLLECTOR_TIMEOUT_ERROR"
+    _assert_bounded_success(
+        inventory_engine, source_id, result, expected_cursor=None
+    )
+    assert result.records_received == 0
+    assert result.records_processed == 0
+    assert result.records_created == 0
+    assert result.records_updated == 0
     with inventory_engine.connect() as connection:
         assert connection.execute(
             text("SELECT id FROM source_record WHERE source_id = :id"),
             {"id": source_id},
         ).all() == []
-        assert connection.execute(
-            select(SourceSyncState.cursor).where(SourceSyncState.source_id == source_id)
-        ).scalar_one() is None
+    state = _read_sync_state(inventory_engine, source_id)
+    assert state.active_sync_session == observed["session"]
+    assert state.cursor == observed["cursor"] is None
+    run = _read_run(inventory_engine, result.source_run_id)
+    assert (
+        run.records_received,
+        run.records_processed,
+        run.records_created,
+        run.records_updated,
+    ) == (0, 0, 0, 0)
 
 
 def test_deadline_is_rechecked_after_pre_fetch_validation(inventory_engine, monkeypatch):
@@ -428,18 +489,29 @@ def test_deadline_is_rechecked_after_pre_fetch_validation(inventory_engine, monk
 
     monkeypatch.setattr(sync_engine, "_assert_fetch_allowed", slow_check)
     calls = []
-    with pytest.raises(SyncExecutionError) as error:
-        run_source_sync(
-            inventory_engine,
-            _collector(calls),
-            decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
-            policy=SyncPolicy(),
-            clock=clock,
-            sleeper=FakeSleeper(),
-        )
+    result = run_source_sync(
+        inventory_engine,
+        _collector(calls),
+        decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
+        policy=SyncPolicy(),
+        clock=clock,
+        sleeper=FakeSleeper(),
+    )
 
-    assert error.value.error_code == "COLLECTOR_TIMEOUT_ERROR"
     assert calls == []
+    _assert_bounded_success(
+        inventory_engine, source_id, result, expected_cursor=None
+    )
+    state = _read_sync_state(inventory_engine, source_id)
+    session = deserialize_active_sync_session(state.active_sync_session)
+    assert session.mode == "initial"
+    assert session.phase == "initial_history"
+    assert session.window_index == 0
+    with inventory_engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT id FROM source_record WHERE source_id = :id"),
+            {"id": source_id},
+        ).all() == []
 
 
 def test_deadline_after_page_persistence_stops_before_next_fetch(
@@ -464,20 +536,300 @@ def test_deadline_after_page_persistence_stops_before_next_fetch(
         decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
         policy=replace(
             SyncPolicy(),
-            execution=replace(SyncPolicy().execution, max_pages_per_run=1),
+            execution=replace(SyncPolicy().execution, max_pages_per_run=2),
         ),
         clock=clock,
         sleeper=FakeSleeper(),
     )
 
     assert calls == [None]
-    assert result.status == "succeeded"
-    assert result.more_pages is True and result.next_cursor == "next"
-    assert result.session_pending is True
+    _assert_bounded_success(
+        inventory_engine, source_id, result, expected_cursor="next"
+    )
+    state = _read_sync_state(inventory_engine, source_id)
+    assert state.cursor == "next"
+    assert state.active_sync_session is not None
+
+
+def test_budget_exhausted_before_first_fetch_is_bounded_success(
+    inventory_engine, monkeypatch
+):
+    source_id = _enable_nvd(inventory_engine)
+    clock = FakeClock(NOW)
+    observed = {}
+    original_start = engine_module._start_source_run
+
+    def start_then_overrun(*args, **kwargs):
+        acquired = original_start(*args, **kwargs)
+        observed["acquired"] = acquired
+        clock.advance_monotonic(301)
+        return acquired
+
+    monkeypatch.setattr(engine_module, "_start_source_run", start_then_overrun)
+    calls = []
+    sleeper = FakeSleeper()
+    result = run_source_sync(
+        inventory_engine,
+        _collector(calls),
+        decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
+        policy=SyncPolicy(),
+        clock=clock,
+        sleeper=sleeper,
+    )
+
+    assert calls == []
+    assert sleeper.requested_sleeps == []
+    _assert_bounded_success(
+        inventory_engine, source_id, result, expected_cursor=None
+    )
+    assert result.records_received == 0
+    state = _read_sync_state(inventory_engine, source_id)
+    assert state.active_sync_session == serialize_active_sync_session(
+        observed["acquired"].session
+    )
     with inventory_engine.connect() as connection:
         assert connection.execute(
-            select(SourceSyncState.cursor).where(SourceSyncState.source_id == source_id)
-        ).scalar_one() == "next"
+            text("SELECT id FROM source_record WHERE source_id = :id"),
+            {"id": source_id},
+        ).all() == []
+
+
+@pytest.mark.parametrize("advance_seconds", [301, 295])
+def test_retry_that_cannot_fit_in_run_budget_is_bounded_success(
+    inventory_engine, advance_seconds
+):
+    source_id = _enable_nvd(inventory_engine)
+    clock = FakeClock(NOW)
+    calls = []
+
+    def fail_page(cursor):
+        clock.advance_monotonic(advance_seconds)
+        raise CollectorNetworkError("temporary network issue")
+
+    sleeper = FakeSleeper()
+    result = run_source_sync(
+        inventory_engine,
+        _collector(calls, callback=fail_page),
+        decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
+        policy=SyncPolicy(),
+        clock=clock,
+        sleeper=sleeper,
+    )
+
+    assert calls == [None]
+    assert sleeper.requested_sleeps == []
+    _assert_bounded_success(
+        inventory_engine, source_id, result, expected_cursor=None
+    )
+    state = _read_sync_state(inventory_engine, source_id)
+    assert state.active_sync_session is not None
+
+
+def test_retryable_error_past_deadline_on_final_attempt_is_bounded_success(
+    inventory_engine,
+):
+    source_id = _enable_nvd(inventory_engine)
+    clock = FakeClock(NOW)
+    calls = []
+
+    def fail_page(cursor):
+        calls.append(cursor)
+        if len(calls) == 3:
+            clock.advance_monotonic(305)
+        raise CollectorNetworkError("temporary network issue")
+
+    sleeper = FakeSleeper()
+    result = run_source_sync(
+        inventory_engine,
+        _collector(callback=fail_page),
+        decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
+        policy=SyncPolicy(),
+        clock=clock,
+        sleeper=sleeper,
+    )
+
+    assert calls == [None, None, None]
+    assert sleeper.requested_sleeps == [10.0, 30.0]
+    _assert_bounded_success(
+        inventory_engine, source_id, result, expected_cursor=None
+    )
+    state = _read_sync_state(inventory_engine, source_id)
+    assert state.active_sync_session is not None
+
+
+def test_genuine_collector_timeout_within_budget_still_fails(inventory_engine):
+    source_id = _enable_nvd(inventory_engine)
+    clock = FakeClock(NOW)
+    calls = []
+    observed = {}
+
+    def timeout_page(cursor):
+        if not observed:
+            with inventory_engine.connect() as connection:
+                observed["session"] = connection.execute(
+                    select(SourceSyncState.active_sync_session).where(
+                        SourceSyncState.source_id == source_id
+                    )
+                ).scalar_one()
+                observed["cursor"] = connection.execute(
+                    select(SourceSyncState.cursor).where(
+                        SourceSyncState.source_id == source_id
+                    )
+                ).scalar_one()
+        calls.append(cursor)
+        raise CollectorTimeoutError("collector timed out")
+
+    sleeper = FakeSleeper()
+    with pytest.raises(SyncExecutionError) as error:
+        run_source_sync(
+            inventory_engine,
+            _collector(callback=timeout_page),
+            decision=ScheduleDecision(source_id, ScheduleAction.START_INITIAL),
+            policy=SyncPolicy(),
+            clock=clock,
+            sleeper=sleeper,
+        )
+
+    assert error.value.error_code == "COLLECTOR_TIMEOUT_ERROR"
+    assert calls == [None, None, None]
+    assert sleeper.requested_sleeps == [10.0, 30.0]
+    run = _read_run(inventory_engine, error.value.source_run_id)
+    state = _read_sync_state(inventory_engine, source_id)
+    assert run.status == "failed"
+    assert run.error_code == "COLLECTOR_TIMEOUT_ERROR"
+    assert run.finished_at is not None
+    assert (
+        run.records_received,
+        run.records_processed,
+        run.records_created,
+        run.records_updated,
+    ) == (0, 0, 0, 0)
+    assert state.status == "failed"
+    assert state.last_error_code == "COLLECTOR_TIMEOUT_ERROR"
+    assert state.consecutive_failures == 1
+    assert state.active_run_id is None
+    assert state.lease_expires_at is None
+    assert state.active_sync_session == observed["session"]
+    assert state.cursor == observed["cursor"] is None
+    assert state.last_success_at is None
+    with inventory_engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT id FROM source_record WHERE source_id = :id"),
+            {"id": source_id},
+        ).all() == []
+
+
+def test_initial_history_bounded_stop_preserves_cursor_and_resumes(
+    inventory_engine,
+):
+    source_id = _enable_nvd(inventory_engine)
+    historical_start = NOW - timedelta(days=300)
+    window_start = historical_start + timedelta(days=240)
+    window_end = window_start + timedelta(days=10)
+    session = ActiveSyncSession(
+        version=SESSION_FORMAT_VERSION,
+        session_id="resume-initial-history",
+        mode="initial",
+        phase="initial_history",
+        window_index=24,
+        window_start=window_start,
+        window_end=window_end,
+        created_at=NOW,
+        historical_start=historical_start,
+        history_upper_bound=NOW,
+    )
+    _save_session(inventory_engine, source_id, session)
+    with inventory_engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE source_sync_state SET cursor = 'saved-cursor' "
+                "WHERE source_id = :id"
+            ),
+            {"id": source_id},
+        )
+    saved_payload = serialize_active_sync_session(session)
+    bounded_policy = replace(
+        SyncPolicy(),
+        execution=replace(SyncPolicy().execution, max_pages_per_run=1),
+    )
+    clock = FakeClock(NOW)
+    first_calls = []
+
+    def overrun(cursor):
+        first_calls.append(cursor)
+        clock.advance_monotonic(301)
+        return CollectorPage(
+            (RawSourceRecord("late-record", {"v": 1}),), None, False
+        )
+
+    first = run_source_sync(
+        inventory_engine,
+        _collector(callback=overrun),
+        decision=ScheduleDecision(
+            source_id,
+            ScheduleAction.CONTINUE_SESSION,
+            session_id=session.session_id,
+        ),
+        policy=bounded_policy,
+        clock=clock,
+        sleeper=FakeSleeper(),
+    )
+
+    assert first_calls == ["saved-cursor"]
+    _assert_bounded_success(
+        inventory_engine, source_id, first, expected_cursor="saved-cursor"
+    )
+    assert first.records_received == 0
+    state = _read_sync_state(inventory_engine, source_id)
+    assert state.active_sync_session == saved_payload
+    assert state.cursor == "saved-cursor"
+    with inventory_engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT id FROM source_record WHERE source_id = :id"),
+            {"id": source_id},
+        ).all() == []
+
+    second_calls = []
+    contexts = []
+    second = run_source_sync(
+        inventory_engine,
+        _collector(
+            callback=lambda cursor: (
+                second_calls.append(cursor) or CollectorPage((), None, False)
+            ),
+            context_callback=lambda cursor, context: contexts.append(
+                (cursor, context)
+            ),
+        ),
+        decision=ScheduleDecision(
+            source_id,
+            ScheduleAction.CONTINUE_SESSION,
+            session_id=session.session_id,
+        ),
+        policy=bounded_policy,
+        clock=FakeClock(NOW),
+        sleeper=FakeSleeper(),
+    )
+
+    assert second_calls == ["saved-cursor"]
+    assert len(contexts) == 1
+    assert contexts[0][0] == "saved-cursor"
+    context = contexts[0][1]
+    assert context.phase == "initial_history"
+    assert context.window_index == 24
+    assert context.window_start == window_start
+    assert context.window_end == window_end
+    _assert_bounded_success(
+        inventory_engine, source_id, second, expected_cursor=None
+    )
+    state = _read_sync_state(inventory_engine, source_id)
+    saved = deserialize_active_sync_session(state.active_sync_session)
+    assert saved.session_id == session.session_id
+    assert saved.phase == "initial_history"
+    assert saved.window_index == 25
+    assert saved.window_start == window_end
+    assert saved.window_end == window_end + timedelta(days=10)
+    assert state.cursor is None
 
 
 @pytest.mark.parametrize(

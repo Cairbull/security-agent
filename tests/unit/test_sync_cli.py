@@ -4,6 +4,7 @@ from security_agent import cli
 from security_agent.application import (
     CisaKevSourceNotRegisteredError,
     CisaKevSyncResult,
+    NginxSecuritySyncResult,
     NvdSourceNotRegisteredError,
     NvdSyncResult,
     PostSyncAssessmentSummary,
@@ -40,6 +41,17 @@ def _cisa_decision(
 ):
     return ScheduleDecision(
         source_id=2, action=action, reason=reason, session_id=session_id
+    )
+
+
+def _nginx_decision(
+    action=ScheduleAction.START_INITIAL,
+    *,
+    reason="initial_full_snapshot_not_completed",
+    session_id=None,
+):
+    return ScheduleDecision(
+        source_id=3, action=action, reason=reason, session_id=session_id
     )
 
 
@@ -85,6 +97,43 @@ def _replace_settings_from_env(monkeypatch, settings):
 
     monkeypatch.setattr(cli.Settings, "from_env", classmethod(from_env))
     return calls
+
+
+def _insert_source_run(
+    database_path,
+    source_code,
+    *,
+    status="failed",
+    counts=(20285, 20285, 20285, 0),
+):
+    from sqlalchemy import insert, select
+
+    from security_agent.db import create_sqlite_engine
+    from security_agent.sources.models import Source, SourceRun
+
+    engine = create_sqlite_engine(database_path)
+    try:
+        with engine.begin() as connection:
+            source_id = connection.execute(
+                select(Source.id).where(Source.code == source_code)
+            ).scalar_one()
+            values = {
+                "source_id": source_id,
+                "started_at": "2026-12-18T00:00:00.000000Z",
+                "finished_at": "2026-12-18T00:05:01.000000Z",
+                "status": status,
+                "records_received": counts[0],
+                "records_processed": counts[1],
+                "records_created": counts[2],
+                "records_updated": counts[3],
+            }
+            if status == "failed":
+                values["error_code"] = "COLLECTOR_TIMEOUT_ERROR"
+            result = connection.execute(insert(SourceRun).values(**values))
+            run_id = result.inserted_primary_key[0]
+    finally:
+        engine.dispose()
+    return source_id, run_id
 
 
 def test_sync_nvd_is_registered_and_nested_subcommand_is_required(capsys):
@@ -610,21 +659,71 @@ def test_until_complete_continues_through_history_and_catchup(monkeypatch, capsy
     assert "Session status: complete" in output
 
 
+@pytest.mark.parametrize(
+    (
+        "command",
+        "source_code",
+        "label",
+        "decision_factory",
+        "result_factory",
+        "runner_name",
+    ),
+    [
+        ("nvd", "nvd", "NVD", _decision, NvdSyncResult, "run_nvd_sync"),
+        (
+            "cisa_kev",
+            "cisa_kev",
+            "CISA KEV",
+            _cisa_decision,
+            CisaKevSyncResult,
+            "run_cisa_kev_sync",
+        ),
+        (
+            "nginx_security",
+            "nginx_security",
+            "NGINX Security",
+            _nginx_decision,
+            NginxSecuritySyncResult,
+            "run_nginx_security_sync",
+        ),
+        (
+            "ubuntu_oval",
+            "ubuntu_oval_cve_resolute",
+            "Ubuntu OVAL",
+            _ubuntu_decision,
+            UbuntuOvalSyncResult,
+            "run_ubuntu_oval_sync",
+        ),
+    ],
+    ids=["nvd", "cisa_kev", "nginx_security", "ubuntu_oval"],
+)
 def test_until_complete_stops_after_sync_error_and_excludes_failed_run(
-    monkeypatch, capsys
+    monkeypatch,
+    capsys,
+    inventory_database,
+    command,
+    source_code,
+    label,
+    decision_factory,
+    result_factory,
+    runner_name,
 ):
-    settings = Settings.from_env({})
+    settings = Settings.from_env(
+        {"SECURITY_AGENT_DATABASE_PATH": str(inventory_database)}
+    )
     _replace_settings_from_env(monkeypatch, settings)
     monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
     monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    _, failed_run_id = _insert_source_run(inventory_database, source_code)
     calls = []
 
     def run(_settings):
         calls.append(True)
         if len(calls) == 1:
-            return NvdSyncResult(
-                _decision(),
+            return result_factory(
+                decision_factory(),
                 _sync_result(
+                    source_code=source_code,
                     records_received=7,
                     records_processed=7,
                     records_created=5,
@@ -632,7 +731,54 @@ def test_until_complete_stops_after_sync_error_and_excludes_failed_run(
                     session_pending=True,
                 ),
             )
-        raise SyncExecutionError("nvd", 99, "COLLECTOR_NETWORK_ERROR")
+        raise SyncExecutionError(
+            source_code, failed_run_id, "COLLECTOR_TIMEOUT_ERROR"
+        )
+
+    monkeypatch.setattr(cli, runner_name, run)
+
+    result = cli.main(["sync", command, "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert calls == [True, True]
+    assert "{} synchronization failed".format(label) in captured.err
+    summary = "{} synchronization summary.".format(label)
+    assert summary in captured.out
+    assert "Runs: 1" in captured.out
+    assert "Records received: 7" in captured.out
+    assert "Records processed: 7" in captured.out
+    assert "Created: 5" in captured.out
+    assert "Updated: 2" in captured.out
+    assert "Session status: incomplete (error)" in captured.out
+    assert "Failed run: {}".format(failed_run_id) in captured.out
+    assert "Failed run records received: 20285" in captured.out
+    assert "Failed run records processed: 20285" in captured.out
+    assert "Failed run created: 20285" in captured.out
+    assert "Failed run updated: 0" in captured.out
+    assert "Records received: 20285" not in captured.out
+    assert "Records processed: 20285" not in captured.out
+    assert "Created: 20285" not in captured.out
+    assert captured.out.index(summary) < captured.out.index("Failed run:")
+
+
+def test_until_complete_failed_run_lookup_keeps_error_when_database_missing(
+    monkeypatch, capsys, tmp_path
+):
+    settings = Settings.from_env(
+        {
+            "SECURITY_AGENT_DATABASE_PATH": str(
+                tmp_path / "missing-inventory.sqlite3"
+            )
+        }
+    )
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    calls = []
+
+    def run(_settings):
+        calls.append(True)
+        raise SyncExecutionError("nvd", 99, "COLLECTOR_TIMEOUT_ERROR")
 
     monkeypatch.setattr(cli, "run_nvd_sync", run)
 
@@ -640,11 +786,73 @@ def test_until_complete_stops_after_sync_error_and_excludes_failed_run(
 
     captured = capsys.readouterr()
     assert result == 2
-    assert calls == [True, True]
+    assert calls == [True]
     assert "NVD synchronization failed" in captured.err
-    assert "Runs: 1" in captured.out
-    assert "Records received: 7" in captured.out
     assert "Session status: incomplete (error)" in captured.out
+    assert "Failed run:" not in captured.out
+
+
+def test_until_complete_failed_run_lookup_keeps_error_when_lookup_fails(
+    monkeypatch, capsys, inventory_database
+):
+    from security_agent.sources import store
+
+    settings = Settings.from_env(
+        {"SECURITY_AGENT_DATABASE_PATH": str(inventory_database)}
+    )
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    _, failed_run_id = _insert_source_run(inventory_database, "nvd")
+    calls = []
+
+    def lookup_failure(*_args, **_kwargs):
+        raise RuntimeError("failed run lookup exploded")
+
+    monkeypatch.setattr(store, "get_source_run", lookup_failure)
+
+    def run(_settings):
+        calls.append(True)
+        raise SyncExecutionError(
+            "nvd", failed_run_id, "COLLECTOR_TIMEOUT_ERROR"
+        )
+
+    monkeypatch.setattr(cli, "run_nvd_sync", run)
+
+    result = cli.main(["sync", "nvd", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert calls == [True]
+    assert "NVD synchronization failed" in captured.err
+    assert "Session status: incomplete (error)" in captured.out
+    assert "Failed run:" not in captured.out
+    assert "lookup exploded" not in captured.out
+    assert "lookup exploded" not in captured.err
+
+
+def test_until_complete_does_not_render_non_failed_source_run(
+    monkeypatch, capsys, inventory_database
+):
+    settings = Settings.from_env(
+        {"SECURITY_AGENT_DATABASE_PATH": str(inventory_database)}
+    )
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    _, run_id = _insert_source_run(
+        inventory_database, "nvd", status="succeeded", counts=(1, 1, 1, 0)
+    )
+
+    def run(_settings):
+        raise SyncExecutionError("nvd", run_id, "COLLECTOR_TIMEOUT_ERROR")
+
+    monkeypatch.setattr(cli, "run_nvd_sync", run)
+
+    result = cli.main(["sync", "nvd", "--until-complete"])
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "NVD synchronization failed" in captured.err
+    assert "Failed run:" not in captured.out
 
 
 @pytest.mark.parametrize(
