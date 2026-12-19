@@ -1,0 +1,15 @@
+# Scheduled Telegram delivery: runs security-agent-notify.service every 5 min.
+#
+# Installed on the VPS as /etc/systemd/system/security-agent-notify.timer.
+# Installation is a separate, owner-approved step; runbook:
+# docs/DEPLOYMENT.md Section 12.
+[Unit]
+Description=Security Agent Telegram notification delivery timer
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=30s
+Unit=security-agent-notify.service
+
+[Install]
+WantedBy=timers.target

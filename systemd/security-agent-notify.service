@@ -1,0 +1,23 @@
+# One-shot Telegram delivery for Security Agent.
+#
+# Installed on the VPS as /etc/systemd/system/security-agent-notify.service and
+# triggered by security-agent-notify.timer. Installation is a separate,
+# owner-approved step; runbook: docs/DEPLOYMENT.md Section 12.
+[Unit]
+Description=Security Agent Telegram notification delivery (one-shot)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=security-agent
+Group=security-agent
+SupplementaryGroups=docker
+WorkingDirectory=/opt/security-agent
+RuntimeDirectory=security-agent
+RuntimeDirectoryMode=0750
+Environment=HOME=/run/security-agent
+# Overlap protection for timer and manual runs: a busy lock skips this tick
+# with exit 0; the next timer tick retries without failing the unit.
+ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 0 /run/lock/security-agent-notify.lock /usr/bin/env docker compose -f /opt/security-agent/compose.production.yaml run --rm -T --no-deps security-agent notify run
+TimeoutStartSec=300

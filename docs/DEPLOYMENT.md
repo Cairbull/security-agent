@@ -8,11 +8,11 @@ This document describes the approved deployment architecture and the locally ver
 
 - Verified locally on 2026-12-15 on macOS with Docker 29.10.1 and Docker Compose v5.8.1 (see [Local validation record](#19-local-validation-record)).
 - No production VPS was accessed; no SSH, firewall, systemd, Docker installation, migration, backup, restore, secret change or real Telegram/NVD request was performed against production.
-- The production image tag convention is decided: `security-agent:<version>` (currently `1.1.0`), never `latest`; the production host paths are fixed in Section 6. Local backup retention of the newest 7 backups is implemented by `backup run`; host ownership provisioning method, backup scheduling/cadence, offsite storage, RPO/RTO, systemd timer schedule, host inventory discovery mechanism and BeAdmin capability remain open in [PROJECT_STATUS.md](PROJECT_STATUS.md).
+- The production image tag convention is decided: `security-agent:<version>` (currently `1.1.2`), never `latest`; the production host paths are fixed in Section 6. Local backup retention of the newest 7 backups is implemented by `backup run`; notification delivery timer units exist in the repository (Section 12) but are not installed on any VPS. Host ownership provisioning method, sync/assessment/backup timers and their schedules, backup scheduling/cadence, offsite storage, RPO/RTO, host inventory discovery mechanism and BeAdmin capability remain open in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## 2. Approved deployment architecture
 
-The approved deployment path for the VPS is Docker Engine + Compose running one-shot application containers. Systemd timers are planned to own scheduled execution in a later operations step; no daemon, web panel or broker is part of the architecture.
+The approved deployment path for the VPS is Docker Engine + Compose running one-shot application containers. Systemd timers own scheduled execution: the Telegram delivery timer units are defined in `systemd/` (Section 12) and installed only as a separate owner-approved step; timers for sync, assessment and backup remain undecided. No daemon, web panel or broker is part of the architecture.
 
 Runtime shape defined by `Dockerfile`, `compose.yaml` and `docker/entrypoint.sh`:
 
@@ -30,7 +30,7 @@ Runtime shape defined by `Dockerfile`, `compose.yaml` and `docker/entrypoint.sh`
 | SQLite journal mode | `DELETE` only; never enable WAL |
 | Migrations | Explicit operator command only; never automatic on container start |
 
-`compose.yaml` declares `image: security-agent:local` for local development and tests; releases do not change it. `compose.production.yaml` is the standalone production Compose file: it pins `image: security-agent:1.1.0`, uses the absolute host paths in Section 6 and is run from `/opt/security-agent`. The production image tag is `security-agent:<version>`, where `<version>` is `security_agent.__version__` — the single source of truth in `src/security_agent/__init__.py`; `latest` must never be used. Release sequence: bump `__version__`, rebuild and tag `security-agent:<version>`, update the pin in `compose.production.yaml`, and record the release in [CHANGELOG.md](../CHANGELOG.md).
+`compose.yaml` declares `image: security-agent:local` for local development and tests; releases do not change it. `compose.production.yaml` is the standalone production Compose file: it pins `image: security-agent:1.1.2`, uses the absolute host paths in Section 6 and is run from `/opt/security-agent`. The production image tag is `security-agent:<version>`, where `<version>` is `security_agent.__version__` — the single source of truth in `src/security_agent/__init__.py`; `latest` must never be used. Release sequence: bump `__version__`, rebuild and tag `security-agent:<version>`, update the pin in `compose.production.yaml`, and record the release in [CHANGELOG.md](../CHANGELOG.md).
 
 Run application commands as one-shot Compose invocations, for example:
 
@@ -49,7 +49,7 @@ docker compose run --rm -T security-agent check-config
 | Docker Compose | Declares the one-shot service, mounts, environment and limits; `docker compose run` executes one command | Not a daemon or scheduler; no automatic migrations |
 | BeAdmin | Owner's VPS administration surface; may or may not support Compose or TAR image import | Capabilities are unconfirmed; do not assume Compose or TAR import works |
 | VPS terminal | Fallback and verification path for `docker load`, image inspection, Compose validation and one-shot runs | No assumption that a GUI can perform these steps |
-| Systemd timers (future) | Scheduled one-shot invocations with overlap protection | Not implemented; unit names and schedules are open |
+| Systemd timers | Scheduled one-shot invocations with overlap protection | Notification delivery units exist in `systemd/` (not yet installed on the VPS); sync/assessment/backup timers remain open |
 | Application entrypoint | Sets umask, requires `/run/secrets/security-agent.env` to be a readable regular file, parses restricted `KEY=VALUE` lines without shell execution, exports them and execs `security-agent` | Does not migrate the DB, start a daemon or require optional NVD/Telegram variables; application configuration validation remains in the CLI (see Section 8) |
 
 Never connect to or change the real VPS without owner permission.
@@ -64,7 +64,7 @@ Build on the development machine (or another controlled Docker host) from the re
 docker build --platform <target-platform> -t <versioned-image-ref> .
 ```
 
-Tag the image with the application version from `src/security_agent/__init__.py` (`security-agent:1.1.0` for this release). The package version installed into the image is read from the same value, so `--version` inside the image must match the tag. The 2026-12-15 local validation used a `-test` suffix (`security-agent:0.1.0-test`) so the local `security-agent:local` tag stayed untouched; that record is historical and unchanged.
+Tag the image with the application version from `src/security_agent/__init__.py` (`security-agent:1.1.2` for this release). The package version installed into the image is read from the same value, so `--version` inside the image must match the tag. The 2026-12-15 local validation used a `-test` suffix (`security-agent:0.1.0-test`) so the local `security-agent:local` tag stayed untouched; that record is historical and unchanged.
 
 The build context is filtered by `.dockerignore`: `.git/`, `.venv/`, caches, build artifacts, `.env`/real env files, credentials/private keys, SQLite databases and sidecars, local runtime data, backups and temporary files are excluded. `runtime-data/`, `runtime-test/` and `runtime-secrets/` are explicitly excluded. Source files needed by the build (and tests needed by any future test stage) remain in the build context; the runtime Dockerfile only installs the application package and packaged migrations.
 
@@ -198,7 +198,7 @@ docker compose run --rm -T security-agent inventory show
 docker compose run --rm -T security-agent notify list
 ```
 
-`docker compose run` does not publish ports or start a background service; the container exits with the command's status. Sync and Telegram delivery are explicit one-shot commands; `notify run` processes one bounded batch and exits. Avoid overlapping manual invocations; future systemd timers must enforce overlap protection, which is not yet implemented as scheduling.
+`docker compose run` does not publish ports or start a background service; the container exits with the command's status. Sync and Telegram delivery are explicit one-shot commands; `notify run` processes one bounded batch and exits. Avoid overlapping manual invocations; scheduled notification delivery uses the host `flock` wrapper in Section 12, and manual `notify run` invocations should use the same lock.
 
 Compose configuration can be validated without starting anything:
 
@@ -214,9 +214,48 @@ Confirm from the rendered config: `restart: "no"`, `read_only: true`, tmpfs `/tm
 
 Host inventory discovery across the container boundary is an open Stage 6 decision (mechanism, access, permissions and boundaries must be approved). Manual inventory CLI commands remain the supported way to record VPS facts until that mechanism is approved.
 
-## 12. Scheduled execution ownership (future)
+## 12. Scheduled execution ownership (notification delivery timer)
 
-Scheduling is not implemented. Systemd timers are planned to own scheduled runs of one-shot `docker compose run --rm -T ...` commands (or equivalent Docker invocations) with explicit overlap protection, logging and failure handling. Timer names, schedules, unit files, host execution user and Docker permissions are open decisions. Do not describe the deployment as scheduled or monitored until those units exist and are verified on the VPS.
+Scheduling decisions (2026-12-20): only scheduled Telegram delivery is implemented; sync, assessment and backup scheduling remain open. The unit files live in the repository (`systemd/security-agent-notify.service` and `systemd/security-agent-notify.timer`) and are **not installed on any VPS**; installation is a separate, owner-approved step. Do not describe delivery as scheduled until the units are installed and verified on the VPS.
+
+Unit behavior:
+
+- `security-agent-notify.timer`: `OnCalendar=*:0/5` (every 5 minutes), `AccuracySec=30s`, triggers `security-agent-notify.service`; enabled via `timers.target`. There is no catch-up `Persistent=` setting: the next run picks up whatever is due in the Outbox.
+- `security-agent-notify.service`: `Type=oneshot`, `TimeoutStartSec=300`, runs from `/opt/security-agent` as the dedicated no-login system user `security-agent` in the `docker` group (`SupplementaryGroups=docker`), with `RuntimeDirectory=security-agent` and `HOME=/run/security-agent`. `ExecStart` is:
+  `flock --nonblock --conflict-exit-code 0 /run/lock/security-agent-notify.lock /usr/bin/env docker compose -f /opt/security-agent/compose.production.yaml run --rm -T --no-deps security-agent notify run`
+- The command runs one bounded `notify run` batch (default 10 due messages) through the production Compose file; it never runs sync, assessment, migrations or backups. Exit `0` means the batch was processed (including no due messages), exit `2` means missing/invalid Telegram settings or an uninitialized database; results are logged to journald without tokens.
+- Overlap protection: `flock --nonblock` makes the service skip the tick with exit `0` when another locked delivery run holds the lock, so timer ticks never stack and the next tick retries. Manual `notify run` invocations must take the same lock (example below); a busy lock then exits nonzero (flock default `1`).
+- Host prerequisites (provisioned by the owner with approval): Docker Engine + Compose installed and working as `security-agent` (the `docker` binary must resolve via `/usr/bin/env docker` in systemd's default `PATH`), the pinned image loaded, database migrated, `/etc/security-agent/security-agent.env` containing valid `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, and `/opt/security-agent/compose.production.yaml` readable. The dedicated user is created as a no-login system account (example):
+  `sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group security-agent`
+  `sudo usermod --append --groups docker security-agent`
+  Membership in the `docker` group grants root-equivalent privileges on the host; this separation of duties limits only the account surface (no login shell, no home directory).
+
+Installation (owner-approved step on the VPS, copying the two unit files from the repository checkout):
+
+```sh
+sudo install -m 0644 systemd/security-agent-notify.service /etc/systemd/system/security-agent-notify.service
+sudo install -m 0644 systemd/security-agent-notify.timer /etc/systemd/system/security-agent-notify.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now security-agent-notify.timer
+```
+
+Manual delivery with the same overlap lock (as root or the `security-agent` user):
+
+```sh
+sudo flock --nonblock /run/lock/security-agent-notify.lock \
+  docker compose -f /opt/security-agent/compose.production.yaml run --rm -T --no-deps security-agent notify run
+```
+
+Verification after installation (owner-approved):
+
+```sh
+systemctl list-timers security-agent-notify.timer
+systemctl status security-agent-notify.service
+journalctl -u security-agent-notify.service --since "15 min ago"
+docker compose -f /opt/security-agent/compose.production.yaml run --rm -T security-agent notify list
+```
+
+Remaining scheduling work is an open decision: sync, assessment and backup timers, their schedules/overlap protection, and status/health reporting. Until a sync/assessment timer exists, the delivery timer only delivers Outbox records created by manual `sync`/`assess` runs.
 
 ## 13. Backup procedure (consistent SQLite backup)
 
@@ -235,7 +274,7 @@ Defaults: source `/var/lib/security-agent/security-agent.sqlite3` from `SECURITY
 - prints the published path, size, SHA-256 and the verification result;
 - prunes only after the new backup is verified and published, keeping the newest 7 files that match the exact backup name pattern. Unrelated files, `.partial` files, unparseable names and the source database are never deletion targets.
 
-Exit codes: `0` success, `1` backup/verification/retention failure, `2` configuration or usage error. If retention fails, the new verified backup is preserved and the error is reported (exit `1`). Run the command when no overlapping sync/assessment/notification command is active; the backup API produces a consistent snapshot and handles source changes, but avoiding concurrent writers keeps the backup point-in-time unambiguous. No systemd timer, overlap lock or offsite copy is implemented.
+Exit codes: `0` success, `1` backup/verification/retention failure, `2` configuration or usage error. If retention fails, the new verified backup is preserved and the error is reported (exit `1`). Run the command when no overlapping sync/assessment/notification command is active; the backup API produces a consistent snapshot and handles source changes, but avoiding concurrent writers keeps the backup point-in-time unambiguous. No backup systemd timer, backup overlap lock or offsite copy is implemented.
 
 If the CLI cannot be used, the equivalent manual fallback is the validated `--entrypoint python` procedure below. Never copy the live SQLite database with `cp`, `scp` or `tar` while the application may be writing, and never enable WAL. Because `--entrypoint python` bypasses the entrypoint's `umask 0077`, the fallback sets `os.umask(0o077)` and creates directories `0700` and files `0600`:
 
@@ -468,11 +507,11 @@ Open decisions (do not silently resolve in docs or code):
 - Docker Engine/Compose installation source on the VPS; BeAdmin capabilities for Compose and TAR import (currently unconfirmed).
 - Host directory ownership provisioning method and preflight automation (absolute paths are decided; see Section 6).
 - Backup schedule/cadence, RPO/RTO and offsite storage; no backup scheduling is implemented. Backup creation/verification/retention defaults (newest 7, `/var/lib/security-agent/backups/`) are implemented in `security-agent backup run`; restore remains the manual Section 15 procedure.
-- Systemd timer unit names/schedules/overlap protection and host execution user/permissions; Systemd scheduling is not complete.
+- Systemd timers for sync, assessment and backup: unit names, schedules, overlap protection and host execution user/permissions remain open. The scheduled Telegram delivery timer is decided and implemented in-repo (Section 12: every 5 minutes, dedicated no-login `security-agent` system user in the `docker` group, `flock` lock shared with manual runs) but is not installed on any VPS.
 - Host inventory discovery mechanism across the container boundary; containerized `inventory discover` observes the container, not the VPS.
 - VPS architecture confirmation for image platform selection.
 
-Decided (2026-12-16) and no longer open: the production image tag convention (`security-agent:<version>`, never `latest`, pinned in `compose.production.yaml`), the production host paths (`/opt/security-agent`, `/var/lib/security-agent`, `/etc/security-agent/security-agent.env`), and the backup CLI surface (`backup run` / `backup verify`, default directory next to the database, UTC filenames, retention of the newest 7). Scheduling, overlap protection, offsite copies and RPO/RTO remain open.
+Decided (2026-12-16) and no longer open: the production image tag convention (`security-agent:<version>`, never `latest`, pinned in `compose.production.yaml`), the production host paths (`/opt/security-agent`, `/var/lib/security-agent`, `/etc/security-agent/security-agent.env`), and the backup CLI surface (`backup run` / `backup verify`, default directory next to the database, UTC filenames, retention of the newest 7). Decided (2026-12-20) for notification delivery only: the `security-agent-notify.service`/`security-agent-notify.timer` units in `systemd/`, schedule `*:0/5`, dedicated no-login system user `security-agent` in the `docker` group, and `flock`-based overlap protection shared by timer and manual `notify run` invocations (Section 12); installation on the VPS is still a separate owner-approved step. Scheduling of sync, assessment and backup, overlap protection beyond delivery, offsite copies and RPO/RTO remain open.
 
 Non-goals of this readiness task: production VPS deployment, SSH/remote changes, firewall/SSH/user/systemd/system package changes, dependency changes, real DB migrations/backups/restores on the owner's local DB, real secret handling, real Telegram/NVD network calls, automatic backup scheduling, a resident scheduler/daemon, WAL mode, and Alembic downgrade as rollback.
 
@@ -497,7 +536,8 @@ Not verified locally: production VPS deployment, real VPS architecture match, Be
 
 - Secret-file validation remains application-value-agnostic: the entrypoint checks file existence/type/readability and restricted syntax, but does not inspect or validate setting values and does not require optional NVD/Telegram values. Verify each deployment's secret file with `check-config` and the invoked command's CLI validation; an owner-only secret file using shell syntax (such as `export`, quotes or expansion) is intentionally rejected.
 - Local image is `linux/arm64`; build for the VPS platform and verify before loading.
-- Compose uses the local `security-agent:local` tag; production pins `security-agent:1.1.0` in `compose.production.yaml`. Keep the previous image for rollback and never deploy `latest`.
+- Compose uses the local `security-agent:local` tag; production pins `security-agent:1.1.2` in `compose.production.yaml`. Keep the previous image for rollback and never deploy `latest`.
 - Containerized `inventory discover` is not host inventory (Section 11); keep manual VPS inventory until the host mechanism is approved.
 - Never copy a live SQLite file; use the documented backup API and verify before relying on a backup. Restore only through a separate verified copy and preserve the original.
 - Never use systemd status/automation claims until timers actually exist and are verified; no deployment or recovery has yet occurred on production.
+- The notification delivery timer units are repository files covered by a static unit-file test; they have not been checked with `systemd-analyze verify` or installed on a VPS. The dedicated `security-agent` user's `docker` group membership is root-equivalent; the no-login account limits only the account surface, not Docker privileges.

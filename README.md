@@ -12,7 +12,7 @@ third-party systems.
 
 ## Current implementation status
 
-Version `1.1.0` is prepared in this repository but **has not been deployed**.
+Version `1.1.2` is prepared in this repository but **has not been deployed**.
 Production remains on migration `0016_inventory_codename`.
 
 Implemented in the current source tree:
@@ -31,9 +31,9 @@ Not enabled or not deployed:
 
 - The `ubuntu_oval_cve_resolute` source is registered but **disabled by
   default**; enabling sources is an explicit operator action.
-- The `1.1.0` container image has not been built or deployed.
+- The `1.1.2` container image has not been built or deployed.
 - Backup scheduling/cadence, offsite copies, RPO/RTO decisions and systemd
-  timers remain open.
+  timers beyond the in-repo Telegram delivery units remain open.
 
 Authoritative release contents and open decisions: [CHANGELOG.md](CHANGELOG.md)
 and [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).

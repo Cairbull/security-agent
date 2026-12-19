@@ -13,7 +13,7 @@ Out of MVP: automated inventory (Stage 6), full Nginx config audit (possible fut
 
 ## Stack
 
-Modular monolith · Python >= 3.11 · `httpx` · SQLAlchemy 2 + Alembic · SQLite (`DELETE` journal mode) · Pydantic (planned, not a dependency yet) · CLI · Docker Engine + Compose one-shot containers (approved VPS deployment path; no daemon) · Systemd Timer (future scheduling, not implemented) · Telegram Bot API (`notify run`, settings via env) · pytest.
+Modular monolith · Python >= 3.11 · `httpx` · SQLAlchemy 2 + Alembic · SQLite (`DELETE` journal mode) · Pydantic (planned, not a dependency yet) · CLI · Docker Engine + Compose one-shot containers (approved VPS deployment path; no daemon) · Systemd Timer (Telegram delivery timer units in `systemd/`, not installed on any VPS; other scheduling not implemented) · Telegram Bot API (`notify run`, settings via env) · pytest.
 
 Local development and tests run directly in the Python environment; Docker is not required for local tests. Deployment architecture and runbook: [DEPLOYMENT.md](DEPLOYMENT.md).
 
@@ -23,7 +23,7 @@ The default test suite is deterministic and offline: no real LLM provider calls 
 
 ## Flow
 
-Scheduled CLI → collectors → source records/revisions with provenance → Vulnerability Intelligence (vulnerabilities + Affected Product claims) → Assessment against manual inventory (incl. distro advisories/backports) → events + Outbox → Telegram delivery (`notify run`).
+Scheduled CLI → collectors → source records/revisions with provenance → Vulnerability Intelligence (vulnerabilities + Affected Product claims) → Assessment against manual inventory (incl. distro advisories/backports) → events + Outbox → Telegram delivery (`notify run`; optional host systemd timer units in `systemd/`).
 
 ## Modules
 
@@ -42,7 +42,7 @@ Scheduled CLI → collectors → source records/revisions with provenance → Vu
 | `outbox` | Outbox storage: idempotent append per `(event_key, channel)`, claim of due messages, delivery-state transitions, read helpers, stale-claim recovery. |
 | `assessment notification integration` | Application-level service connecting Assessment persistence, notification event generation, payload serialization and Outbox append inside one caller-owned transaction; wired into the `assess` CLI (Ubuntu-scope runner), not into Sync Engine. |
 | `events` | Notification event generation from Assessment results: one event per `affected`/`needs_review` Assessment, versioned key. No persistence. |
-| `notifications` | Strict versioned payload encoding, plain-text formatting (4096-character limit, missing values explicit), Telegram Bot API notifier with conservative error classification, bounded dispatcher with retry/backoff/jitter and stale-claim recovery. Triggered by `notify run`; no daemon. |
+| `notifications` | Strict versioned payload encoding, plain-text formatting (4096-character limit, missing values explicit), Telegram Bot API notifier with conservative error classification, bounded dispatcher with retry/backoff/jitter and stale-claim recovery. Triggered by `notify run` (one-shot; optional host systemd delivery timer units in `systemd/`); no daemon. |
 
 ## Doc map
 
