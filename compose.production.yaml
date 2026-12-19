@@ -8,7 +8,7 @@
 # Never use the latest tag. Runbook: docs/DEPLOYMENT.md.
 services:
   security-agent:
-    image: security-agent:1.1.0
+    image: security-agent:1.1.1
     volumes:
       - /var/lib/security-agent:/var/lib/security-agent
       - /etc/security-agent/security-agent.env:/run/secrets/security-agent.env:ro
