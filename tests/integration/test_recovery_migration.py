@@ -24,7 +24,7 @@ from security_agent.sources.models import SourceRun, SyncRecoveryAudit
 
 PROJECT_ROOT = Path(__file__).parents[2]
 PREVIOUS_REVISION = "0017_page_error_full_snapshot"
-NEW_REVISION = "0018_sync_recovery_audit"
+NEW_REVISION = "0019_assessment_state_receipts"
 SOURCE_CODE = "ubuntu_oval_cve_resolute"
 
 
@@ -232,7 +232,9 @@ def test_0018_enforces_the_audit_foreign_keys(tmp_path):
 
 def test_0018_downgrade_refuses_existing_events_without_mutation(tmp_path):
     database_path = tmp_path / "recovery-audit-refusal.sqlite3"
-    _run_migration(database_path, "head")
+    # 0019 drops cleanly (no receipts exist), which leaves the database at
+    # 0018 — the revision whose refusal behavior this test verifies.
+    _run_migration(database_path, "0018_sync_recovery_audit")
     engine = create_sqlite_engine(database_path)
     try:
         with engine.connect() as connection:
@@ -255,7 +257,7 @@ def test_0018_downgrade_refuses_existing_events_without_mutation(tmp_path):
     try:
         # The refusal is non-destructive: rows, table and version remain.
         assert _audit_rows(engine) == rows_before
-        assert _head_version(engine) == NEW_REVISION
+        assert _head_version(engine) == "0018_sync_recovery_audit"
         assert "sync_recovery_audit" in _audit_ddl(engine)
     finally:
         engine.dispose()

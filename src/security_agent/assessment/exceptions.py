@@ -27,3 +27,11 @@ class AssessmentInventoryVersionSchemeError(AssessmentInputValidationError):
 
 class AssessmentHashError(AssessmentPersistenceError, ValueError):
     """A value cannot be normalized or hashed under the declared scheme."""
+
+
+class AssessmentSemanticsError(AssessmentPersistenceError):
+    """The Assessment semantics/build identity cannot be computed.
+
+    Raised fail-closed when a source file required for the identity digest
+    is missing, so an incomplete code tree can never produce a receipt.
+    """

@@ -202,7 +202,7 @@ def test_migration_round_trip_preserves_existing_data_and_adds_constraints(
             ).scalar_one() == revision_payload
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "0018_sync_recovery_audit"
+            ).scalar_one() == "0019_assessment_state_receipts"
             triggers = set(
                 connection.execute(
                     text("SELECT name FROM sqlite_master WHERE type = 'trigger'")

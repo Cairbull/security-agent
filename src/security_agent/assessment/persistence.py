@@ -23,6 +23,8 @@ from security_agent.assessment.hashing import (
     CanonicalJSON,
     InputContentHasher,
 )
+from security_agent.assessment.semantics_identity import get_semantics_identity
+from security_agent.assessment.state_receipts import AssessmentStateReceiptService
 from security_agent.inventory.models import InventorySnapshotSeal, utc_timestamp
 from security_agent.vulnerability.models import (
     Assessment,
@@ -39,6 +41,7 @@ class PersistedAssessment:
     evidence_count: int
     input_fingerprint: str
     fingerprint_scheme: str
+    state_receipt_id: int
 
 
 class AssessmentPersistenceService:
@@ -49,9 +52,13 @@ class AssessmentPersistenceService:
         *,
         content_hasher: InputContentHasher | None = None,
         fingerprint_service: AssessmentFingerprintService | None = None,
+        state_receipt_service: AssessmentStateReceiptService | None = None,
     ) -> None:
         self._content_hasher = content_hasher or InputContentHasher()
         self._fingerprint_service = fingerprint_service or AssessmentFingerprintService()
+        self._state_receipt_service = (
+            state_receipt_service or AssessmentStateReceiptService()
+        )
 
     def persist(self, connection: Connection, draft: AssessmentDraft) -> PersistedAssessment:
         if not isinstance(draft, AssessmentDraft):
@@ -75,12 +82,20 @@ class AssessmentPersistenceService:
                     raise AssessmentPersistenceError(
                         "Persisted row counts did not match the validated draft."
                     )
+                state_receipt_id = self._state_receipt_service.insert_receipt(
+                    connection,
+                    assessment_id=assessment_id,
+                    vulnerability_id=draft.assessment.vulnerability_id,
+                    inventory_snapshot_id=draft.assessment.inventory_snapshot_id,
+                    semantics_digest=get_semantics_identity(),
+                )
             return PersistedAssessment(
                 assessment_id=assessment_id,
                 input_count=len(input_ids),
                 evidence_count=evidence_count,
                 input_fingerprint=fingerprint,
                 fingerprint_scheme=ASSESSMENT_HASH_SCHEME,
+                state_receipt_id=state_receipt_id,
             )
         except AssessmentPersistenceError:
             raise

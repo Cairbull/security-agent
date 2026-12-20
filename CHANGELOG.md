@@ -5,6 +5,47 @@ deployment status: whether anything has been deployed, and which operations
 decisions are still open, stays in [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)
 and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
+## [Unreleased]
+
+### Added
+
+- **Assessment state tracking, Stage 1** (migration `0019_assessment_state_receipts`):
+  storage and triggers for future Assessment prefiltering. No evaluation
+  logic changed: no prefiltering, no candidate skipping — every candidate
+  still receives a full Assessment, and the existing fingerprint skip gate is
+  untouched.
+  - `assessment_state_version`: one monotonic version token per logical state
+    owner (`inventory_asset`, `inventory_snapshot`, `vulnerability`, `source`,
+    `source_record`), maintained by AFTER triggers. Owner inserts create
+    version 1, updates increment, deletes remove the token (a reused row id
+    can never inherit history); child events bump the parent owner; ownership
+    changes bump old and new owners; missing parent/version rows abort the
+    statement (fail closed). The migration backfills initial version rows for
+    every owner that exists at `0018`.
+  - `assessment_state_receipt`: one immutable, trigger-guarded receipt per
+    persisted Assessment (unique `assessment_id`, scope validated against the
+    referenced Assessment), written inside the same caller-owned transaction
+    as the Assessment. Records the schema version (`assessment-state-v1`),
+    the runtime semantics/build identity digest, the canonical state manifest
+    over every owner in scope (including unselected Claims/Extractions of
+    correlated records) and the manifest digest.
+  - `assessment/semantics_identity.py`: SHA-256 semantics/build identity over
+    the full `assessment` package source, `application.py`,
+    `vulnerability/ubuntu_oval_affected_products.py`, the production policy
+    version, hash scheme, package and Python versions; cached per process,
+    fail-closed on missing sources.
+  - `assessment/state_receipts.py`: receipt construction and validation
+    (manifest-digest self-consistency, per-owner version match over the full
+    correlated scope, current runtime semantics identity). Stage 1 records
+    receipts only; nothing consumes them to skip work yet.
+  - Backup expected-table set updated to 24 tables at `0019`.
+  - Opt-in, temporary-database-only overhead benchmark
+    `scripts/benchmark_state_version_overhead.py` (sync-write and
+    assessment-phase A/B with version triggers enabled versus dropped, plus
+    direct receipt-cost measurement). Not collected by pytest; never touches
+    production databases.
+  - Downgrade of `0019` refuses while receipts exist.
+
 ## [1.1.0] — release preparation, not yet released
 
 Prepared 2026-12-16. This entry describes backup work that is not part of the

@@ -314,7 +314,7 @@ The backup file and its directory must remain restricted to the app owner (`0600
 
 ## 14. Backup verification
 
-Verify every backup before relying on it (and before/after restore). The verifier checks `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, that all 22 expected application tables are present (additional tables are allowed), that exactly one non-empty row exists in `alembic_version`, and `journal_mode=delete`. Keep the expected-table set in sync if a future migration changes the schema; it lists the schema at revision `0018_sync_recovery_audit` (22 tables).
+Verify every backup before relying on it (and before/after restore). The verifier checks `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, that all 24 expected application tables are present (additional tables are allowed), that exactly one non-empty row exists in `alembic_version`, and `journal_mode=delete`. Keep the expected-table set in sync if a future migration changes the schema; it lists the schema at revision `0019_assessment_state_receipts` (24 tables).
 
 The supported command verifies one published backup read-only:
 

@@ -189,7 +189,7 @@ def test_0004_backfills_seals_verbatim_and_can_retry_after_backfill_failure(tmp_
             }
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "0018_sync_recovery_audit"
+            ).scalar_one() == "0019_assessment_state_receipts"
     finally:
         engine.dispose()
 
@@ -222,7 +222,7 @@ def test_0016_adds_nullable_codename_column_without_touching_existing_rows(
             ).scalars().all() == [None]
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "0018_sync_recovery_audit"
+            ).scalar_one() == "0019_assessment_state_receipts"
         assert _IMMUTABILITY_TRIGGERS.issubset(_trigger_names(engine))
     finally:
         engine.dispose()
