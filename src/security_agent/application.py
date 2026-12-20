@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 from typing import Callable, Type
 
 import httpx
@@ -70,6 +71,27 @@ from security_agent.assessment.selection_coverage import (
     SelectionCoverageStatus,
     build_selection_coverage,
 )
+from security_agent.assessment.shadow_validation import (
+    ASSESSMENT_RESULT_ERROR,
+    ASSESSMENT_RESULT_GUARD_SKIPPED,
+    ASSESSMENT_RESULT_PERSISTED,
+    ASSESSMENT_RESULT_UNCHANGED,
+    REASON_SHADOW_VALIDATION_ERROR,
+    SHADOW_DECISION_ASSESS_VALIDATION_ERROR,
+    SHADOW_OUTCOME_ASSESSMENT_ERROR_AFTER_WOULD_SKIP,
+    SHADOW_OUTCOME_ASSESSMENT_FAILED,
+    SHADOW_OUTCOME_CONSERVATIVE_MISS,
+    SHADOW_OUTCOME_CORRECT_ASSESSMENT,
+    SHADOW_OUTCOME_CORRECT_SKIP,
+    SHADOW_OUTCOME_FALSE_SKIP,
+    SHADOW_OUTCOME_FALSE_SKIP_INCONSISTENT,
+    SHADOW_OUTCOME_GUARD_NOT_COMPARABLE,
+    ShadowAssessmentValidator,
+    ShadowCandidateDiagnostics,
+    ShadowValidationResult,
+    build_shadow_candidate_diagnostics,
+    classify_shadow_outcome,
+)
 from security_agent.assessment.version_scope_compatibility import (
     PRODUCTION_VERSION_SCOPE_COMPATIBILITY_REGISTRY,
 )
@@ -100,6 +122,9 @@ from security_agent.vulnerability.models import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 _RUNNABLE_ACTIONS = frozenset(
     {
         ScheduleAction.RETRY_PAGE,
@@ -120,6 +145,14 @@ class PostSyncAssessmentSummary:
     no sealed Inventory snapshot existed, and ``failed`` when the phase itself
     could not be completed. Individual Assessment failures are counted in
     ``failed`` without turning the phase into ``failed``.
+
+    The ``shadow_*`` counters classify the Stage 2 shadow validation against
+    the full Assessment outcome per candidate. They are diagnostics only: the
+    shadow never changed whether an Assessment ran or persisted.
+    ``shadow_false_skips`` and ``shadow_false_skip_inconsistencies`` are
+    critical findings; ``shadow_assessment_errors_after_would_skip`` is a
+    review finding whose failure does not by itself prove the shadow was
+    incorrect.
     """
 
     status: str
@@ -130,6 +163,14 @@ class PostSyncAssessmentSummary:
     skipped_assessments: int = 0
     failed_assessments: int = 0
     reason_code: str | None = None
+    shadow_correct_skips: int = 0
+    shadow_correct_assessments: int = 0
+    shadow_conservative_misses: int = 0
+    shadow_false_skips: int = 0
+    shadow_false_skip_inconsistencies: int = 0
+    shadow_assessment_errors_after_would_skip: int = 0
+    shadow_guard_skips: int = 0
+    shadow_assessment_failures: int = 0
 
 
 @dataclass(frozen=True)
@@ -346,6 +387,7 @@ def _run_post_sync_ubuntu_assessment(
     source_code: str,
     session,
     terminal_vulnerability_ids: tuple[int, ...],
+    shadow_validator: ShadowAssessmentValidator | None = None,
 ) -> PostSyncAssessmentSummary:
     """Assess Ubuntu-correlated vulnerabilities correlated by a terminal sync.
 
@@ -354,6 +396,12 @@ def _run_post_sync_ubuntu_assessment(
     successful synchronization into a failure. Individual Assessments own one
     ``BEGIN IMMEDIATE`` transaction each, so one failure rolls back only that
     vulnerability and the remaining candidates still run.
+
+    Stage 2 shadow validation runs read-only inside each candidate's existing
+    transaction, before the full Assessment, and only records diagnostics:
+    every candidate still executes the complete Assessment path and no shadow
+    decision can suppress Assessment or Outbox persistence. ``shadow_validator``
+    exists for tests and benchmarks; production uses the real validator.
     """
     try:
         inventory_snapshot_id = _latest_sealed_inventory_snapshot_id(engine)
@@ -370,14 +418,24 @@ def _run_post_sync_ubuntu_assessment(
             terminal_vulnerability_ids=terminal_vulnerability_ids,
         )
 
+        if shadow_validator is None:
+            shadow_validator = ShadowAssessmentValidator()
+
         persisted = 0
         unchanged = 0
         skipped = 0
         failed = 0
+        shadow_outcomes: dict[str, int] = {}
         for vulnerability_id in vulnerability_ids:
             connection = engine.connect()
             try:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
+                shadow = _shadow_validate_for_candidate(
+                    shadow_validator,
+                    connection,
+                    vulnerability_id=vulnerability_id,
+                    inventory_snapshot_id=inventory_snapshot_id,
+                )
                 try:
                     result = _assess_ubuntu_vulnerability(
                         connection,
@@ -385,13 +443,29 @@ def _run_post_sync_ubuntu_assessment(
                         cve_id=None,
                         inventory_snapshot_id=inventory_snapshot_id,
                     )
+                    assessment_outcome = _ubuntu_assessment_outcome(result)
                     connection.commit()
                 except Exception:
                     connection.rollback()
                     failed += 1
+                    _record_shadow_outcome(
+                        shadow_outcomes,
+                        shadow,
+                        vulnerability_id=vulnerability_id,
+                        inventory_snapshot_id=inventory_snapshot_id,
+                        assessment_outcome=ASSESSMENT_RESULT_ERROR,
+                    )
                     continue
             finally:
                 connection.close()
+
+            _record_shadow_outcome(
+                shadow_outcomes,
+                shadow,
+                vulnerability_id=vulnerability_id,
+                inventory_snapshot_id=inventory_snapshot_id,
+                assessment_outcome=assessment_outcome,
+            )
 
             if result.persisted:
                 persisted += 1
@@ -408,11 +482,154 @@ def _run_post_sync_ubuntu_assessment(
             unchanged_assessments=unchanged,
             skipped_assessments=skipped,
             failed_assessments=failed,
+            shadow_correct_skips=shadow_outcomes.get(
+                SHADOW_OUTCOME_CORRECT_SKIP, 0
+            ),
+            shadow_correct_assessments=shadow_outcomes.get(
+                SHADOW_OUTCOME_CORRECT_ASSESSMENT, 0
+            ),
+            shadow_conservative_misses=shadow_outcomes.get(
+                SHADOW_OUTCOME_CONSERVATIVE_MISS, 0
+            ),
+            shadow_false_skips=shadow_outcomes.get(SHADOW_OUTCOME_FALSE_SKIP, 0),
+            shadow_false_skip_inconsistencies=shadow_outcomes.get(
+                SHADOW_OUTCOME_FALSE_SKIP_INCONSISTENT, 0
+            ),
+            shadow_assessment_errors_after_would_skip=shadow_outcomes.get(
+                SHADOW_OUTCOME_ASSESSMENT_ERROR_AFTER_WOULD_SKIP, 0
+            ),
+            shadow_guard_skips=shadow_outcomes.get(
+                SHADOW_OUTCOME_GUARD_NOT_COMPARABLE, 0
+            ),
+            shadow_assessment_failures=shadow_outcomes.get(
+                SHADOW_OUTCOME_ASSESSMENT_FAILED, 0
+            ),
         )
     except Exception:
         return PostSyncAssessmentSummary(
             status="failed",
             reason_code="assessment_phase_failed",
+        )
+
+
+def _shadow_validate_for_candidate(
+    shadow_validator,
+    connection,
+    *,
+    vulnerability_id: int,
+    inventory_snapshot_id: int,
+) -> ShadowValidationResult:
+    """Run shadow validation inside the candidate transaction; never raises.
+
+    The production validator's contract is to never raise. This defensive
+    wrapper fails closed to an Assessment decision if an injected validator
+    misbehaves, so shadow diagnostics can never block or alter the Assessment.
+    """
+    try:
+        return shadow_validator.validate(
+            connection,
+            vulnerability_id=vulnerability_id,
+            inventory_snapshot_id=inventory_snapshot_id,
+        )
+    except Exception:
+        logger.warning(
+            "Shadow validation raised unexpectedly for vulnerability %d; "
+            "failing closed to an Assessment decision.",
+            vulnerability_id,
+        )
+        return ShadowValidationResult(
+            decision=SHADOW_DECISION_ASSESS_VALIDATION_ERROR,
+            reasons=(REASON_SHADOW_VALIDATION_ERROR,),
+            chain_head_assessment_id=None,
+            receipt_id=None,
+            receipt_manifest_digest=None,
+            current_manifest_digest=None,
+            semantics_match=None,
+            changed_owners=(),
+            validation_duration_ms=0.0,
+        )
+
+
+def _ubuntu_assessment_outcome(result: UbuntuAssessmentResult) -> str | None:
+    """Classify the full Assessment result for the shadow comparison.
+
+    Returns ``None`` for an unknown skip reason: an unrecognized outcome is
+    never classified into a shadow category.
+    """
+    if result.persisted:
+        return ASSESSMENT_RESULT_PERSISTED
+    if result.skip_reason == "unchanged_input_fingerprint":
+        return ASSESSMENT_RESULT_UNCHANGED
+    if result.skip_reason == "inventory_distribution_not_supported":
+        return ASSESSMENT_RESULT_GUARD_SKIPPED
+    return None
+
+
+def _record_shadow_outcome(
+    shadow_outcomes: dict[str, int],
+    shadow: ShadowValidationResult,
+    *,
+    vulnerability_id: int,
+    inventory_snapshot_id: int,
+    assessment_outcome: str | None,
+) -> None:
+    """Count and warning-log one shadow comparison; diagnostics never raise.
+
+    ``assessment_outcome`` of ``None`` (unknown skip reason) records nothing
+    rather than guessing a category.
+    """
+    if assessment_outcome is None:
+        return
+    try:
+        comparison = classify_shadow_outcome(shadow.decision, assessment_outcome)
+        shadow_outcomes[comparison] = shadow_outcomes.get(comparison, 0) + 1
+        diagnostics = build_shadow_candidate_diagnostics(
+            shadow,
+            vulnerability_id=vulnerability_id,
+            inventory_snapshot_id=inventory_snapshot_id,
+            comparison=comparison,
+        )
+        _log_shadow_finding(diagnostics)
+    except Exception:
+        # Shadow diagnostics must never alter Assessment results.
+        logger.warning(
+            "Shadow diagnostics could not be recorded for vulnerability %d.",
+            vulnerability_id,
+        )
+
+
+def _log_shadow_finding(diagnostics: ShadowCandidateDiagnostics) -> None:
+    """Warning-log the critical and review shadow findings only."""
+    if diagnostics.comparison == SHADOW_OUTCOME_FALSE_SKIP:
+        logger.warning(
+            "Shadow validation false skip (critical): vulnerability %d "
+            "snapshot %d predicted WOULD_SKIP_UNCHANGED (receipt %s) but the "
+            "full Assessment persisted a new Assessment.",
+            diagnostics.vulnerability_id,
+            diagnostics.inventory_snapshot_id,
+            diagnostics.receipt_id,
+        )
+    elif diagnostics.comparison == SHADOW_OUTCOME_FALSE_SKIP_INCONSISTENT:
+        logger.warning(
+            "Shadow validation false skip (critical): vulnerability %d "
+            "snapshot %d predicted WOULD_SKIP_UNCHANGED (receipt %s) but the "
+            "full Assessment returned a distribution guard skip that "
+            "contradicts the validated receipt.",
+            diagnostics.vulnerability_id,
+            diagnostics.inventory_snapshot_id,
+            diagnostics.receipt_id,
+        )
+    elif diagnostics.comparison == (
+        SHADOW_OUTCOME_ASSESSMENT_ERROR_AFTER_WOULD_SKIP
+    ):
+        logger.warning(
+            "Assessment error after WOULD_SKIP_UNCHANGED prediction: "
+            "vulnerability %d snapshot %d predicted unchanged (receipt %s) "
+            "but the full Assessment failed. The failure does not by itself "
+            "prove shadow validation was incorrect.",
+            diagnostics.vulnerability_id,
+            diagnostics.inventory_snapshot_id,
+            diagnostics.receipt_id,
         )
 
 

@@ -243,6 +243,44 @@ def test_sync_nvd_renders_post_sync_assessment_summary(monkeypatch, capsys):
     )
 
 
+def test_sync_nvd_renders_shadow_summary_line(monkeypatch, capsys):
+    settings = Settings.from_env({})
+    _replace_settings_from_env(monkeypatch, settings)
+    monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
+    outcome = NvdSyncResult(
+        decision=_decision(),
+        sync_result=_sync_result(),
+        post_sync_assessment=PostSyncAssessmentSummary(
+            status="completed",
+            inventory_snapshot_id=7,
+            considered_vulnerabilities=3,
+            persisted_assessments=1,
+            unchanged_assessments=1,
+            skipped_assessments=1,
+            failed_assessments=0,
+            shadow_correct_skips=1,
+            shadow_correct_assessments=1,
+            shadow_conservative_misses=2,
+            shadow_false_skips=1,
+            shadow_false_skip_inconsistencies=1,
+            shadow_assessment_errors_after_would_skip=1,
+            shadow_guard_skips=1,
+            shadow_assessment_failures=1,
+        ),
+    )
+    monkeypatch.setattr(cli, "run_nvd_sync", lambda _settings: outcome)
+
+    result = cli.main(["sync", "nvd"])
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert (
+        "Post-sync Assessment shadow: correct_skip=1; correct_assess=1; "
+        "miss=2; false_skip=1; false_skip_inconsistent=1; "
+        "error_after_would_skip=1; guard_skip=1; assessment_failed=1" in output
+    )
+
+
 @pytest.mark.parametrize(
     ("summary", "expected_line"),
     [

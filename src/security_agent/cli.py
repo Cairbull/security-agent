@@ -1081,6 +1081,20 @@ def _render_post_sync_assessment(
             summary.failed_assessments,
         )
     )
+    print(
+        "Post-sync Assessment shadow: correct_skip={}; correct_assess={}; "
+        "miss={}; false_skip={}; false_skip_inconsistent={}; "
+        "error_after_would_skip={}; guard_skip={}; assessment_failed={}".format(
+            summary.shadow_correct_skips,
+            summary.shadow_correct_assessments,
+            summary.shadow_conservative_misses,
+            summary.shadow_false_skips,
+            summary.shadow_false_skip_inconsistencies,
+            summary.shadow_assessment_errors_after_would_skip,
+            summary.shadow_guard_skips,
+            summary.shadow_assessment_failures,
+        )
+    )
 
 
 def _render_failed_source_run(settings: Settings, error: Exception) -> None:
