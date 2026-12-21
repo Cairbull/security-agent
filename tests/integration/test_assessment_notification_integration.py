@@ -21,6 +21,7 @@ from security_agent.notifications.payload import (
     notification_event_from_payload,
     notification_event_to_payload,
 )
+from security_agent.outbox.exceptions import OutboxContentConflictError
 from security_agent.outbox.store import OutboxStore
 
 
@@ -281,9 +282,36 @@ def test_outbox_append_idempotency_remains_unchanged(inventory_engine):
             event_key="assessment-notification:test",
             event_type="INFRASTRUCTURE_AFFECTED",
             channel=CHANNEL,
-            payload_json={"second": True},
+            payload_json={"first": True},
         )
 
     assert second.id == first.id
     assert second.payload_json == {"first": True}
     assert _count(inventory_engine, "outbox_message") == 1
+
+
+def test_outbox_append_different_content_under_the_same_key_rolls_back(
+    inventory_engine,
+):
+    # An existing key with different content is an integrity conflict, never
+    # a silent success: the whole caller transaction rolls back.
+    store = OutboxStore()
+
+    with pytest.raises(OutboxContentConflictError):
+        with _write(inventory_engine) as connection:
+            store.append(
+                connection,
+                event_key="assessment-notification:test",
+                event_type="INFRASTRUCTURE_AFFECTED",
+                channel=CHANNEL,
+                payload_json={"first": True},
+            )
+            store.append(
+                connection,
+                event_key="assessment-notification:test",
+                event_type="INFRASTRUCTURE_AFFECTED",
+                channel=CHANNEL,
+                payload_json={"second": True},
+            )
+
+    assert _count(inventory_engine, "outbox_message") == 0

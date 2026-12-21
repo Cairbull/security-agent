@@ -5,6 +5,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from security_agent.outbox.exceptions import (
+    OutboxContentConflictError,
     OutboxInputValidationError,
     OutboxTransactionError,
     OutboxTransitionError,
@@ -81,14 +82,35 @@ def test_append_is_idempotent_per_event_key_and_channel(inventory_engine):
     store = OutboxStore()
 
     first = _append(store, inventory_engine)
-    second = _append(
-        store,
-        inventory_engine,
-        event_type="VULNERABILITY_UPDATED",
-        payload_json={"changed": True},
-    )
+    repeated = _append(store, inventory_engine)
 
-    assert second.id == first.id
+    assert repeated.id == first.id
+    assert _count(inventory_engine) == 1
+    with inventory_engine.connect() as connection:
+        stored = store.get_by_id(connection, first.id)
+    assert stored.event_type == "NEW_VULNERABILITY"
+    assert stored.payload_json == {"vulnerability_id": 1}
+
+
+def test_append_with_different_content_under_the_same_key_raises_conflict(
+    inventory_engine,
+):
+    # A repeated append must never silently return an existing event with
+    # different content: the conflict rolls the caller's transaction back.
+    store = OutboxStore()
+
+    first = _append(store, inventory_engine)
+
+    with pytest.raises(OutboxContentConflictError):
+        _append(
+            store,
+            inventory_engine,
+            event_type="VULNERABILITY_UPDATED",
+            payload_json={"changed": True},
+        )
+    with pytest.raises(OutboxContentConflictError):
+        _append(store, inventory_engine, payload_json={"changed": True})
+
     assert _count(inventory_engine) == 1
     with inventory_engine.connect() as connection:
         stored = store.get_by_id(connection, first.id)

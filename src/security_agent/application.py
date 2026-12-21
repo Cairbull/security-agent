@@ -23,6 +23,12 @@ from security_agent.assessment.assessment_draft_builder import (
 from security_agent.assessment.assessment_policy_materializer import (
     AssessmentPolicyMaterializer,
 )
+from security_agent.assessment.chain import (
+    CHAIN_STATUS_EMPTY,
+    CHAIN_STATUS_INVALID,
+    load_chain_rows,
+    resolve_chain,
+)
 from security_agent.assessment.claim_context_preparation import ClaimContextPreparer
 from security_agent.assessment.claim_evaluation import (
     ClaimApplicabilityEvaluator,
@@ -41,8 +47,14 @@ from security_agent.assessment.condition_evaluation import (
     ExpressionCompleteness,
 )
 from security_agent.assessment.fingerprint import AssessmentFingerprintService
-from security_agent.assessment.hashing import InputContentHasher
+from security_agent.assessment.hashing import CanonicalJSON, InputContentHasher
 from security_agent.assessment.inventory_snapshot_loader import InventorySnapshotLoader
+from security_agent.assessment.prefilter import (
+    REASON_PREFILTER_ERROR,
+    REASON_VALIDATION_UNAVAILABLE as REASON_PREFILTER_VALIDATION_UNAVAILABLE,
+    AssessmentPrefilter,
+    PrefilterResult,
+)
 from security_agent.assessment.product_evaluation import ProductEvaluator
 from security_agent.assessment.product_evaluation_preparation import (
     ProductEvaluationPreparer,
@@ -70,6 +82,9 @@ from security_agent.assessment.selection_coverage import (
     SelectionCoverage,
     SelectionCoverageStatus,
     build_selection_coverage,
+)
+from security_agent.assessment.stored_result_integrity import (
+    StoredResultIntegrityValidator,
 )
 from security_agent.assessment.shadow_validation import (
     ASSESSMENT_RESULT_ERROR,
@@ -146,13 +161,20 @@ class PostSyncAssessmentSummary:
     could not be completed. Individual Assessment failures are counted in
     ``failed`` without turning the phase into ``failed``.
 
+    Counters reconcile as ``considered = persisted + unchanged + skipped +
+    prefilter_skipped + failed``: ``unchanged`` counts reuse-gate skips of
+    the full runner, ``skipped`` counts other full-runner skips (for example
+    the distribution guard) and ``prefilter_skipped`` counts candidates the
+    conservative prefilter skipped without running the full Assessment.
+
     The ``shadow_*`` counters classify the Stage 2 shadow validation against
     the full Assessment outcome per candidate. They are diagnostics only: the
     shadow never changed whether an Assessment ran or persisted.
     ``shadow_false_skips`` and ``shadow_false_skip_inconsistencies`` are
     critical findings; ``shadow_assessment_errors_after_would_skip`` is a
     review finding whose failure does not by itself prove the shadow was
-    incorrect.
+    incorrect. With the prefilter flag enabled the shadow does not run and
+    its counters stay zero.
     """
 
     status: str
@@ -161,6 +183,7 @@ class PostSyncAssessmentSummary:
     persisted_assessments: int = 0
     unchanged_assessments: int = 0
     skipped_assessments: int = 0
+    prefilter_skipped_assessments: int = 0
     failed_assessments: int = 0
     reason_code: str | None = None
     shadow_correct_skips: int = 0
@@ -307,6 +330,7 @@ def _run_source_sync(
                 source_code=source_code,
                 session=pre_run_session,
                 terminal_vulnerability_ids=sync_result.vulnerability_ids,
+                prefilter_enabled=settings.assessment_prefilter_enabled,
             )
         return decision, sync_result, post_sync_assessment
     finally:
@@ -388,6 +412,8 @@ def _run_post_sync_ubuntu_assessment(
     session,
     terminal_vulnerability_ids: tuple[int, ...],
     shadow_validator: ShadowAssessmentValidator | None = None,
+    prefilter_enabled: bool = False,
+    prefilter: AssessmentPrefilter | None = None,
 ) -> PostSyncAssessmentSummary:
     """Assess Ubuntu-correlated vulnerabilities correlated by a terminal sync.
 
@@ -397,11 +423,16 @@ def _run_post_sync_ubuntu_assessment(
     ``BEGIN IMMEDIATE`` transaction each, so one failure rolls back only that
     vulnerability and the remaining candidates still run.
 
-    Stage 2 shadow validation runs read-only inside each candidate's existing
-    transaction, before the full Assessment, and only records diagnostics:
-    every candidate still executes the complete Assessment path and no shadow
-    decision can suppress Assessment or Outbox persistence. ``shadow_validator``
-    exists for tests and benchmarks; production uses the real validator.
+    With the prefilter flag disabled (the default), Stage 2 shadow validation
+    runs read-only inside each candidate's existing transaction and every
+    candidate still executes the complete Assessment path. With the flag
+    enabled, the conservative prefilter replaces the shadow for every
+    candidate: eligible candidates skip the full Assessment with a read-only
+    transaction released by explicit rollback, ineligible candidates continue
+    through the normal full path, and the shadow never runs for any candidate
+    in that mode. The two mechanisms never run for the same candidate.
+    ``shadow_validator`` and ``prefilter`` exist for tests and benchmarks;
+    production uses the real components.
     """
     try:
         inventory_snapshot_id = _latest_sealed_inventory_snapshot_id(engine)
@@ -418,24 +449,69 @@ def _run_post_sync_ubuntu_assessment(
             terminal_vulnerability_ids=terminal_vulnerability_ids,
         )
 
-        if shadow_validator is None:
+        if shadow_validator is None and not prefilter_enabled:
             shadow_validator = ShadowAssessmentValidator()
+        if prefilter is None and prefilter_enabled:
+            prefilter = AssessmentPrefilter()
 
         persisted = 0
         unchanged = 0
         skipped = 0
+        prefilter_skipped = 0
         failed = 0
         shadow_outcomes: dict[str, int] = {}
         for vulnerability_id in vulnerability_ids:
             connection = engine.connect()
             try:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
-                shadow = _shadow_validate_for_candidate(
-                    shadow_validator,
-                    connection,
-                    vulnerability_id=vulnerability_id,
-                    inventory_snapshot_id=inventory_snapshot_id,
-                )
+                shadow = None
+                if prefilter_enabled:
+                    prefilter_result = _prefilter_for_candidate(
+                        prefilter,
+                        connection,
+                        vulnerability_id=vulnerability_id,
+                        inventory_snapshot_id=inventory_snapshot_id,
+                    )
+                    if prefilter_result.eligible:
+                        # A successful skip performed only reads; release the
+                        # transaction with an explicit rollback. A rollback
+                        # or transaction-release error never becomes a
+                        # successful skip.
+                        try:
+                            connection.rollback()
+                        except Exception:
+                            failed += 1
+                            logger.warning(
+                                "Prefilter skip rollback failed for vulnerability "
+                                "%d; counting the candidate as failed.",
+                                vulnerability_id,
+                            )
+                            continue
+                        prefilter_skipped += 1
+                        _log_prefilter_skip(
+                            prefilter_result,
+                            vulnerability_id=vulnerability_id,
+                            inventory_snapshot_id=inventory_snapshot_id,
+                        )
+                        continue
+                    if (
+                        prefilter_result.reason
+                        == REASON_PREFILTER_VALIDATION_UNAVAILABLE
+                    ):
+                        logger.warning(
+                            "Prefilter validation unavailable for vulnerability "
+                            "%d (snapshot %d); the full Assessment decides the "
+                            "candidate.",
+                            vulnerability_id,
+                            inventory_snapshot_id,
+                        )
+                else:
+                    shadow = _shadow_validate_for_candidate(
+                        shadow_validator,
+                        connection,
+                        vulnerability_id=vulnerability_id,
+                        inventory_snapshot_id=inventory_snapshot_id,
+                    )
                 try:
                     result = _assess_ubuntu_vulnerability(
                         connection,
@@ -448,24 +524,26 @@ def _run_post_sync_ubuntu_assessment(
                 except Exception:
                     connection.rollback()
                     failed += 1
-                    _record_shadow_outcome(
-                        shadow_outcomes,
-                        shadow,
-                        vulnerability_id=vulnerability_id,
-                        inventory_snapshot_id=inventory_snapshot_id,
-                        assessment_outcome=ASSESSMENT_RESULT_ERROR,
-                    )
+                    if not prefilter_enabled:
+                        _record_shadow_outcome(
+                            shadow_outcomes,
+                            shadow,
+                            vulnerability_id=vulnerability_id,
+                            inventory_snapshot_id=inventory_snapshot_id,
+                            assessment_outcome=ASSESSMENT_RESULT_ERROR,
+                        )
                     continue
             finally:
                 connection.close()
 
-            _record_shadow_outcome(
-                shadow_outcomes,
-                shadow,
-                vulnerability_id=vulnerability_id,
-                inventory_snapshot_id=inventory_snapshot_id,
-                assessment_outcome=assessment_outcome,
-            )
+            if not prefilter_enabled:
+                _record_shadow_outcome(
+                    shadow_outcomes,
+                    shadow,
+                    vulnerability_id=vulnerability_id,
+                    inventory_snapshot_id=inventory_snapshot_id,
+                    assessment_outcome=assessment_outcome,
+                )
 
             if result.persisted:
                 persisted += 1
@@ -481,6 +559,7 @@ def _run_post_sync_ubuntu_assessment(
             persisted_assessments=persisted,
             unchanged_assessments=unchanged,
             skipped_assessments=skipped,
+            prefilter_skipped_assessments=prefilter_skipped,
             failed_assessments=failed,
             shadow_correct_skips=shadow_outcomes.get(
                 SHADOW_OUTCOME_CORRECT_SKIP, 0
@@ -510,6 +589,65 @@ def _run_post_sync_ubuntu_assessment(
             status="failed",
             reason_code="assessment_phase_failed",
         )
+
+
+def _prefilter_for_candidate(
+    prefilter: AssessmentPrefilter,
+    connection,
+    *,
+    vulnerability_id: int,
+    inventory_snapshot_id: int,
+) -> PrefilterResult:
+    """Run the prefilter inside the candidate transaction; never raises.
+
+    The production prefilter's contract is to never raise. This defensive
+    wrapper fails closed to ineligible if an injected prefilter misbehaves,
+    so prefilter diagnostics can never block or alter the Assessment.
+    """
+    try:
+        return prefilter.evaluate(
+            connection,
+            vulnerability_id=vulnerability_id,
+            inventory_snapshot_id=inventory_snapshot_id,
+        )
+    except Exception:
+        logger.warning(
+            "Prefilter raised unexpectedly for vulnerability %d; failing "
+            "closed to ineligible.",
+            vulnerability_id,
+        )
+        return PrefilterResult(
+            eligible=False,
+            reason=REASON_PREFILTER_ERROR,
+            details=(),
+            chain_head_assessment_id=None,
+            receipt_id=None,
+            receipt_manifest_digest=None,
+            stored_status=None,
+            stored_reason_code=None,
+            stored_summary=None,
+            guard_applied=False,
+            excluded_claims=0,
+        )
+
+
+def _log_prefilter_skip(
+    result: PrefilterResult, *, vulnerability_id: int, inventory_snapshot_id: int
+) -> None:
+    """Debug-log one prefilter skip with identifiers and digests only.
+
+    Never exposes Assessment payload content; the counters and this log are
+    the entire prefilter audit surface (no separate audit record).
+    """
+    logger.debug(
+        "Prefilter skip: vulnerability %d snapshot %d reuses Assessment %s "
+        "(receipt %s, manifest digest %s).",
+        vulnerability_id,
+        inventory_snapshot_id,
+        result.chain_head_assessment_id,
+        result.receipt_id,
+        result.receipt_manifest_digest,
+    )
 
 
 def _shadow_validate_for_candidate(
@@ -1026,25 +1164,34 @@ def _assess_ubuntu_vulnerability(
     fingerprint, _ = AssessmentFingerprintService().compute_for_draft(
         connection, draft_result.draft, InputContentHasher()
     )
-    if chain_head is not None:
-        head_fingerprint = connection.execute(
-            select(Assessment.input_fingerprint).where(Assessment.id == chain_head)
-        ).scalar_one()
-        if head_fingerprint == fingerprint:
-            return UbuntuAssessmentResult(
-                vulnerability_id=vulnerability_id,
-                cve_id=cve_id,
-                inventory_snapshot_id=inventory_snapshot_id,
-                status=draft_result.draft.assessment.status,
-                reason_code=draft_result.draft.assessment.reason_code,
-                guard_applied=draft_result.guard_applied,
-                excluded_claims=draft_result.excluded_claims,
-                assessment_id=chain_head,
-                persisted=False,
-                skipped=True,
-                skip_reason="unchanged_input_fingerprint",
-                aggregation=aggregation,
-            )
+    if chain_head is not None and _reuse_gate_allows_skip(
+        connection,
+        chain_head=chain_head,
+        draft_result=draft_result,
+        fingerprint=fingerprint,
+        vulnerability_id=vulnerability_id,
+        inventory_snapshot_id=inventory_snapshot_id,
+    ):
+        return UbuntuAssessmentResult(
+            vulnerability_id=vulnerability_id,
+            cve_id=cve_id,
+            inventory_snapshot_id=inventory_snapshot_id,
+            status=draft_result.draft.assessment.status,
+            reason_code=draft_result.draft.assessment.reason_code,
+            guard_applied=draft_result.guard_applied,
+            excluded_claims=draft_result.excluded_claims,
+            assessment_id=chain_head,
+            persisted=False,
+            skipped=True,
+            skip_reason="unchanged_input_fingerprint",
+            aggregation=aggregation,
+        )
+
+    # No chain head, or the reuse contract failed: persist a successor with a
+    # new receipt in the same caller-owned transaction. A missing, stale or
+    # invalid receipt persists a successor even when the fingerprint and the
+    # decision content match, because a receipt under the current semantics
+    # identity requires a new immutable Assessment row.
 
     persisted = AssessmentNotificationIntegration().persist(
         connection,
@@ -1322,40 +1469,95 @@ def _ubuntu_record_facts(
     return tuple(facts)
 
 
+_REUSE_GATE_VALIDATOR = StoredResultIntegrityValidator()
+
+
+def _reuse_gate_allows_skip(
+    connection,
+    *,
+    chain_head: int,
+    draft_result,
+    fingerprint: str,
+    vulnerability_id: int,
+    inventory_snapshot_id: int,
+) -> bool:
+    """Decide reuse vs successor refresh for an existing chain head.
+
+    Reuse requires every requirement of the reuse contract: a structurally
+    valid receipt with the current semantics identity, unchanged dependency
+    state, a valid stored result, a matching fresh input fingerprint and
+    matching fresh decision content. Anything else (missing, stale or invalid
+    receipt, integrity failure, differing draft) persists a successor with a
+    new receipt; a matching fingerprint alone never authorizes reuse.
+
+    An operational integrity failure (database error, unclearable scope,
+    inactive transaction) raises :class:`~security_agent.assessment.stored_result_integrity.StoredResultIntegrityError`:
+    the caller rolls back and the candidate fails. Infrastructure faults are
+    never converted into a successor, so they cannot be masked as a state
+    change.
+    """
+    table = Assessment.__table__
+    row = connection.execute(
+        select(table).where(table.c.id == chain_head)
+    ).mappings().one_or_none()
+    if row is None:
+        # Defensive: chain rows are Assessment rows; an unreadable head can
+        # never authorize reuse.
+        return False
+    integrity = _REUSE_GATE_VALIDATOR.validate(
+        connection,
+        assessment=row,
+        vulnerability_id=vulnerability_id,
+        inventory_snapshot_id=inventory_snapshot_id,
+        check_snapshot_currency=False,
+    )
+    if not integrity.valid:
+        return False
+
+    stored = draft_result.draft.assessment
+    if str(row["input_fingerprint"]) != fingerprint:
+        return False
+    if str(row["status"]) != stored.status:
+        return False
+    if str(row["reason_code"]) != stored.reason_code:
+        return False
+    if str(row["summary"]) != stored.summary:
+        return False
+    # Volatile wall-clock fields live outside the decision trace; comparing
+    # the canonical projections of both traces keeps the comparison stable.
+    stored_trace = CanonicalJSON.dumps(CanonicalJSON.normalize(row["decision_trace"]))
+    fresh_trace = CanonicalJSON.dumps(
+        CanonicalJSON.normalize(stored.decision_trace)
+    )
+    return stored_trace == fresh_trace
+
+
 def _resolve_assessment_chain_head(
     connection, *, vulnerability_id: int, inventory_snapshot_id: int
 ) -> int | None:
-    rows = connection.execute(
-        select(Assessment.id, Assessment.supersedes_assessment_id).where(
-            Assessment.vulnerability_id == vulnerability_id,
-            Assessment.inventory_snapshot_id == inventory_snapshot_id,
+    """Resolve the scope's Assessment chain through the canonical resolver.
+
+    Returns the chain head, ``None`` for an empty scope, and raises for any
+    invalid chain: the runner never proceeds on a malformed, rootless,
+    branching, cyclic or disconnected graph (the caller rolls back).
+    """
+    resolution = resolve_chain(
+        load_chain_rows(
+            connection,
+            vulnerability_id=vulnerability_id,
+            inventory_snapshot_id=inventory_snapshot_id,
         )
-    ).all()
-    if not rows:
+    )
+    if resolution.status == CHAIN_STATUS_EMPTY:
         return None
-    predecessors = {row.id: row.supersedes_assessment_id for row in rows}
-    roots = [row.id for row in rows if row.supersedes_assessment_id is None]
-    if len(roots) != 1:
+    if resolution.status == CHAIN_STATUS_INVALID:
         raise UbuntuAssessmentError(
-            "Assessment chain root is missing or ambiguous for vulnerability {} "
-            "and snapshot {}.".format(vulnerability_id, inventory_snapshot_id)
-        )
-    head = roots[0]
-    seen = {head}
-    while True:
-        successors = [
-            candidate
-            for candidate, predecessor in predecessors.items()
-            if predecessor == head and candidate not in seen
-        ]
-        if not successors:
-            return head
-        if len(successors) > 1:
-            raise UbuntuAssessmentError(
-                "Assessment chain branches at assessment {}.".format(head)
+            "Assessment chain is invalid for vulnerability {} and snapshot {} "
+            "({}).".format(
+                vulnerability_id, inventory_snapshot_id, resolution.reason
             )
-        head = successors[0]
-        seen.add(head)
+        )
+    return resolution.head_assessment_id
 
 
 __all__ = [

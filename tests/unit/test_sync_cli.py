@@ -239,7 +239,7 @@ def test_sync_nvd_renders_post_sync_assessment_summary(monkeypatch, capsys):
     assert result == 0
     assert (
         "Post-sync Assessment: completed; snapshot=7; considered=3; "
-        "persisted=1; unchanged=1; skipped=1; failed=0" in output
+        "persisted=1; unchanged=1; skipped=1; prefilter_skipped=0; failed=0" in output
     )
 
 
@@ -1125,7 +1125,7 @@ def test_sync_ubuntu_oval_renders_post_sync_assessment_summary(monkeypatch, caps
     assert result == 0
     assert (
         "Post-sync Assessment: completed; snapshot=7; considered=3; "
-        "persisted=1; unchanged=1; skipped=1; failed=0" in output
+        "persisted=1; unchanged=1; skipped=1; prefilter_skipped=0; failed=0" in output
     )
 
 

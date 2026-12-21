@@ -138,10 +138,19 @@ def test_branching_chain_is_invalid_and_never_skippable():
     assert resolution.reason == REASON_CHAIN_BRANCH
 
 
-def test_chain_rows_are_coerced_to_integers():
-    resolution = resolve_chain_head([("5", None)])
-    assert resolution.status == CHAIN_STATUS_HEAD
-    assert resolution.head_assessment_id == 5
+def test_chain_rows_with_malformed_ids_are_strictly_rejected():
+    # The canonical resolver rejects malformed rows instead of coercing them:
+    # a shadow-invalid chain is never skip-eligible.
+    for rows in (
+        [("5", None)],
+        [(1, None), ("2", 1)],
+        [(1, "1")],
+        [(True, None)],
+    ):
+        resolution = resolve_chain_head(rows)
+        assert resolution.status == CHAIN_STATUS_INVALID
+        assert resolution.head_assessment_id is None
+        assert resolution.reason == "chain_malformed_id"
 
 
 # ---------------------------------------------------------------------------

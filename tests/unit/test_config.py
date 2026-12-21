@@ -138,3 +138,34 @@ def test_invalid_log_level_does_not_echo_value():
 def test_empty_database_path_is_rejected():
     with pytest.raises(ConfigurationError, match="must not be empty"):
         Settings.from_env({"SECURITY_AGENT_DATABASE_PATH": "  "})
+
+
+def test_prefilter_flag_defaults_to_disabled():
+    settings = Settings.from_env({})
+
+    assert settings.assessment_prefilter_enabled is False
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("true", True),
+        ("false", False),
+        ("TRUE", True),
+        ("False", False),
+        ("  true  ", True),
+        (" false ", False),
+    ],
+)
+def test_prefilter_flag_strict_boolean_parsing(value, expected):
+    settings = Settings.from_env(
+        {"SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED": value}
+    )
+
+    assert settings.assessment_prefilter_enabled is expected
+
+
+@pytest.mark.parametrize("value", ["1", "0", "yes", "no", "on", "off", "", "  ", "truthy"])
+def test_prefilter_flag_rejects_invalid_values(value):
+    with pytest.raises(ConfigurationError, match="ASSESSMENT_PREFILTER_ENABLED"):
+        Settings.from_env({"SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED": value})

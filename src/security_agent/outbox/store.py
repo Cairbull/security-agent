@@ -14,8 +14,14 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
+from security_agent.assessment.hashing import AssessmentHashError, CanonicalJSON
+from security_agent.events.notification_identity import (
+    NotificationIdentityError,
+    notification_content_digest_from_payload,
+)
 from security_agent.inventory.models import utc_timestamp
 from security_agent.outbox.exceptions import (
+    OutboxContentConflictError,
     OutboxInputValidationError,
     OutboxTransactionError,
     OutboxTransitionError,
@@ -90,6 +96,37 @@ def _integer(name: str, value: Any) -> int:
     return value
 
 
+def _identity_content_matches(
+    record: OutboxMessageRecord, *, event_type: str, payload_json: Any
+) -> bool:
+    """True only when the stored row provably carries the same identity content.
+
+    The comparison uses the notification-equivalence fields only (delivery
+    state, attempts, timestamps and external ID are irrelevant), so equivalent
+    re-appends match while any changed identity field is a conflict. A
+    notification payload whose identity cannot be established never proves
+    equivalence and is treated as a conflict (fail closed). For payloads
+    outside the notification identity schema, exact canonical payload equality
+    is the equivalence test; different content stays a conflict.
+    """
+    if record.event_type != event_type:
+        return False
+    try:
+        existing_digest = notification_content_digest_from_payload(
+            record.payload_json
+        )
+        new_digest = notification_content_digest_from_payload(payload_json)
+    except NotificationIdentityError:
+        try:
+            return (
+                CanonicalJSON.dumps(CanonicalJSON.normalize(record.payload_json))
+                == CanonicalJSON.dumps(CanonicalJSON.normalize(payload_json))
+            )
+        except (AssessmentHashError, TypeError, ValueError):
+            return False
+    return existing_digest == new_digest
+
+
 def _positive_integer(name: str, value: Any) -> int:
     if _integer(name, value) < 1:
         raise OutboxInputValidationError("{} must be positive.".format(name))
@@ -127,8 +164,18 @@ class OutboxStore:
     ) -> OutboxMessageRecord:
         """Insert a message once per ``(event_key, channel)`` and return the stored row.
 
-        A repeated append is a no-op: the previously stored message is returned
-        unchanged, including its delivery state.
+        When the key already exists, the stored row's event type and canonical
+        identity content are verified against the new append:
+
+        * equal content: the previously stored message is returned unchanged,
+          including its delivery state, attempts, retry schedule, timestamps
+          and external ID (idempotent repeat);
+        * different content: :class:`OutboxContentConflictError` is raised and
+          the caller must roll back. An existing event with different content
+          is never silently returned.
+
+        A payload whose identity content cannot be established never proves
+        equivalence and is treated as a conflict (fail closed).
         """
         _require_sqlite_transaction(connection)
         key = _text("event_key", event_key)
@@ -137,6 +184,20 @@ class OutboxStore:
         rank = _integer("priority", priority)
         timestamp = _timestamp("created_at", created_at or utc_timestamp())
         due_at = _timestamp("next_attempt_at", next_attempt_at or timestamp)
+
+        existing = connection.execute(
+            select(_TABLE).where(_TABLE.c.event_key == key, _TABLE.c.channel == target)
+        ).one_or_none()
+        if existing is not None:
+            record = _record(existing)
+            if not _identity_content_matches(
+                record, event_type=kind, payload_json=payload_json
+            ):
+                raise OutboxContentConflictError(
+                    "Outbox event key '{}' already exists with different "
+                    "content.".format(key)
+                )
+            return record
 
         connection.execute(
             sqlite_insert(_TABLE)

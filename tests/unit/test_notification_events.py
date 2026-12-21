@@ -13,6 +13,7 @@ from security_agent.events.notification import (
     build_event_key,
     generate_notification_event,
 )
+from security_agent.events.notification_identity import notification_content_digest
 
 
 FINGERPRINT = "a" * 64
@@ -54,8 +55,20 @@ def test_event_key_is_stable_for_identical_assessment_inputs():
     second = _event()
     assert first == second
     assert first.event_key == second.event_key
-    assert first.event_key == "assessment-notification:{}:10:20:affected:{}".format(
-        EVENT_KEY_VERSION, FINGERPRINT
+    expected_digest = notification_content_digest(
+        event_type=EVENT_TYPE,
+        vulnerability_id=10,
+        inventory_snapshot_id=20,
+        status=AssessmentStatus.AFFECTED.value,
+        reason_code="component_affected",
+        summary="At least one component is affected.",
+        input_fingerprint=FINGERPRINT,
+        cve_id=None,
+        source=None,
+        inventory_snapshot_at=None,
+    )
+    assert first.event_key == "assessment-notification:v2:10:20:{}".format(
+        expected_digest
     )
 
 

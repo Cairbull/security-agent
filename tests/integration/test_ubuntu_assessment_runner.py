@@ -503,10 +503,8 @@ def test_in_range_nginx_is_affected_despite_excluded_siblings(tmp_path):
         assert len(messages) == 1
         assert messages[0]["channel"] == "telegram"
         assert messages[0]["status"] == "pending"
-        assert ":affected:" in messages[0]["event_key"]
-        assert messages[0]["event_key"].endswith(
-            _assessments(engine)[0]["input_fingerprint"]
-        )
+        assert messages[0]["event_key"].startswith("assessment-notification:v2:")
+        assert len(messages[0]["event_key"]) <= 256
 
         trace = _assessments(engine)[0]["decision_trace"]
         assert trace["guard"]["applied"] is False
@@ -1107,7 +1105,7 @@ def test_ubuntu_affected_with_nvd_contextual_claim_stays_affected(tmp_path):
 
         messages = _outbox(engine)
         assert len(messages) == 1
-        assert ":affected:" in messages[0]["event_key"]
+        assert messages[0]["event_key"].startswith("assessment-notification:v2:")
 
         trace = _assessments(engine)[0]["decision_trace"]
         roles = _trace_claims_by_role(trace)

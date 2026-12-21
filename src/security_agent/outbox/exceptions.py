@@ -15,3 +15,11 @@ class OutboxInputValidationError(OutboxError, ValueError):
 
 class OutboxTransitionError(OutboxError):
     """A message exists but is not in a state that allows the requested change."""
+
+
+class OutboxContentConflictError(OutboxError):
+    """An existing event key already carries different content.
+
+    A repeated append must never silently return an existing event whose
+    identity content differs from the new one; the caller rolls back.
+    """

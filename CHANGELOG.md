@@ -46,6 +46,58 @@ and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
     production databases.
   - Downgrade of `0019` refuses while receipts exist.
 
+- **Conservative Assessment prefilter and receipt-renewal gate, Stage 3**:
+  two separate mechanisms with separate contracts, gated by the new
+  `SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED` flag (strict `true`/`false`
+  parsing; default off). No schema migration, no dependency change.
+  - Canonical strict chain resolver (`assessment/chain.py`): one resolver
+    for the full runner, the prefilter and the Stage 2 shadow; a valid graph
+    must be exactly one covering linear path; malformed ids, duplicates,
+    self-links, missing predecessors, missing/multiple roots, branches,
+    cycles and disconnected components are rejected with closed reason
+    codes; iterative traversal, permutation-independent.
+  - Shared stored-result/receipt integrity validator
+    (`assessment/stored_result_integrity.py`): one validator for prefilter
+    eligibility and the reuse gate; verdicts (invalid stored result/receipt)
+    are distinct from operational failures (`StoredResultIntegrityError`),
+    which roll back and fail the candidate instead of masking infrastructure
+    problems as state changes.
+  - Post-sync prefilter (`assessment/prefilter.py`, flag on): eligibility
+    from persisted state only (chain, receipt, integrity, semantics,
+    dependency state, sealed snapshot currency, distribution guard); a
+    successful skip is read-only (explicit rollback, no draft, no fingerprint
+    recomputation, no writes); every defect fails closed to ineligible; the
+    manual `assess` command never uses the prefilter. Flag off preserves
+    Stage 2 shadow validation and full Assessment for every candidate.
+  - Full-runner reuse/renewal gate (flag-independent, manual and post-sync):
+    reuse only on a valid current receipt, valid stored result, unchanged
+    dependency state, matching fingerprint and matching fresh decision
+    content; otherwise a successor Assessment plus a new receipt is persisted
+    in the same caller-owned transaction — a missing, stale or invalid
+    receipt persists a successor even with a matching fingerprint; historical
+    receipts are never modified.
+  - Outbox notification identity v2: new writes use
+    `assessment-notification:v2:<vulnerability_id>:<inventory_snapshot_id>:<content_digest>`
+    (digest over every notification-equivalence field); `OutboxStore.append`
+    verifies existing-key content (equal content is an idempotent repeat with
+    delivery state preserved; different content raises
+    `OutboxContentConflictError` and rolls back); v1 rows remain readable and
+    deliverable and are never rewritten; equivalent successor refreshes
+    suppress the Outbox append (no duplicate notifications, no recreation of
+    absent rows, no history repair); pending events are never cancelled.
+  - New `prefilter_skipped_assessments` counter on the post-sync summary;
+    reconciliation `considered = persisted + unchanged + skipped +
+    prefilter_skipped + failed`.
+  - Opt-in, temporary-database-only benchmark
+    `scripts/benchmark_prefilter.py` (same build for both arms, 2 warm-up +
+    7 measured runs, median whole-phase wall time, corpora 2,000/23,000 and
+    14,956/172,960, persistence-equivalence, zero-write and stale-semantics
+    proof gates, per-scenario performance gates). Not collected by pytest;
+    never touches production databases.
+  - Semantics transition: the new modules change the semantics identity
+    digest, so the first run after deployment refreshes every stale receipt
+    with a successor Assessment (expected one-time behavior).
+
 ## [1.1.0] — release preparation, not yet released
 
 Prepared 2026-12-16. This entry describes backup work that is not part of the

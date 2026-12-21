@@ -3,19 +3,22 @@
 Shadow validation predicts whether the latest Assessment (the chain head) of
 one Vulnerability and Inventory snapshot would qualify for skipping because
 its recorded dependency state is unchanged. The prediction is diagnostic
-only: Stage 2 never skips, prefilters or shortens an Assessment. Every
-candidate still executes the complete existing Assessment path.
+only: the shadow validator itself never skips, prefilters or shortens an
+Assessment. It is the Stage 2 post-sync mechanism; with the Stage 3
+assessment prefilter flag enabled the prefilter replaces it for every
+candidate, and the shadow is not run.
 
 The validator is read-only, runs on the caller-provided connection inside the
 caller-owned transaction, and never raises: every unexpected error fails
 closed to ``WOULD_ASSESS_VALIDATION_ERROR``. Missing, malformed, inconsistent,
 incomplete or uncertain state never produces ``WOULD_SKIP_UNCHANGED``.
 
-Chain traversal is intentionally duplicated from
-``application._resolve_assessment_chain_head`` instead of refactoring it, to
-keep the existing Assessment execution path byte-identical in Stage 2. This
-duplication is temporary technical debt: it must be reconsidered before
-Stage 3 introduces actual skipping. Differential tests pin the equivalence.
+Chain traversal delegates to the canonical strict resolver in
+``security_agent.assessment.chain`` (shared with the full runner and the
+prefilter); the shadow adapter maps its outcomes into the Stage 2 decision
+vocabulary. A valid graph must form exactly one covering linear path; every
+other shape — empty, malformed, cyclic, branching, rootless or disconnected —
+is never skip-eligible.
 
 Receipt-side checks (schema version, scope, manifest structure, scheme,
 digest self-consistency, owners, semantics-digest shape) run before the state
@@ -31,6 +34,15 @@ import time
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
+from security_agent.assessment.chain import (
+    CHAIN_REASON_MISSING_ROOT,
+    CHAIN_REASON_MULTIPLE_ROOTS,
+    CHAIN_STATUS_EMPTY as _CANONICAL_STATUS_EMPTY,
+    CHAIN_STATUS_INVALID as _CANONICAL_STATUS_INVALID,
+    CHAIN_STATUS_VALID as _CANONICAL_STATUS_VALID,
+    load_chain_rows,
+    resolve_chain as _resolve_chain,
+)
 from security_agent.assessment.hashing import CanonicalJSON
 from security_agent.assessment.semantics_identity import get_semantics_identity
 from security_agent.assessment.state_receipts import (
@@ -92,6 +104,14 @@ CHAIN_STATUS_INVALID = "invalid"
 REASON_CHAIN_ROOT_MISSING_OR_AMBIGUOUS = "chain_root_missing_or_ambiguous"
 REASON_CHAIN_BRANCH = "chain_branch"
 
+# The canonical resolver splits root problems into distinct reasons; the
+# shadow vocabulary keeps one legacy code for both. Any other canonical
+# reason (cycles, branches, malformed rows) passes through unchanged.
+_SHADOW_CHAIN_REASON_MAP = {
+    CHAIN_REASON_MISSING_ROOT: REASON_CHAIN_ROOT_MISSING_OR_AMBIGUOUS,
+    CHAIN_REASON_MULTIPLE_ROOTS: REASON_CHAIN_ROOT_MISSING_OR_AMBIGUOUS,
+}
+
 # Full-Assessment result classes used by the comparison.
 ASSESSMENT_RESULT_PERSISTED = "persisted"
 ASSESSMENT_RESULT_UNCHANGED = "unchanged"
@@ -151,72 +171,43 @@ class ChainResolution:
 
 
 def resolve_chain_head(rows: Iterable[tuple[int, int | None]]) -> ChainResolution:
-    """Pure chain traversal over ``(id, supersedes_assessment_id)`` pairs.
+    """Resolve one chain through the canonical resolver into shadow vocabulary.
 
-    Mirrors ``application._resolve_assessment_chain_head`` exactly: no rows
-    means ``empty``; anything other than exactly one root means ``invalid``;
-    a branch means ``invalid``. Never raises and never reports a chain as
-    skippable when it is invalid or ambiguous.
+    Maps the canonical statuses (empty/valid/invalid) onto the shadow
+    statuses (empty/head/invalid) and legacy reasons; an invalid or ambiguous
+    chain never carries a head and is never skip-eligible.
     """
-    predecessors: dict[int, int | None] = {}
-    for assessment_id, supersedes_assessment_id in rows:
-        predecessors[int(assessment_id)] = (
-            None if supersedes_assessment_id is None else int(supersedes_assessment_id)
+    resolution = _resolve_chain(rows)
+    if resolution.status == _CANONICAL_STATUS_EMPTY:
+        status = CHAIN_STATUS_EMPTY
+    elif resolution.status == _CANONICAL_STATUS_VALID:
+        status = CHAIN_STATUS_HEAD
+    elif resolution.status == _CANONICAL_STATUS_INVALID:
+        status = CHAIN_STATUS_INVALID
+    else:
+        raise ValueError(
+            "Unknown canonical chain status: {!r}.".format(resolution.status)
         )
-    if not predecessors:
-        return ChainResolution(
-            status=CHAIN_STATUS_EMPTY, head_assessment_id=None, reason=None
-        )
-    roots = [
-        assessment_id
-        for assessment_id, supersedes in predecessors.items()
-        if supersedes is None
-    ]
-    if len(roots) != 1:
-        return ChainResolution(
-            status=CHAIN_STATUS_INVALID,
-            head_assessment_id=None,
-            reason=REASON_CHAIN_ROOT_MISSING_OR_AMBIGUOUS,
-        )
-    head = roots[0]
-    seen = {head}
-    while True:
-        successors = [
-            candidate
-            for candidate, predecessor in predecessors.items()
-            if predecessor == head and candidate not in seen
-        ]
-        if not successors:
-            return ChainResolution(
-                status=CHAIN_STATUS_HEAD, head_assessment_id=head, reason=None
-            )
-        if len(successors) > 1:
-            return ChainResolution(
-                status=CHAIN_STATUS_INVALID,
-                head_assessment_id=None,
-                reason=REASON_CHAIN_BRANCH,
-            )
-        head = successors[0]
-        seen.add(head)
+    reason = resolution.reason
+    if reason is not None:
+        reason = _SHADOW_CHAIN_REASON_MAP.get(reason, reason)
+    return ChainResolution(
+        status=status,
+        head_assessment_id=resolution.head_assessment_id,
+        reason=reason,
+    )
 
 
 def _resolve_chain_head_from_database(
     connection: Connection, *, vulnerability_id: int, inventory_snapshot_id: int
 ) -> ChainResolution:
     """Read one scope's Assessment chain and resolve it without raising."""
-    table = Assessment.__table__
-    rows = connection.execute(
-        select(table.c.id, table.c.supersedes_assessment_id).where(
-            table.c.vulnerability_id == vulnerability_id,
-            table.c.inventory_snapshot_id == inventory_snapshot_id,
-        )
-    ).all()
-    return resolve_chain_head(
-        (
-            (int(row[0]), None if row[1] is None else int(row[1]))
-            for row in rows
-        )
+    rows = load_chain_rows(
+        connection,
+        vulnerability_id=vulnerability_id,
+        inventory_snapshot_id=inventory_snapshot_id,
     )
+    return resolve_chain_head(rows)
 
 
 @dataclass(frozen=True)

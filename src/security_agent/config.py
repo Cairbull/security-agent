@@ -30,6 +30,7 @@ class Settings:
     nvd_api_key: str | None = None
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
+    assessment_prefilter_enabled: bool = False
 
     @classmethod
     def from_env(
@@ -67,6 +68,11 @@ class Settings:
             nvd_api_key=nvd_api_key,
             telegram_bot_token=_optional_env(values, "TELEGRAM_BOT_TOKEN"),
             telegram_chat_id=_optional_env(values, "TELEGRAM_CHAT_ID"),
+            assessment_prefilter_enabled=_env_bool(
+                values,
+                "SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED",
+                False,
+            ),
         )
 
 
@@ -197,6 +203,25 @@ def _optional_env(values: Mapping[str, str], name: str) -> str | None:
         raise ConfigurationError("{} must be text.".format(name))
     normalized = raw_value.strip()
     return normalized or None
+
+
+def _env_bool(values: Mapping[str, str], name: str, default: bool) -> bool:
+    """Strict boolean parsing: only ``true``/``false`` (case-insensitive)."""
+    raw_value = values.get(name)
+    if raw_value is None:
+        return default
+    if not isinstance(raw_value, str):
+        raise ConfigurationError(
+            "{} must be text containing 'true' or 'false'.".format(name)
+        )
+    normalized = raw_value.strip().lower()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    raise ConfigurationError(
+        "{} must be 'true' or 'false'.".format(name)
+    )
 
 
 def _env_int(values: Mapping[str, str], name: str, default: int) -> int:

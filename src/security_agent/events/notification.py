@@ -3,6 +3,13 @@
 An event exists only for Assessments that need the owner's attention. The
 generator does not evaluate applicability, read the database or record delivery
 state; it accepts the Assessment contract and its already persisted fingerprint.
+
+New writes use the v2 event identity (see :mod:`security_agent.events.notification_identity`):
+the key embeds a content digest over every notification-equivalence field, so
+changed reason/summary/context produce a distinct key while an equivalent
+refresh collides with the previous event and is suppressed upstream. The v1
+key builder remains available for reading pre-upgrade rows; existing v1 rows
+are never rewritten.
 """
 
 from dataclasses import dataclass
@@ -10,7 +17,14 @@ from datetime import datetime, timezone
 
 from security_agent.assessment.dto import AssessmentData
 from security_agent.assessment.status import AssessmentStatus
-from security_agent.events.exceptions import NotificationEventInputError
+from security_agent.events.exceptions import (
+    NotificationEventInputError,
+    NotificationIdentityError,
+)
+from security_agent.events.notification_identity import (
+    build_event_key_v2,
+    notification_content_digest,
+)
 
 
 EVENT_TYPE = "INFRASTRUCTURE_AFFECTED"
@@ -72,7 +86,12 @@ def build_event_key(
     status: AssessmentStatus,
     input_fingerprint: str,
 ) -> str:
-    """Build the stable, versioned key for one Assessment notification."""
+    """Build the legacy v1 key; kept for reading pre-upgrade rows only.
+
+    New writes use :func:`security_agent.events.notification_identity.build_event_key_v2`,
+    whose key embeds a content digest over every notification-equivalence
+    field instead of only status and fingerprint.
+    """
     _require_id(vulnerability_id, "vulnerability_id")
     _require_id(inventory_snapshot_id, "inventory_snapshot_id")
     if not isinstance(status, AssessmentStatus):
@@ -85,6 +104,39 @@ def build_event_key(
         inventory_snapshot_id,
         status.value,
         input_fingerprint,
+    )
+
+
+def _build_v2_event_key(
+    *,
+    event_type: str,
+    vulnerability_id: int,
+    inventory_snapshot_id: int,
+    status: AssessmentStatus,
+    reason_code: str,
+    summary: str,
+    input_fingerprint: str,
+    cve_id: str | None,
+    source: str | None,
+    inventory_snapshot_at: str | None,
+) -> str:
+    """Digest the notification-equivalence fields and build the v2 key."""
+    content_digest = notification_content_digest(
+        event_type=event_type,
+        vulnerability_id=vulnerability_id,
+        inventory_snapshot_id=inventory_snapshot_id,
+        status=status.value,
+        reason_code=reason_code,
+        summary=summary,
+        input_fingerprint=input_fingerprint,
+        cve_id=cve_id,
+        source=source,
+        inventory_snapshot_at=inventory_snapshot_at,
+    )
+    return build_event_key_v2(
+        vulnerability_id=vulnerability_id,
+        inventory_snapshot_id=inventory_snapshot_id,
+        content_digest=content_digest,
     )
 
 
@@ -113,13 +165,26 @@ def generate_notification_event(
     if status not in NOTIFIABLE_STATUSES:
         return None
 
-    return NotificationEvent(
-        event_key=build_event_key(
+    try:
+        event_key = _build_v2_event_key(
+            event_type=EVENT_TYPE,
             vulnerability_id=assessment.vulnerability_id,
             inventory_snapshot_id=assessment.inventory_snapshot_id,
             status=status,
+            reason_code=assessment.reason_code,
+            summary=assessment.summary,
             input_fingerprint=input_fingerprint,
-        ),
+            cve_id=cve_id,
+            source=source,
+            inventory_snapshot_at=inventory_snapshot_at,
+        )
+    except NotificationIdentityError as error:
+        # The event-generation API keeps its documented input-error contract;
+        # identity digests validate the very same event inputs.
+        raise NotificationEventInputError(str(error)) from error
+
+    return NotificationEvent(
+        event_key=event_key,
         event_type=EVENT_TYPE,
         vulnerability_id=assessment.vulnerability_id,
         inventory_snapshot_id=assessment.inventory_snapshot_id,

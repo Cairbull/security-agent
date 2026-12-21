@@ -1072,12 +1072,14 @@ def _render_post_sync_assessment(
         return
     print(
         "Post-sync Assessment: completed; snapshot={}; considered={}; "
-        "persisted={}; unchanged={}; skipped={}; failed={}".format(
+        "persisted={}; unchanged={}; skipped={}; prefilter_skipped={}; "
+        "failed={}".format(
             summary.inventory_snapshot_id,
             summary.considered_vulnerabilities,
             summary.persisted_assessments,
             summary.unchanged_assessments,
             summary.skipped_assessments,
+            summary.prefilter_skipped_assessments,
             summary.failed_assessments,
         )
     )
