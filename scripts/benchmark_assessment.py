@@ -458,6 +458,7 @@ def _worker_main(args: argparse.Namespace) -> int:
             source_code=UBUNTU_SOURCE_CODE,
             session=session,
             terminal_vulnerability_ids=vulnerability_ids,
+            prefilter_enabled=False,
         )
         if profiler is not None:
             profiler.disable()

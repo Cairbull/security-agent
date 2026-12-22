@@ -1,12 +1,13 @@
 """Integration tests for the Stage 3 conservative prefilter in the post-sync phase.
 
 The prefilter flag (``SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED``) gates the
-mechanism: disabled (the default) preserves Stage 2 shadow validation and the
-full Assessment for every candidate; enabled replaces the shadow with the
+mechanism: enabled (the production default) replaces the shadow with the
 conservative prefilter, which may skip the full Assessment from persisted
-state alone. These tests run the real phase against temporary databases with
-the small synthetic Ubuntu dataset and prove the two contracts never mix for
-one candidate.
+state alone; explicitly disabled preserves Stage 2 shadow validation and the
+full Assessment for every candidate. Shadow-mode tests pass the flag
+explicitly so they do not depend on the production default. These tests run
+the real phase against temporary databases with the small synthetic Ubuntu
+dataset and prove the two contracts never mix for one candidate.
 """
 
 import re
@@ -202,7 +203,7 @@ class _BrokenRollbackConnection:
 
 
 # ---------------------------------------------------------------------------
-# Flag disabled (default): Stage 2 behavior fully preserved.
+# Flag explicitly disabled: Stage 2 behavior fully preserved.
 # ---------------------------------------------------------------------------
 
 

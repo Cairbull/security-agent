@@ -78,6 +78,7 @@ def _run(engine, vulnerability_ids, shadow_validator=None):
         session=_session(),
         terminal_vulnerability_ids=tuple(vulnerability_ids),
         shadow_validator=shadow_validator,
+        prefilter_enabled=False,
     )
 
 

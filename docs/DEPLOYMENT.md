@@ -4,11 +4,12 @@ Canonical deployment and recovery runbook for the owner's single VPS. Architectu
 
 ## 1. Scope and status
 
-This document describes the approved deployment architecture and the locally verified deployment-readiness procedures. It is a runbook, not evidence that anything was deployed to production.
+This document describes the approved deployment architecture and retains historical local validation records for deployment-readiness procedures. It is a runbook, not evidence that anything was deployed to production.
 
-- Verified locally on 2026-12-15 on macOS with Docker 29.10.1 and Docker Compose v5.8.1 (see [Local validation record](#19-local-validation-record)).
+- Historical local validation records from 2026-12-15/16 on macOS with Docker 29.10.1 and Docker Compose v5.8.1 are retained in [Local validation record](#19-local-validation-record). They cover earlier repository states and are not validation of current target release `1.1.3` or schema `0019_assessment_state_receipts`.
+- Release `1.1.3` is prepared in this repository (application version and production Compose pin) but has not been built or deployed. The owner reports production currently runs `1.1.2`; that report is not independently verified, and the production database revision is unverified — do not assume `0019_assessment_state_receipts` has been applied.
 - No production VPS was accessed; no SSH, firewall, systemd, Docker installation, migration, backup, restore, secret change or real Telegram/NVD request was performed against production.
-- The production image tag convention is decided: `security-agent:<version>` (currently `1.1.2`), never `latest`; the production host paths are fixed in Section 6. Local backup retention of the newest 7 backups is implemented by `backup run`; notification delivery timer units exist in the repository (Section 12) but are not installed on any VPS. Host ownership provisioning method, sync/assessment/backup timers and their schedules, backup scheduling/cadence, offsite storage, RPO/RTO, host inventory discovery mechanism and BeAdmin capability remain open in [PROJECT_STATUS.md](PROJECT_STATUS.md).
+- The production image tag convention is decided: `security-agent:<version>` (target release `1.1.3`; owner-reported production `1.1.2` retained for rollback), never `latest`; the production host paths are fixed in Section 6. Local backup retention of the newest 7 backups is implemented by `backup run`; notification delivery timer units exist in the repository (Section 12) but are not installed on any VPS. Host ownership provisioning method, sync/assessment/backup timers and their schedules, backup scheduling/cadence, offsite storage, RPO/RTO, host inventory discovery mechanism and BeAdmin capability remain open in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## 2. Approved deployment architecture
 
@@ -21,7 +22,7 @@ Runtime shape defined by `Dockerfile`, `compose.yaml` and `docker/entrypoint.sh`
 | Base image | `python:3.13-slim` |
 | Application UID/GID | `10001:10001` (`security-agent`) |
 | Container filesystem | Read-only root filesystem, `/tmp` tmpfs 64 MB |
-| Resource limits | 768 MB memory, 1.5 CPUs, 256 PIDs |
+| Resource limits | 768 MB memory, 1.0 CPU, 256 PIDs |
 | Restart policy | `restart: "no"`; containers are one-shot |
 | Network exposure | No published ports, no privileged mode, no host namespaces, no Docker socket mount |
 | Database mount | `./runtime-data:/var/lib/security-agent` (read-write) |
@@ -30,7 +31,7 @@ Runtime shape defined by `Dockerfile`, `compose.yaml` and `docker/entrypoint.sh`
 | SQLite journal mode | `DELETE` only; never enable WAL |
 | Migrations | Explicit operator command only; never automatic on container start |
 
-`compose.yaml` declares `image: security-agent:local` for local development and tests; releases do not change it. `compose.production.yaml` is the standalone production Compose file: it pins `image: security-agent:1.1.2`, uses the absolute host paths in Section 6 and is run from `/opt/security-agent`. The production image tag is `security-agent:<version>`, where `<version>` is `security_agent.__version__` — the single source of truth in `src/security_agent/__init__.py`; `latest` must never be used. Release sequence: bump `__version__`, rebuild and tag `security-agent:<version>`, update the pin in `compose.production.yaml`, and record the release in [CHANGELOG.md](../CHANGELOG.md).
+`compose.yaml` declares `image: security-agent:local` for local development and tests; releases do not change it. `compose.production.yaml` is the standalone production Compose file: it pins target release `image: security-agent:1.1.3`, uses the absolute host paths in Section 6 and is run from `/opt/security-agent`. The production image tag is `security-agent:<version>`, where `<version>` is `security_agent.__version__` — the single source of truth in `src/security_agent/__init__.py`; `latest` must never be used. Release sequence: bump `__version__`, rebuild and tag `security-agent:<version>`, update the pin in `compose.production.yaml`, and record the release in [CHANGELOG.md](../CHANGELOG.md). The `1.1.3` target image is distinct from the owner-reported production `1.1.2` image retained for rollback; `1.1.3` has not been built or deployed.
 
 Run application commands as one-shot Compose invocations, for example:
 
@@ -56,7 +57,7 @@ Never connect to or change the real VPS without owner permission.
 
 ## 4. Image build
 
-Build on the development machine (or another controlled Docker host) from the repository root. The image architecture must match the VPS CPU architecture. A local Mac build produced `linux/arm64`; do not assume that matches the VPS, and do not load or run an architecture-mismatched image. Determine the VPS architecture from the host before building and pass the matching platform explicitly when needed (for example `linux/amd64` or `linux/arm64`).
+Build on the development machine (or another controlled Docker host) from the repository root. The image architecture must match the VPS CPU architecture. A historical local Mac build produced `linux/arm64`; do not assume that matches the VPS, and do not load or run an architecture-mismatched image. Determine the VPS architecture from the host before building and pass the matching platform explicitly when needed (for example `linux/amd64` or `linux/arm64`).
 
 ```sh
 # Replace <target-platform> with the platform matching the VPS.
@@ -64,7 +65,7 @@ Build on the development machine (or another controlled Docker host) from the re
 docker build --platform <target-platform> -t <versioned-image-ref> .
 ```
 
-Tag the image with the application version from `src/security_agent/__init__.py` (`security-agent:1.1.2` for this release). The package version installed into the image is read from the same value, so `--version` inside the image must match the tag. The 2026-12-15 local validation used a `-test` suffix (`security-agent:0.1.0-test`) so the local `security-agent:local` tag stayed untouched; that record is historical and unchanged.
+Tag the image with the application version from `src/security_agent/__init__.py` (`security-agent:1.1.3` for this target release). The package version installed into the image is read from the same value, so `--version` inside the image must match the tag. The historical 2026-12-15 local validation used a `-test` suffix (`security-agent:0.1.0-test`) so the local `security-agent:local` tag stayed untouched; that record is retained in Section 19 and is not validation of release `1.1.3`.
 
 The build context is filtered by `.dockerignore`: `.git/`, `.venv/`, caches, build artifacts, `.env`/real env files, credentials/private keys, SQLite databases and sidecars, local runtime data, backups and temporary files are excluded. `runtime-data/`, `runtime-test/` and `runtime-secrets/` are explicitly excluded. Source files needed by the build (and tests needed by any future test stage) remain in the build context; the runtime Dockerfile only installs the application package and packaged migrations.
 
@@ -75,7 +76,7 @@ docker image inspect <versioned-image-ref> \
   --format 'ID={{.Id}} Os={{.Os}} Arch={{.Architecture}} User={{.Config.User}} Entrypoint={{json .Config.Entrypoint}}'
 ```
 
-Expected: `User=10001:10001`, entrypoint `/usr/local/bin/entrypoint.sh`, and a platform matching the VPS. Keep the previous known-good image on the VPS and in any local archive/cache needed for rollback; never rely on `latest` and do not delete the previous image during an upgrade.
+Expected: `User=10001:10001`, entrypoint `/usr/local/bin/entrypoint.sh`, and a platform matching the VPS. For the planned `1.1.3` deployment, `security-agent:1.1.3` is the target image and the owner-reported production `1.1.2` image is the retained rollback image. Keep the previous known-good image on the VPS and in any local archive/cache needed for rollback; never rely on `latest` and do not delete the previous image during an upgrade. See Section 16 for the Outbox v1/v2 duplicate-notification rollback risk before using `1.1.2` after `1.1.3` has run.
 
 ## 5. Image distribution: save, load and verify
 
@@ -105,11 +106,11 @@ printf '# disposable smoke-test file; no secrets\n' > "$smoke_secret_dir/securit
 chmod 0755 "$smoke_secret_dir"
 chmod 0644 "$smoke_secret_dir/security-agent.env"
 docker run --rm --read-only --tmpfs /tmp:size=64m \
-  --memory 768m --cpus 1.5 --pids-limit 256 \
+  --memory 768m --cpus 1.0 --pids-limit 256 \
   -v "$smoke_secret_dir/security-agent.env:/run/secrets/security-agent.env:ro" \
   <versioned-image-ref> --version
 docker run --rm --read-only --tmpfs /tmp:size=64m \
-  --memory 768m --cpus 1.5 --pids-limit 256 \
+  --memory 768m --cpus 1.0 --pids-limit 256 \
   -v "$smoke_secret_dir/security-agent.env:/run/secrets/security-agent.env:ro" \
   <versioned-image-ref> --help
 rm -r "$smoke_secret_dir"
@@ -185,7 +186,7 @@ docker compose run --rm -T security-agent \
 
 The CLI requires `--database` and `--yes` for non-interactive use and prints a generic failure without exposing secrets. A failed migration exits `2`; do not blindly retry. Inspect the error, preserve the failed database file, and restore the pre-migration backup and previous image if rollback is required (Section 16). Migrations are covered on disposable temporary databases; never run the production migration or a real local database migration without explicit approval.
 
-Verify the database after migration using the verification procedure in Section 14 against the live path read-only, confirming `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, expected tables, a single alembic version row and `journal_mode=delete`. Migration `0016_inventory_codename` was the head revision in the local validation image; the expected revision must match the image being deployed.
+Verify the database after migration using the verification procedure in Section 14 against the live path read-only, confirming `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, expected tables, a single alembic version row and `journal_mode=delete`. The current repository migration head is `0019_assessment_state_receipts` (the schema expected by release `1.1.3`); the expected revision must match the image being deployed. Do not assume the production database is already at `0019`; its revision has not been independently verified. The earlier local validation image used `0016_inventory_codename`; that is a historical record, not the current head.
 
 ## 10. One-shot execution with Compose
 
@@ -323,7 +324,7 @@ docker compose run --rm -T security-agent backup verify \
   /var/lib/security-agent/backups/security-agent-<backup-id>.sqlite3
 ```
 
-It prints verification status (`Expected tables: present (22)`), the actual Alembic revision value, `journal_mode` and confirmation that integrity and foreign-key checks passed. It does not compare the Alembic revision value against a hardcoded expected revision. Exit codes: `0` verified, `1` verification failure. The command never modifies the backup. Inspect the printed Alembic revision and confirm it matches the image/schema being deployed (local validation observed `0016_inventory_codename`). Also confirm file permissions (`0600`) and that the original live database file was not modified by backup/verification.
+It prints verification status (`Expected tables: present (24)`), the actual Alembic revision value, `journal_mode` and confirmation that integrity and foreign-key checks passed. It does not compare the Alembic revision value against a hardcoded expected revision. Exit codes: `0` verified, `1` verification failure. The command never modifies the backup. Inspect the printed Alembic revision and confirm it matches the image/schema being deployed; the current repository head for release `1.1.3` is `0019_assessment_state_receipts`. The earlier local validation observed `0016_inventory_codename`; that observation is historical and is not validation of the current release. Also confirm file permissions (`0600`) and that the original live database file was not modified by backup/verification.
 
 The equivalent manual fallback is:
 
@@ -341,6 +342,8 @@ EXPECTED_TABLES = {
     "assessment",
     "assessment_evidence",
     "assessment_input",
+    "assessment_state_receipt",
+    "assessment_state_version",
     "inventory_asset",
     "inventory_component",
     "inventory_snapshot",
@@ -483,13 +486,20 @@ The previous image may not understand the migrated schema. Restore the verified 
 
 Migration failures during deployment should be handled the same way: do not blindly retry; restore the pre-deployment backup + previous image and investigate.
 
+### `1.1.3` upgrade and rollback compatibility notes
+
+- **Expected receipt refresh.** The `1.1.3` semantics identity digest includes the application version and changed assessment sources, so receipts written by earlier builds are stale under `1.1.3`. The first successful `1.1.3` run is expected to perform a conservative one-time successor refresh of stale receipts. Historical receipts are never modified or deleted; successor Assessments are expected behavior, not duplicates caused by a failed migration.
+- **Outbox v1/v2 rollback duplicate-notification risk.** `1.1.3` writes v2 Outbox event keys (`assessment-notification:v2:...`) and suppresses equivalent successor refreshes. The owner-reported `1.1.2` image writes legacy v1 keys (`assessment-notification:v1:...`) and lacks equivalent-refresh suppression; existing v2 rows/history do not suppress the old code's v1 writes. Rolling back to `1.1.2` after any `1.1.3` run can therefore create duplicate notifications when the old code re-emits events. Inspect the Outbox before resuming delivery after rollback and do not blindly delete rows.
+- **Prefilter rollback and performance.** `SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED=false` explicitly disables the default-on conservative post-sync prefilter and restores Stage 2 shadow validation plus the full Assessment path for every candidate; unsetting the variable does not disable it. No wall-clock performance improvement has been measured for the default-on prefilter, and no speedup is claimed.
+- **Image distinction.** `security-agent:1.1.3` is the target image; the owner-reported production `security-agent:1.1.2` image is the retained rollback image. Local `compose.yaml` remains `security-agent:local` and must not be changed to the production tag.
+
 ## 17. Pre-deployment and post-deployment checks
 
 Pre-deployment (on the VPS/terminal, with owner permission):
 
 - Confirm Docker Engine and Compose availability and the VPS/image architecture match; never invent the install source.
 - Confirm the target directory ownership/permissions and that the secret path is a regular readable `0600` file, not a directory; confirm the live DB exists or is intentionally absent on first install.
-- Validate rendered Compose (`docker compose config`) for read-only filesystem, tmpfs 64 MB, 768 MB / 1.5 CPU / 256 PIDs, `restart: "no"`, no ports/privileged/host network/Docker socket, and expected mounts.
+- Validate rendered Compose (`docker compose config`) for read-only filesystem, tmpfs 64 MB, 768 MB / 1.0 CPU / 256 PIDs, `restart: "no"`, no ports/privileged/host network/Docker socket, and expected mounts.
 - Load and verify the versioned image; confirm keep-previous-image rollback availability.
 - Take and verify a backup before migrations/upgrades; confirm the explicit migration command and expected revision.
 
@@ -517,6 +527,10 @@ Non-goals of this readiness task: production VPS deployment, SSH/remote changes,
 
 ## 19. Local validation record
 
+### Historical local validation (2026-12-15 and 2026-12-16)
+
+The following records are retained as historical evidence for earlier repository states. They cover application versions `0.1.0` and `1.0.0`, schema revision `0016_inventory_codename`, a 21-table backup verifier, and the test conditions described at the time. They are not current validation of release `1.1.3`, migration head `0019_assessment_state_receipts`, or the 24-table backup verifier.
+
 Validated on 2026-12-15 (and 2026-12-16 for the backup CLI) on macOS (Docker 29.10.1, Docker Compose v5.8.1, local image test tag `security-agent:0.1.0-test`; `security-agent:local` preserved unchanged):
 
 - Ignore rules: `.dockerignore` now excludes `runtime-data/`, `runtime-test/`, `runtime-secrets/` and SQLite sidecars (`*.db-*`, `*.sqlite-*`, `*.sqlite3-*`); `.gitignore` ignores the same sidecar patterns while keeping `.env.example` tracked and `.env`/`.env.*`/runtime dirs ignored. Verified with `git check-ignore` and build-context checks.
@@ -530,13 +544,27 @@ Validated on 2026-12-15 (and 2026-12-16 for the backup CLI) on macOS (Docker 29.
 - Full test suite: `.venv/bin/pytest -q` — `2569 passed in 52.50s` (verified 2026-12-16, including the 33 new backup tests); entrypoint hardening changed no application source code (`src/` unchanged); it changed `docker/entrypoint.sh`, added `tests/unit/test_entrypoint.py` and updated deployment/status/roadmap/security-model docs.
 - Backup CLI (2026-12-16, local only): `security_agent.backup` service plus `backup run` / `backup verify` CLI implemented and covered by 33 offline tests over temporary migrated databases (`0016_inventory_codename`): creation with unchanged source content and SHA-256, `0700`/`0600` permissions, UTC filenames, overwrite refusal, corrupted/truncated/incomplete-backup rejection, Alembic-row and WAL checks, retention/decoy handling, source protection, prune failure preserving the new backup, failed backups leaving existing backups untouched, default directory resolution, exit codes `0`/`1`/`2`, and a drift-guard test comparing the expected-table constant with the migrated schema. No VPS, production DB, network or provider access; no image rebuild and no version bump (still `1.0.0`, compose pin unchanged).
 
-Not verified locally: production VPS deployment, real VPS architecture match, BeAdmin Compose/TAR behavior, systemd timers, scheduled backups and offsite copies, real Telegram/NVD requests, production restore, or live local database backup/restore. These require owner access/approval.
+### Current release state (repository inspection only)
+
+Repository inspection on 2026-12-22 (this release-preparation documentation update; no Docker build, migration, backup, restore, or deployment execution) confirms the current repository artifacts:
+
+- Application version and production image pin: `1.1.3` in `src/security_agent/__init__.py` and `compose.production.yaml`; local `compose.yaml` remains `security-agent:local`.
+- Owner-reported production version: `1.1.2`, not independently verified. `1.1.3` is the prepared target release, not built or deployed. The previous `1.1.2` image is distinct and retained for rollback.
+- Production database revision: not verified; do not assume migration `0019_assessment_state_receipts` has been applied to production.
+- Migration head in this repository: `0019_assessment_state_receipts`.
+- Backup verifier expected tables: 24 tables at schema revision `0019_assessment_state_receipts`, matching `EXPECTED_TABLES` in `src/security_agent/backup/service.py`.
+- Production Compose limits: 768 MB memory, 1.0 CPU, 256 PIDs, and `/tmp` tmpfs 64 MB.
+
+This is repository inspection only, not runtime or production verification. The historical results above must not be presented as validation of this release. The expected `1.1.3` one-time stale-receipt refresh and the Outbox v1/v2 rollback duplicate-notification risk are documented in Section 16.
+
+Not verified for the current release: production VPS deployment, real VPS architecture match, BeAdmin Compose/TAR behavior, systemd timers, scheduled backups and offsite copies, real Telegram/NVD requests, production restore, image build of `1.1.3`, production database revision or migration to `0019_assessment_state_receipts`, backup/restore with the 24-table verifier, or live local database backup/restore. These require owner access/approval and separate validation.
 
 ## 20. Remaining risks and operational checklist
 
 - Secret-file validation remains application-value-agnostic: the entrypoint checks file existence/type/readability and restricted syntax, but does not inspect or validate setting values and does not require optional NVD/Telegram values. Verify each deployment's secret file with `check-config` and the invoked command's CLI validation; an owner-only secret file using shell syntax (such as `export`, quotes or expansion) is intentionally rejected.
-- Local image is `linux/arm64`; build for the VPS platform and verify before loading.
-- Compose uses the local `security-agent:local` tag; production pins `security-agent:1.1.2` in `compose.production.yaml`. Keep the previous image for rollback and never deploy `latest`.
+- The historical local validation image was `linux/arm64`; build for the VPS platform and verify before loading.
+- Local development Compose (`compose.yaml`) uses the `security-agent:local` tag; production (`compose.production.yaml`) pins target release `security-agent:1.1.3`, distinct from the owner-reported production `1.1.2` rollback image. Keep the previous image for rollback and never deploy `latest`; review the Outbox v1/v2 duplicate-notification risk in Section 16 before rolling back after `1.1.3` has written v2 events.
+- No wall-clock performance improvement has been measured for the default-on `1.1.3` prefilter, and no speedup is claimed. The first successful `1.1.3` run is expected to refresh stale receipts once with conservative successor Assessments; historical receipts remain unchanged.
 - Containerized `inventory discover` is not host inventory (Section 11); keep manual VPS inventory until the host mechanism is approved.
 - Never copy a live SQLite file; use the documented backup API and verify before relying on a backup. Restore only through a separate verified copy and preserve the original.
 - Never use systemd status/automation claims until timers actually exist and are verified; no deployment or recovery has yet occurred on production.

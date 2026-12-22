@@ -30,7 +30,7 @@ class Settings:
     nvd_api_key: str | None = None
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
-    assessment_prefilter_enabled: bool = False
+    assessment_prefilter_enabled: bool = True
 
     @classmethod
     def from_env(
@@ -71,7 +71,7 @@ class Settings:
             assessment_prefilter_enabled=_env_bool(
                 values,
                 "SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED",
-                False,
+                True,
             ),
         )
 

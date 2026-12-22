@@ -12,17 +12,30 @@ third-party systems.
 
 ## Current implementation status
 
-Version `1.1.2` is prepared in this repository but **has not been deployed**.
-Production remains on migration `0016_inventory_codename`.
+Version `1.1.3` is the target release prepared in this repository; its image
+**has not been built and it has not been deployed**. The owner reports that
+production currently runs `1.1.2`; that report is not independently verified,
+and the production database revision is not verified — do not assume
+`0019_assessment_state_receipts` has been applied. The production Compose file
+pins `security-agent:1.1.3`, while the local `compose.yaml` remains
+`security-agent:local`. Keep the previous `1.1.2` image for rollback if
+needed, noting the Outbox v1/v2 duplicate-notification rollback risk described
+in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 Implemented in the current source tree:
 
-- Migrations `0017_page_error_full_snapshot` and
-  `0018_sync_recovery_audit`.
+- Migrations `0017_page_error_full_snapshot`,
+  `0018_sync_recovery_audit` and `0019_assessment_state_receipts`.
 - The scheduled Ubuntu OVAL page-error lifecycle (retry cooldown and
   `needs_review` escalation) and the operator Recovery CLI
   (`security-agent recovery show/retry/abandon`, restricted to
   `ubuntu_oval_cve_resolute`).
+- Assessment state tracking, the conservative post-sync prefilter, the
+  receipt-aware reuse/renewal gate and Outbox notification identity v2. The
+  prefilter is enabled by default since Stage 5; explicit
+  `SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED=false` restores Stage 2 shadow
+  validation and the full Assessment path. The first successful `1.1.3` run
+  is expected to refresh stale receipts once with successor Assessments.
 - Consistent SQLite backup and verification
   (`security-agent backup run` / `backup verify`).
 - The Ubuntu OVAL sync CLI (`security-agent sync ubuntu_oval`).
@@ -31,7 +44,7 @@ Not enabled or not deployed:
 
 - The `ubuntu_oval_cve_resolute` source is registered but **disabled by
   default**; enabling sources is an explicit operator action.
-- The `1.1.2` container image has not been built or deployed.
+- The `1.1.3` container image has not been built or deployed.
 - Backup scheduling/cadence, offsite copies, RPO/RTO decisions and systemd
   timers beyond the in-repo Telegram delivery units remain open.
 

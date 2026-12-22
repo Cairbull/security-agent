@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from security_agent.config import ConfigurationError, Settings
@@ -140,8 +142,22 @@ def test_empty_database_path_is_rejected():
         Settings.from_env({"SECURITY_AGENT_DATABASE_PATH": "  "})
 
 
-def test_prefilter_flag_defaults_to_disabled():
+def test_prefilter_flag_defaults_to_enabled():
     settings = Settings.from_env({})
+
+    assert settings.assessment_prefilter_enabled is True
+
+
+def test_settings_constructor_defaults_prefilter_to_enabled():
+    settings = Settings(database_path=Path("test.sqlite3"), log_level="INFO")
+
+    assert settings.assessment_prefilter_enabled is True
+
+
+def test_prefilter_flag_explicit_false_disables():
+    settings = Settings.from_env(
+        {"SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED": "false"}
+    )
 
     assert settings.assessment_prefilter_enabled is False
 

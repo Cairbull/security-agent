@@ -306,6 +306,7 @@ def _populate(database_path: Path, candidates: int) -> None:
             session=base._build_session(),
             terminal_vulnerability_ids=tuple(range(1, candidates + 1)),
             shadow_validator=_NullShadowValidator(),
+            prefilter_enabled=False,
         )
         if summary.status != "completed" or summary.persisted_assessments != candidates:
             raise SystemExit(
@@ -364,6 +365,7 @@ def _worker_main(args: argparse.Namespace) -> int:
             session=base._build_session(),
             terminal_vulnerability_ids=tuple(range(1, args.candidates + 1)),
             shadow_validator=validator,
+            prefilter_enabled=False,
         )
         elapsed = time.perf_counter() - started
 

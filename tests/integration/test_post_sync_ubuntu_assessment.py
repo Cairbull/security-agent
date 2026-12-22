@@ -689,7 +689,52 @@ def test_rerun_is_idempotent(tmp_path, monkeypatch):
         assert second.post_sync_assessment.status == "completed"
         assert second.post_sync_assessment.considered_vulnerabilities == 1
         assert second.post_sync_assessment.persisted_assessments == 0
+        assert second.post_sync_assessment.prefilter_skipped_assessments == 1
+        assert second.post_sync_assessment.unchanged_assessments == 0
+
+        assert len(_assessments(engine)) == 1
+        assert len(_outbox(engine)) == 1
+    finally:
+        engine.dispose()
+
+
+def test_rerun_with_prefilter_explicitly_disabled_uses_shadow_and_full_path(
+    tmp_path, monkeypatch
+):
+    database = tmp_path / "ps10-shadow.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id = _seed_ubuntu_vulnerability(
+                connection, cve_id="CVE-2026-91017", external_id="oval:16"
+            )
+        _set_inventory(engine, nginx_version="1.2.3")
+        _enable_source(engine, "ubuntu_oval_cve_resolute")
+        _isolate_sync(
+            monkeypatch,
+            "ubuntu_oval_cve_resolute",
+            _terminal_result("ubuntu_oval_cve_resolute", (vulnerability_id,)),
+        )
+
+        settings = Settings(
+            database_path=database,
+            log_level="INFO",
+            assessment_prefilter_enabled=False,
+        )
+        first = application.run_ubuntu_oval_sync(settings)
+        assert first.post_sync_assessment is not None
+        assert first.post_sync_assessment.persisted_assessments == 1
+
+        second = application.run_ubuntu_oval_sync(settings)
+        assert second.post_sync_assessment is not None
+        assert second.post_sync_assessment.status == "completed"
+        assert second.post_sync_assessment.considered_vulnerabilities == 1
+        assert second.post_sync_assessment.persisted_assessments == 0
         assert second.post_sync_assessment.unchanged_assessments == 1
+        assert second.post_sync_assessment.prefilter_skipped_assessments == 0
 
         assert len(_assessments(engine)) == 1
         assert len(_outbox(engine)) == 1

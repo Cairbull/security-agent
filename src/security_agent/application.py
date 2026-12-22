@@ -412,7 +412,7 @@ def _run_post_sync_ubuntu_assessment(
     session,
     terminal_vulnerability_ids: tuple[int, ...],
     shadow_validator: ShadowAssessmentValidator | None = None,
-    prefilter_enabled: bool = False,
+    prefilter_enabled: bool = True,
     prefilter: AssessmentPrefilter | None = None,
 ) -> PostSyncAssessmentSummary:
     """Assess Ubuntu-correlated vulnerabilities correlated by a terminal sync.
@@ -423,16 +423,18 @@ def _run_post_sync_ubuntu_assessment(
     ``BEGIN IMMEDIATE`` transaction each, so one failure rolls back only that
     vulnerability and the remaining candidates still run.
 
-    With the prefilter flag disabled (the default), Stage 2 shadow validation
-    runs read-only inside each candidate's existing transaction and every
-    candidate still executes the complete Assessment path. With the flag
-    enabled, the conservative prefilter replaces the shadow for every
-    candidate: eligible candidates skip the full Assessment with a read-only
-    transaction released by explicit rollback, ineligible candidates continue
-    through the normal full path, and the shadow never runs for any candidate
-    in that mode. The two mechanisms never run for the same candidate.
-    ``shadow_validator`` and ``prefilter`` exist for tests and benchmarks;
-    production uses the real components.
+    With the prefilter flag enabled (the default), the conservative prefilter
+    replaces the shadow for every candidate: eligible candidates skip the full
+    Assessment with a read-only transaction released by explicit rollback,
+    ineligible candidates continue through the normal full path, and the
+    shadow never runs for any candidate in that mode. Ineligible candidates
+    include ``validation_unavailable``, where the full Assessment decides and
+    may persist a successor if it succeeds. With the flag explicitly disabled
+    (``false``), Stage 2 shadow validation runs read-only inside each
+    candidate's existing transaction and every candidate still executes the
+    complete Assessment path. The two mechanisms never run for the same
+    candidate. ``shadow_validator`` and ``prefilter`` exist for tests and
+    benchmarks; production uses the real components.
     """
     try:
         inventory_snapshot_id = _latest_sealed_inventory_snapshot_id(engine)

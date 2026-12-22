@@ -93,11 +93,13 @@ def _receipt_rows(engine):
 
 
 def _run_phase(engine, vulnerability_ids):
+    # Shadow-mode tests explicitly disable the prefilter.
     return application._run_post_sync_ubuntu_assessment(
         engine,
         source_code=SOURCE_CODE,
         session=_session(),
         terminal_vulnerability_ids=tuple(vulnerability_ids),
+        prefilter_enabled=False,
     )
 
 

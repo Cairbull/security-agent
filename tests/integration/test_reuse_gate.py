@@ -60,6 +60,7 @@ def _run_phase(engine, vulnerability_ids):
         source_code="ubuntu_oval_cve_resolute",
         session=_session(),
         terminal_vulnerability_ids=tuple(vulnerability_ids),
+        prefilter_enabled=False,
     )
 
 
@@ -235,7 +236,8 @@ def test_changed_inputs_persist_successor_in_the_same_scope(tmp_path):
 
 
 def test_manual_refresh_with_prefilter_disabled_still_applies_gate(tmp_path):
-    # The gate is flag-independent: these tests never enable the prefilter.
+    # The gate is flag-independent: these tests explicitly disable the
+    # prefilter so the post-sync seed path always runs a full Assessment.
     database, engine, vulnerability_id = _setup(tmp_path, "gate-manual.sqlite3")
     try:
         first = _run_phase(engine, [vulnerability_id])

@@ -5,7 +5,16 @@ deployment status: whether anything has been deployed, and which operations
 decisions are still open, stays in [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)
 and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-## [Unreleased]
+## [1.1.3] — release preparation, not yet deployed
+
+Prepared 2026-12-22. This entry describes Stage 1–5 Assessment state
+tracking, conservative prefiltering, performance optimization and default-on
+enablement prepared in this repository. Version metadata now reports `1.1.3`
+(`src/security_agent/__init__.py` and the `compose.production.yaml` image pin);
+no `1.1.3` image has been built and no `1.1.3` deployment has occurred. The
+owner reports production currently runs `1.1.2`; that report is not
+independently verified, and the production database revision is not verified.
+The local `compose.yaml` remains `security-agent:local`.
 
 ### Added
 
@@ -49,7 +58,8 @@ and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 - **Conservative Assessment prefilter and receipt-renewal gate, Stage 3**:
   two separate mechanisms with separate contracts, gated by the new
   `SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED` flag (strict `true`/`false`
-  parsing; default off). No schema migration, no dependency change.
+  parsing; default off in Stage 3, enabled by default in Stage 5). No schema
+  migration, no dependency change.
   - Canonical strict chain resolver (`assessment/chain.py`): one resolver
     for the full runner, the prefilter and the Stage 2 shadow; a valid graph
     must be exactly one covering linear path; malformed ids, duplicates,
@@ -67,8 +77,9 @@ and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
     dependency state, sealed snapshot currency, distribution guard); a
     successful skip is read-only (explicit rollback, no draft, no fingerprint
     recomputation, no writes); every defect fails closed to ineligible; the
-    manual `assess` command never uses the prefilter. Flag off preserves
-    Stage 2 shadow validation and full Assessment for every candidate.
+    manual `assess` command never uses the prefilter. Explicit flag off
+    preserves Stage 2 shadow validation and full Assessment for every
+    candidate.
   - Full-runner reuse/renewal gate (flag-independent, manual and post-sync):
     reuse only on a valid current receipt, valid stored result, unchanged
     dependency state, matching fingerprint and matching fresh decision
@@ -102,9 +113,10 @@ and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
   Assessment queries while preserving Assessment semantics, receipt
   immutability, fail-closed prefilter behavior, caller-owned transactions,
   atomic Assessment + receipt + Outbox writes, Outbox v1/v2 compatibility,
-  manual `assess` behavior and the default-off prefilter flag. No schema
-  migration or dependency change. P4 (predecessor row reuse) and P5 (batch
-  evidence inserts) are deferred.
+  manual `assess` behavior and prefilter flag behavior (kept default-off in
+  Stage 4; enabled by default in Stage 5). No schema migration or dependency
+  change. P4 (predecessor row reuse) and P5 (batch evidence inserts) are
+  deferred.
   - Permanent SQL-statement query-count regression tests
     (`tests/integration/test_assessment_query_counts.py`,
     `tests/integration/_query_counter.py`) use upper bounds and repeated
@@ -136,6 +148,48 @@ and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
     the caller transaction and preserves nested savepoint behavior.
   - Semantics transition: the first run after deployment refreshes stale
     receipts with successor Assessments.
+
+### Changed
+
+- **Assessment prefilter enabled by default, Stage 5**: enables the Stage 3
+  conservative post-sync prefilter by default. No schema migration, dependency
+  or additional configuration mechanism.
+  - `Settings.assessment_prefilter_enabled`, the `Settings.from_env` fallback
+    and the direct `_run_post_sync_ubuntu_assessment` helper default are
+    `True`. Strict boolean parsing is unchanged: only `true`/`false`
+    (case-insensitive, surrounding whitespace trimmed) are accepted; blank or
+    other values raise `ConfigurationError`.
+  - Rollback requires explicitly setting
+    `SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED=false`, which restores
+    Stage 2 shadow validation and the full Assessment path for every
+    candidate. Unsetting the variable does not disable the prefilter.
+  - Ineligible `validation_unavailable` candidates fall back to the full
+    Assessment path, which may persist a successor if that path succeeds.
+    Eligible skips remain read-only with an explicit rollback and zero writes.
+  - No wall-clock performance improvement has been measured and no speedup is
+    claimed.
+  - Semantics transition: the `application.py` edit changes the semantics
+    identity digest, so stale receipts from earlier builds receive the
+    expected conservative one-time successor refresh; historical receipts are
+    never modified or deleted.
+  - Tests and docs updated: config default/explicit-false/strict-parsing
+    coverage; shadow-mode tests explicitly set `prefilter_enabled=False`;
+    post-sync rerun expects a prefilter skip by default plus a new
+    explicit-false end-to-end shadow + full-Assessment test; direct benchmark
+    script callers are pinned to `prefilter_enabled=False`; `.env.example`
+    and the architecture/status docs reflect default-on behavior.
+  - Release transition: the first successful `1.1.3` run refreshes stale
+    receipts with conservative one-time successor Assessments; historical
+    receipts are never modified or deleted.
+  - Rollback compatibility risk: rolling back from `1.1.3` to the
+    owner-reported `1.1.2` image after `1.1.3` has written v2 Outbox events
+    can create duplicate notifications. The `1.1.2` baseline writes legacy
+    `assessment-notification:v1:...` keys and has no equivalent-refresh
+    suppression, and existing v2 rows/history do not suppress the old code's
+    v1 writes. Inspect the Outbox before resuming delivery after rollback.
+  - No wall-clock performance improvement has been measured for the
+    Stage 3–5 work and no speedup is claimed. The opt-in benchmark scripts
+    were not run as part of release preparation.
 
 ## [1.1.0] — release preparation, not yet released
 
