@@ -28,7 +28,6 @@ so a digest-consistent but structurally wrong receipt is never trusted.
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-import json
 import time
 
 from sqlalchemy import select
@@ -43,7 +42,6 @@ from security_agent.assessment.chain import (
     load_chain_rows,
     resolve_chain as _resolve_chain,
 )
-from security_agent.assessment.hashing import CanonicalJSON
 from security_agent.assessment.semantics_identity import get_semantics_identity
 from security_agent.assessment.state_receipts import (
     ASSESSMENT_STATE_MANIFEST_SCHEME,
@@ -53,6 +51,10 @@ from security_agent.assessment.state_receipts import (
     REASON_STATE_MANIFEST_CHANGED,
     AssessmentStateReceiptService,
     OwnerChange,
+    ReceiptStateCache,
+    coerce_recorded_owner,
+    parse_receipt_manifest,
+    validate_receipt_with_state,
 )
 from security_agent.vulnerability.models import (
     ASSESSMENT_STATE_SCHEMA_VERSION,
@@ -408,19 +410,16 @@ class ShadowAssessmentValidator:
             or int(receipt["inventory_snapshot_id"]) != inventory_snapshot_id
         ):
             problems.append(REASON_SCOPE_MISMATCH)
-        recorded_digest = str(receipt["manifest_digest"])
+        parsed = parse_receipt_manifest(receipt)
+        recorded_digest = parsed.manifest_digest
         digest_wellformed = _is_sha256_hex(recorded_digest)
         if not digest_wellformed:
             problems.append(REASON_MANIFEST_DIGEST_MISMATCH)
         if not _is_sha256_hex(str(receipt["semantics_digest"])):
             problems.append(REASON_SEMANTICS_DIGEST_MALFORMED)
 
-        recorded_payload = None
-        try:
-            recorded_payload = json.loads(str(receipt["manifest_json"]))
-        except ValueError:
-            pass
-        if not isinstance(recorded_payload, dict):
+        recorded_payload = parsed.payload
+        if recorded_payload is None:
             problems.append(REASON_MANIFEST_NOT_JSON)
         else:
             if recorded_payload.get("scheme") != ASSESSMENT_STATE_MANIFEST_SCHEME:
@@ -436,16 +435,10 @@ class ShadowAssessmentValidator:
                 problems.append(REASON_MANIFEST_OWNERS_MALFORMED)
             else:
                 for item in owners:
-                    try:
-                        str(item["owner_type"])
-                        int(item["owner_id"])
-                        int(item["version"])
-                    except (KeyError, TypeError, ValueError):
+                    if coerce_recorded_owner(item) is None:
                         problems.append(REASON_MANIFEST_OWNERS_MALFORMED)
                         break
-            if digest_wellformed and CanonicalJSON.digest(
-                recorded_payload
-            ) != recorded_digest:
+            if digest_wellformed and not parsed.digest_matches():
                 problems.append(REASON_MANIFEST_DIGEST_MISMATCH)
 
         if problems:
@@ -459,8 +452,15 @@ class ShadowAssessmentValidator:
         current_semantics = get_semantics_identity()
         semantics_match = str(receipt["semantics_digest"]) == current_semantics
 
-        validation = self._receipt_service.validate_receipt(connection, receipt)
-        receipt_digest = str(receipt["manifest_digest"])
+        state = ReceiptStateCache(connection)
+        validation = validate_receipt_with_state(
+            self._receipt_service,
+            connection,
+            receipt,
+            parsed_manifest=parsed,
+            state=state,
+        )
+        receipt_digest = parsed.manifest_digest
         if validation.valid:
             return ShadowValidationResult(
                 decision=SHADOW_DECISION_SKIP_UNCHANGED,

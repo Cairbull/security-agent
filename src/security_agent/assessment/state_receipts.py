@@ -15,9 +15,10 @@ and the current runtime semantics identity.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import inspect
 import json
 
-from sqlalchemy import insert, select
+from sqlalchemy import and_, insert, or_, select
 from sqlalchemy.engine import Connection
 
 from security_agent.assessment.exceptions import AssessmentIntegrityError
@@ -106,6 +107,76 @@ class ReceiptValidationResult:
     changed_owners: tuple[OwnerChange, ...]
 
 
+class ParsedReceiptManifest:
+    """Parsed receipt manifest payload with lazy, single-evaluation digest.
+
+    Parsing is shared by receipt validation, stored-result integrity and
+    shadow validation; each caller keeps its own validation rules and reason
+    codes while the JSON decode (and, when required, canonical digest) runs
+    only once per validation pass.
+    """
+
+    def __init__(self, receipt: Mapping) -> None:
+        self.manifest_digest = str(receipt["manifest_digest"])
+        self.manifest_json = str(receipt["manifest_json"])
+        try:
+            decoded = json.loads(self.manifest_json)
+        except ValueError:
+            decoded = None
+        self.payload: dict | None = decoded if isinstance(decoded, dict) else None
+        self._digest_matches: bool | None = None
+
+    def digest_matches(self) -> bool:
+        if self.payload is None:
+            return False
+        if self._digest_matches is None:
+            self._digest_matches = (
+                CanonicalJSON.digest(self.payload) == self.manifest_digest
+            )
+        return self._digest_matches
+
+
+def parse_receipt_manifest(receipt: Mapping) -> ParsedReceiptManifest:
+    return ParsedReceiptManifest(receipt)
+
+
+def coerce_recorded_owner(item: object) -> tuple[str, int, int] | None:
+    """Parse one manifest owners entry, returning None when malformed."""
+    try:
+        owner_type = str(item["owner_type"])
+        owner_id = int(item["owner_id"])
+        version = int(item["version"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return owner_type, owner_id, version
+
+
+class ReceiptStateCache:
+    """Single-validation read cache for receipt state on one connection.
+
+    An instance never outlives one validation pass on one caller-owned
+    transaction; it only avoids repeating identical state reads (such as the
+    snapshot's asset id) within that pass.
+    """
+
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+        self._snapshot_asset_ids: dict[int, int | None] = {}
+
+    def snapshot_asset_id(self, inventory_snapshot_id: int) -> int | None:
+        if inventory_snapshot_id not in self._snapshot_asset_ids:
+            snapshot_table = InventorySnapshot.__table__
+            asset_id = self._connection.execute(
+                select(snapshot_table.c.asset_id).where(
+                    snapshot_table.c.id == inventory_snapshot_id
+                )
+            ).scalar_one_or_none()
+            self._snapshot_asset_ids[inventory_snapshot_id] = (
+                None if asset_id is None else int(asset_id)
+            )
+        return self._snapshot_asset_ids[inventory_snapshot_id]
+
+
 class AssessmentStateReceiptService:
     """Build, store and validate Assessment state receipts.
 
@@ -119,6 +190,7 @@ class AssessmentStateReceiptService:
         *,
         vulnerability_id: int,
         inventory_snapshot_id: int,
+        state: ReceiptStateCache | None = None,
     ) -> AssessmentStateManifest:
         """Describe the full state scope of one assessment, fail-closed.
 
@@ -126,11 +198,14 @@ class AssessmentStateReceiptService:
         ``AssessmentIntegrityError`` instead of producing a partial manifest.
         """
         snapshot_table = InventorySnapshot.__table__
-        asset_id = connection.execute(
-            select(snapshot_table.c.asset_id).where(
-                snapshot_table.c.id == inventory_snapshot_id
-            )
-        ).scalar_one_or_none()
+        if state is not None:
+            asset_id = state.snapshot_asset_id(inventory_snapshot_id)
+        else:
+            asset_id = connection.execute(
+                select(snapshot_table.c.asset_id).where(
+                    snapshot_table.c.id == inventory_snapshot_id
+                )
+            ).scalar_one_or_none()
         if asset_id is None:
             raise AssessmentIntegrityError(
                 "Assessment state manifest requires an existing InventorySnapshot."
@@ -213,7 +288,12 @@ class AssessmentStateReceiptService:
         ).scalar_one()
 
     def validate_receipt(
-        self, connection: Connection, receipt: Mapping
+        self,
+        connection: Connection,
+        receipt: Mapping,
+        *,
+        parsed_manifest: ParsedReceiptManifest | None = None,
+        state: ReceiptStateCache | None = None,
     ) -> ReceiptValidationResult:
         """Compare one stored receipt row (mapping) with the current state.
 
@@ -222,21 +302,15 @@ class AssessmentStateReceiptService:
         of every recorded owner, and the stored semantics identity equals the
         current runtime identity.
         """
-        recorded_digest = str(receipt["manifest_digest"])
         recorded_manifest_json = str(receipt["manifest_json"])
         recorded_semantics = str(receipt["semantics_digest"])
+        parsed = parsed_manifest or parse_receipt_manifest(receipt)
 
         reasons: list[str] = []
         changed_owners: list[OwnerChange] = []
 
-        try:
-            recorded_payload = json.loads(recorded_manifest_json)
-        except ValueError:
-            recorded_payload = None
-        if (
-            not isinstance(recorded_payload, dict)
-            or CanonicalJSON.digest(recorded_payload) != recorded_digest
-        ):
+        recorded_payload = parsed.payload
+        if not parsed.digest_matches():
             reasons.append(REASON_MANIFEST_DIGEST_MISMATCH)
 
         try:
@@ -244,24 +318,26 @@ class AssessmentStateReceiptService:
                 connection,
                 vulnerability_id=int(receipt["vulnerability_id"]),
                 inventory_snapshot_id=int(receipt["inventory_snapshot_id"]),
+                state=state,
             )
         except AssessmentIntegrityError:
             reasons.append(REASON_SCOPE_UNAVAILABLE)
             current = None
 
         recorded_owners: dict[tuple[str, int], int] = {}
-        if isinstance(recorded_payload, dict):
+        if recorded_payload is not None:
             entries = recorded_payload.get("owners")
             if not isinstance(entries, list):
                 reasons.append(REASON_MANIFEST_DIGEST_MISMATCH)
                 entries = []
             for item in entries:
-                try:
-                    recorded_owners[
-                        (str(item["owner_type"]), int(item["owner_id"]))
-                    ] = int(item["version"])
-                except (KeyError, TypeError, ValueError):
+                parsed_owner = coerce_recorded_owner(item)
+                if parsed_owner is None:
                     reasons.append(REASON_MANIFEST_DIGEST_MISMATCH)
+                else:
+                    recorded_owners[
+                        (parsed_owner[0], parsed_owner[1])
+                    ] = parsed_owner[2]
 
         if current is not None:
             current_versions = {
@@ -296,15 +372,26 @@ class AssessmentStateReceiptService:
         by_owner_type: dict[str, set[int]] = {}
         for owner_type, owner_id in required:
             by_owner_type.setdefault(owner_type, set()).add(owner_id)
-        for owner_type, owner_ids in by_owner_type.items():
+        if by_owner_type:
             rows = connection.execute(
-                select(table.c.owner_id, table.c.version).where(
-                    table.c.owner_type == owner_type,
-                    table.c.owner_id.in_(sorted(owner_ids)),
+                select(
+                    table.c.owner_type,
+                    table.c.owner_id,
+                    table.c.version,
+                ).where(
+                    or_(
+                        *(
+                            and_(
+                                table.c.owner_type == owner_type,
+                                table.c.owner_id.in_(sorted(owner_ids)),
+                            )
+                            for owner_type, owner_ids in by_owner_type.items()
+                        )
+                    )
                 )
             ).all()
-            for owner_id, version in rows:
-                versions[(owner_type, int(owner_id))] = int(version)
+            for owner_type, owner_id, version in rows:
+                versions[(str(owner_type), int(owner_id))] = int(version)
         missing = sorted(
             "{}/{}".format(owner_type, owner_id)
             for owner_type, owner_id in required
@@ -315,3 +402,35 @@ class AssessmentStateReceiptService:
                 "Missing assessment state version rows: {}.".format(", ".join(missing))
             )
         return versions
+
+
+def validate_receipt_with_state(
+    service: AssessmentStateReceiptService,
+    connection: Connection,
+    receipt: Mapping,
+    *,
+    parsed_manifest: ParsedReceiptManifest | None = None,
+    state: ReceiptStateCache | None = None,
+) -> ReceiptValidationResult:
+    """Validate a receipt through a service, reusing parsed state when supported.
+
+    Injected receipt-service implementations keep the original two-argument
+    contract; the cached-state fast path is used only when the service's
+    ``validate_receipt`` accepts the optional cache keyword arguments.
+    """
+    method = getattr(type(service), "validate_receipt", None)
+    accepts_state = False
+    if method is not None:
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        accepts_state = "parsed_manifest" in parameters and "state" in parameters
+    if accepts_state:
+        return service.validate_receipt(
+            connection,
+            receipt,
+            parsed_manifest=parsed_manifest,
+            state=state,
+        )
+    return service.validate_receipt(connection, receipt)

@@ -943,6 +943,99 @@ def test_missing_state_version_row_is_incomplete_state(tmp_path):
         engine.dispose()
 
 
+def test_multiple_receipt_defects_report_reasons_in_stable_order(tmp_path):
+    database, engine = _engine_setup(tmp_path, "shadow-order.sqlite3")
+    try:
+        with engine.begin() as connection:
+            vulnerability_id = _seed_ubuntu_vulnerability(
+                connection, cve_id="CVE-2026-93281", external_id="oval:81"
+            )
+        _set_inventory(engine, nginx_version="1.2.5")
+        _run_phase(engine, [vulnerability_id])
+        snapshot_id = _snapshot_id(engine)
+
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "DROP TRIGGER assessment_state_receipt_no_update"
+            )
+            connection.execute(
+                text(
+                    "UPDATE assessment_state_receipt SET "
+                    "schema_version = 'other-schema', "
+                    "semantics_digest = :semantics, "
+                    "manifest_json = :manifest, "
+                    "manifest_digest = :digest"
+                ),
+                {
+                    "semantics": "0" * 64,
+                    "manifest": (
+                        '{"inventory_snapshot_id": %d, '
+                        '"owners": [{"owner_type": "vulnerability"}], '
+                        '"scheme": "other-scheme", "vulnerability_id": %d}'
+                        % (snapshot_id, vulnerability_id + 100000)
+                    ),
+                    "digest": "f" * 64,
+                },
+            )
+
+        result = _validate(
+            engine,
+            vulnerability_id=vulnerability_id,
+            inventory_snapshot_id=snapshot_id,
+        )
+        assert result.decision == SHADOW_DECISION_ASSESS_INVALID_RECEIPT
+        assert result.reasons == (
+            REASON_UNSUPPORTED_SCHEMA_VERSION,
+            REASON_UNSUPPORTED_MANIFEST_SCHEME,
+            REASON_SCOPE_MISMATCH,
+            REASON_MANIFEST_OWNERS_MALFORMED,
+            REASON_MANIFEST_DIGEST_MISMATCH,
+        )
+    finally:
+        engine.dispose()
+
+
+def test_semantics_change_takes_precedence_over_dependency_drift(tmp_path):
+    database, engine = _engine_setup(tmp_path, "shadow-precedence.sqlite3")
+    try:
+        with engine.begin() as connection:
+            vulnerability_id = _seed_ubuntu_vulnerability(
+                connection, cve_id="CVE-2026-93291", external_id="oval:91"
+            )
+        _set_inventory(engine, nginx_version="1.2.5")
+        _run_phase(engine, [vulnerability_id])
+        snapshot_id = _snapshot_id(engine)
+
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "DROP TRIGGER assessment_state_receipt_no_update"
+            )
+            connection.execute(
+                text(
+                    "UPDATE assessment_state_receipt SET semantics_digest = :stale"
+                ),
+                {"stale": STALE_SEMANTICS_DIGEST},
+            )
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE vulnerability SET updated_at = :now WHERE id = :id"
+                ),
+                {"now": "2026-02-04T00:00:00.123456Z", "id": vulnerability_id},
+            )
+
+        result = _validate(
+            engine,
+            vulnerability_id=vulnerability_id,
+            inventory_snapshot_id=snapshot_id,
+        )
+        assert result.decision == SHADOW_DECISION_ASSESS_SEMANTICS_CHANGED
+        assert result.reasons == (REASON_SEMANTICS_IDENTITY_CHANGED,)
+        assert result.semantics_match is False
+    finally:
+        engine.dispose()
+
+
 # ---------------------------------------------------------------------------
 # Semantics identity: stale digest never skips; transition to current identity
 # ---------------------------------------------------------------------------

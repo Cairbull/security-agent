@@ -79,7 +79,10 @@ from security_agent.assessment.revision_payload_loader import (
 from security_agent.assessment.inventory_snapshot_loader import (
     InventorySnapshotLoader,
 )
-from security_agent.assessment.fingerprint import AssessmentFingerprintService
+from security_agent.assessment.fingerprint import (
+    AssessmentFingerprintService,
+    PreparedInputFingerprint,
+)
 from security_agent.assessment.hashing import CanonicalJSON, InputContentHasher
 from security_agent.assessment.claim_selection import (
     ClaimSelectionIntegrityError,
@@ -196,6 +199,7 @@ __all__ = [
     "UbuntuAssessmentScope",
     "build_ubuntu_assessment_draft",
     "AssessmentFingerprintService",
+    "PreparedInputFingerprint",
     "AssessmentHashError",
     "AssessmentInventoryVersionSchemeError",
     "AssessmentInputValidationError",

@@ -17,6 +17,7 @@ from security_agent.assessment.exceptions import (
 )
 from security_agent.assessment.fingerprint import (
     AssessmentFingerprintService,
+    PreparedInputFingerprint,
 )
 from security_agent.assessment.hashing import (
     ASSESSMENT_HASH_SCHEME,
@@ -60,17 +61,32 @@ class AssessmentPersistenceService:
             state_receipt_service or AssessmentStateReceiptService()
         )
 
-    def persist(self, connection: Connection, draft: AssessmentDraft) -> PersistedAssessment:
+    def persist(
+        self,
+        connection: Connection,
+        draft: AssessmentDraft,
+        *,
+        prepared_fingerprint: PreparedInputFingerprint | None = None,
+    ) -> PersistedAssessment:
         if not isinstance(draft, AssessmentDraft):
             raise AssessmentInputValidationError("draft must be an AssessmentDraft.")
         _require_sqlite_transaction(connection)
+        if prepared_fingerprint is not None:
+            fingerprint, hashed_inputs = self._fingerprint_service.validate_prepared(
+                connection, draft, prepared_fingerprint
+            )
+        else:
+            fingerprint, hashed_inputs = None, None
 
         try:
             with connection.begin_nested():
                 self._validate_assessment_scope(connection, draft)
-                fingerprint, hashed_inputs = self._fingerprint_service.compute_for_draft(
-                    connection, draft, self._content_hasher
-                )
+                if prepared_fingerprint is None:
+                    fingerprint, hashed_inputs = (
+                        self._fingerprint_service.compute_for_draft(
+                            connection, draft, self._content_hasher
+                        )
+                    )
                 assessment_id = self._insert_assessment(connection, draft, fingerprint)
                 input_ids = self._insert_inputs(
                     connection, assessment_id, draft, hashed_inputs

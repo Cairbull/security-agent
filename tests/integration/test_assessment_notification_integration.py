@@ -10,10 +10,14 @@ from security_agent.assessment.dto import (
     AssessmentEvidenceDraft,
     InventoryComponentInputDraft,
 )
+from dataclasses import replace
+
 from security_agent.assessment.exceptions import (
     AssessmentIntegrityError,
     AssessmentTransactionError,
 )
+from security_agent.assessment.fingerprint import AssessmentFingerprintService
+from security_agent.assessment.hashing import InputContentHasher
 from security_agent.assessment_notification_integration import (
     AssessmentNotificationIntegration,
 )
@@ -315,3 +319,65 @@ def test_outbox_append_different_content_under_the_same_key_rolls_back(
             )
 
     assert _count(inventory_engine, "outbox_message") == 0
+
+def test_prepared_fingerprint_is_forwarded_and_reused(inventory_engine, monkeypatch):
+    data = _seed(inventory_engine)
+    draft = _draft(data, status="affected")
+    integration = AssessmentNotificationIntegration()
+
+    with _write(inventory_engine) as connection:
+        prepared = AssessmentFingerprintService().prepare_for_draft(
+            connection, draft, InputContentHasher()
+        )
+
+        def _explode(*args, **kwargs):
+            raise AssertionError("integration persistence must reuse prepared hashes")
+
+        monkeypatch.setattr(
+            AssessmentFingerprintService, "compute_for_draft", _explode
+        )
+        result = integration.persist(
+            connection,
+            draft,
+            channel=CHANNEL,
+            prepared_fingerprint=prepared,
+        )
+        assert result.assessment.input_fingerprint == prepared.fingerprint
+        assert result.notification_requested is True
+
+    assert _count(inventory_engine, "assessment") == 1
+    assert _count(inventory_engine, "outbox_message") == 1
+
+
+def test_invalid_prepared_fingerprint_is_rejected_before_assessment_or_outbox_write(
+    inventory_engine,
+):
+    data = _seed(inventory_engine)
+    draft = _draft(data, status="affected")
+    integration = AssessmentNotificationIntegration()
+    connection = inventory_engine.connect()
+    connection.exec_driver_sql("BEGIN IMMEDIATE")
+    try:
+        prepared = AssessmentFingerprintService().prepare_for_draft(
+            connection, draft, InputContentHasher()
+        )
+        tampered = replace(prepared, fingerprint="0" * 64)
+        root_transaction = connection.get_transaction()
+        with pytest.raises(AssessmentIntegrityError):
+            integration.persist(
+                connection,
+                draft,
+                channel=CHANNEL,
+                prepared_fingerprint=tampered,
+            )
+        assert connection.in_transaction()
+        assert connection.connection.driver_connection.in_transaction
+        assert connection.get_transaction() is root_transaction
+        assert _count(inventory_engine, "assessment") == 0
+        assert _count(inventory_engine, "assessment_input") == 0
+        assert _count(inventory_engine, "assessment_evidence") == 0
+        assert _count(inventory_engine, "assessment_state_receipt") == 0
+        assert _count(inventory_engine, "outbox_message") == 0
+        connection.rollback()
+    finally:
+        connection.close()

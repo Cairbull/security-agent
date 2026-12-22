@@ -28,9 +28,14 @@ from security_agent.assessment.stored_result_integrity import (
     REASON_FINGERPRINT_SCHEME_INVALID,
     REASON_GUARD_TRACE_INCONSISTENT,
     REASON_POLICY_VERSION_INCOMPATIBLE,
+    REASON_RECEIPT_MANIFEST_DIGEST_MISMATCH,
     REASON_RECEIPT_MANIFEST_INVALID,
     REASON_RECEIPT_MISSING,
+    REASON_RECEIPT_OWNER_VERSIONS_INVALID,
+    REASON_RECEIPT_SCHEMA_UNSUPPORTED,
+    REASON_RECEIPT_SCOPE_MISMATCH,
     REASON_RECEIPT_SEMANTICS_STALE,
+    REASON_RECEIPT_STATE_CHANGED,
     REASON_SNAPSHOT_NOT_CURRENT,
     REASON_STATUS_REASON_INVALID,
     StoredResultIntegrityError,
@@ -463,6 +468,71 @@ def test_newer_sealed_snapshot_fails_the_currency_check(tmp_path):
         result = _validate(engine, check_currency=True)
         assert result.valid is False
         assert REASON_SNAPSHOT_NOT_CURRENT in result.reasons
+    finally:
+        engine.dispose()
+
+
+def test_multiple_defects_report_reasons_in_stable_order(tmp_path):
+    engine, data, _ = _setup(tmp_path, "integrity-order.sqlite3")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER assessment_no_update")
+            connection.exec_driver_sql(
+                "DROP TRIGGER assessment_state_receipt_no_update"
+            )
+            connection.execute(
+                text(
+                    "UPDATE assessment SET status = 'affected', "
+                    "reason_code = 'not_a_real_reason', "
+                    "policy_version = 'other-policy', "
+                    "engine_version = 'other-engine', "
+                    "fingerprint_scheme = 'other-scheme', "
+                    "decision_trace = :trace"
+                ),
+                {
+                    "trace": (
+                        '{"guard": {"applied": true, "reason_code": '
+                        '"product_scope_excluded_claims", "excluded_claims": 2, '
+                        '"original_status": "not_affected", "final_status": "unknown"}}'
+                    )
+                },
+            )
+            manifest = (
+                '{"inventory_snapshot_id": %d, '
+                '"owners": [{"owner_type": "vulnerability"}], '
+                '"scheme": "other-scheme", "vulnerability_id": 999999}'
+                % data["snapshot_id"]
+            )
+            connection.execute(
+                text(
+                    "UPDATE assessment_state_receipt SET "
+                    "schema_version = 'other-schema', "
+                    "semantics_digest = :semantics, "
+                    "manifest_json = :manifest, "
+                    "manifest_digest = :digest"
+                ),
+                {
+                    "semantics": "0" * 64,
+                    "manifest": manifest,
+                    "digest": "f" * 64,
+                },
+            )
+        result = _validate(engine)
+        assert result.valid is False
+        assert result.reasons == (
+            REASON_STATUS_REASON_INVALID,
+            REASON_POLICY_VERSION_INCOMPATIBLE,
+            REASON_ENGINE_VERSION_INCOMPATIBLE,
+            REASON_FINGERPRINT_SCHEME_INVALID,
+                    REASON_GUARD_TRACE_INCONSISTENT,
+            REASON_RECEIPT_SCHEMA_UNSUPPORTED,
+            REASON_RECEIPT_MANIFEST_INVALID,
+            REASON_RECEIPT_SCOPE_MISMATCH,
+            REASON_RECEIPT_OWNER_VERSIONS_INVALID,
+            REASON_RECEIPT_MANIFEST_DIGEST_MISMATCH,
+            REASON_RECEIPT_STATE_CHANGED,
+            REASON_RECEIPT_SEMANTICS_STALE,
+        )
     finally:
         engine.dispose()
 

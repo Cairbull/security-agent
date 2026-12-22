@@ -1161,31 +1161,33 @@ def _assess_ubuntu_vulnerability(
         supersedes_assessment_id=chain_head,
     )
 
-    fingerprint, _ = AssessmentFingerprintService().compute_for_draft(
-        connection, draft_result.draft, InputContentHasher()
-    )
-    if chain_head is not None and _reuse_gate_allows_skip(
-        connection,
-        chain_head=chain_head,
-        draft_result=draft_result,
-        fingerprint=fingerprint,
-        vulnerability_id=vulnerability_id,
-        inventory_snapshot_id=inventory_snapshot_id,
-    ):
-        return UbuntuAssessmentResult(
-            vulnerability_id=vulnerability_id,
-            cve_id=cve_id,
-            inventory_snapshot_id=inventory_snapshot_id,
-            status=draft_result.draft.assessment.status,
-            reason_code=draft_result.draft.assessment.reason_code,
-            guard_applied=draft_result.guard_applied,
-            excluded_claims=draft_result.excluded_claims,
-            assessment_id=chain_head,
-            persisted=False,
-            skipped=True,
-            skip_reason="unchanged_input_fingerprint",
-            aggregation=aggregation,
+    prepared_fingerprint = None
+    if chain_head is not None:
+        prepared_fingerprint = AssessmentFingerprintService().prepare_for_draft(
+            connection, draft_result.draft, InputContentHasher()
         )
+        if _reuse_gate_allows_skip(
+            connection,
+            chain_head=chain_head,
+            draft_result=draft_result,
+            fingerprint=prepared_fingerprint.fingerprint,
+            vulnerability_id=vulnerability_id,
+            inventory_snapshot_id=inventory_snapshot_id,
+        ):
+            return UbuntuAssessmentResult(
+                vulnerability_id=vulnerability_id,
+                cve_id=cve_id,
+                inventory_snapshot_id=inventory_snapshot_id,
+                status=draft_result.draft.assessment.status,
+                reason_code=draft_result.draft.assessment.reason_code,
+                guard_applied=draft_result.guard_applied,
+                excluded_claims=draft_result.excluded_claims,
+                assessment_id=chain_head,
+                persisted=False,
+                skipped=True,
+                skip_reason="unchanged_input_fingerprint",
+                aggregation=aggregation,
+            )
 
     # No chain head, or the reuse contract failed: persist a successor with a
     # new receipt in the same caller-owned transaction. A missing, stale or
@@ -1200,6 +1202,7 @@ def _assess_ubuntu_vulnerability(
         cve_id=cve_id,
         source=UBUNTU_OVAL_SOURCE_CODE,
         inventory_snapshot_at=sealed_at,
+        prepared_fingerprint=prepared_fingerprint,
     )
     return UbuntuAssessmentResult(
         vulnerability_id=vulnerability_id,

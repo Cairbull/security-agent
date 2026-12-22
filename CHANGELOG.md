@@ -98,6 +98,45 @@ and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
     digest, so the first run after deployment refreshes every stale receipt
     with a successor Assessment (expected one-time behavior).
 
+- **Assessment performance optimization, Stage 4**: removes redundant
+  Assessment queries while preserving Assessment semantics, receipt
+  immutability, fail-closed prefilter behavior, caller-owned transactions,
+  atomic Assessment + receipt + Outbox writes, Outbox v1/v2 compatibility,
+  manual `assess` behavior and the default-off prefilter flag. No schema
+  migration or dependency change. P4 (predecessor row reuse) and P5 (batch
+  evidence inserts) are deferred.
+  - Permanent SQL-statement query-count regression tests
+    (`tests/integration/test_assessment_query_counts.py`,
+    `tests/integration/_query_counter.py`) use upper bounds and repeated
+    read-template detection instead of exact totals or timing assertions,
+    covering post-sync fresh/unchanged/successor/prefilter-skip/fallback,
+    manual fresh/unchanged, hasher scaling, prepared persistence, receipt
+    validation and shadow validation.
+  - Skip input fingerprint computation and reuse-gate work when no chain head
+    exists (P3a); persistence computes the fingerprint itself in that case.
+  - Deduplicate validator/receipt state loading (P1): shared manifest parsing
+    with lazy single digest evaluation, owner coercion, per-pass snapshot
+    asset cache, and one disjunctive owner-version query instead of one query
+    per owner type; custom receipt services keep the two-argument validation
+    contract; shadow outcomes, reasons, diagnostics and multi-defect
+    classification order are unchanged.
+  - Batch `InputContentHasher` projection loading (P2) with fixed query counts
+    (500-id chunks) while preserving per-input projection, validation order,
+    canonicalization and byte-identical fingerprints; custom hashers fall back
+    to per-item `hash_input`.
+  - Optional `PreparedInputFingerprint` reuse during persistence (P3b):
+    `prepare_for_draft` binds draft scope, hashed inputs, aggregate
+    fingerprint, connection identity, active transaction identity and
+    `total_changes` marker; `persist(..., prepared_fingerprint=...)` validates
+    query-free and fails closed before the savepoint or any writes on any
+    mismatch/tamper/state change (wrong type → input validation error,
+    binding/integrity failures → integrity error) without silent
+    recomputation. Existing callers omit it and keep computing inside
+    persistence; prepared reuse never commits, rolls back or takes ownership of
+    the caller transaction and preserves nested savepoint behavior.
+  - Semantics transition: the first run after deployment refreshes stale
+    receipts with successor Assessments.
+
 ## [1.1.0] — release preparation, not yet released
 
 Prepared 2026-12-16. This entry describes backup work that is not part of the

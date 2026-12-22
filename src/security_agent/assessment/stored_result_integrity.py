@@ -20,7 +20,6 @@ caller-owned transaction and never writes.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import json
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
@@ -31,7 +30,7 @@ from security_agent.assessment.assessment_draft_builder import (
     PRODUCT_SCOPE_NEGATIVE_REASON_CODE,
 )
 from security_agent.assessment.exceptions import AssessmentIntegrityError
-from security_agent.assessment.hashing import ASSESSMENT_HASH_SCHEME, CanonicalJSON
+from security_agent.assessment.hashing import ASSESSMENT_HASH_SCHEME
 from security_agent.assessment.production_policy import (
     EXPECTED_OS_DISTRIBUTION_NAME,
     EXPECTED_OS_DISTRIBUTION_VERSION,
@@ -44,6 +43,9 @@ from security_agent.assessment.state_receipts import (
     REASON_SEMANTICS_IDENTITY_CHANGED,
     REASON_STATE_MANIFEST_CHANGED,
     AssessmentStateReceiptService,
+    ReceiptStateCache,
+    parse_receipt_manifest,
+    validate_receipt_with_state,
 )
 from security_agent.inventory.models import (
     InventoryComponent,
@@ -219,6 +221,7 @@ class StoredResultIntegrityValidator:
             )
 
         assessment_id = int(assessment["id"])
+        state = ReceiptStateCache(connection)
         reasons: list[str] = []
         reasons.extend(
             self._check_assessment_row(
@@ -229,10 +232,16 @@ class StoredResultIntegrityValidator:
                 inventory_snapshot_id=inventory_snapshot_id,
             )
         )
-        reasons.extend(self._check_snapshot(connection, inventory_snapshot_id))
+        reasons.extend(
+            self._check_snapshot(
+                connection, inventory_snapshot_id, state=state
+            )
+        )
         if check_snapshot_currency:
             reasons.extend(
-                self._check_snapshot_currency(connection, inventory_snapshot_id)
+                self._check_snapshot_currency(
+                    connection, inventory_snapshot_id, state=state
+                )
             )
         reasons.extend(self._check_distribution_guard(connection, inventory_snapshot_id))
 
@@ -249,6 +258,7 @@ class StoredResultIntegrityValidator:
                     assessment_id=assessment_id,
                     vulnerability_id=vulnerability_id,
                     inventory_snapshot_id=inventory_snapshot_id,
+                    state=state,
                 )
             )
             receipt_id = int(receipt["id"])
@@ -509,7 +519,11 @@ class StoredResultIntegrityValidator:
     # -- Snapshot, currency and distribution guard --------------------------
 
     def _check_snapshot(
-        self, connection: Connection, inventory_snapshot_id: int
+        self,
+        connection: Connection,
+        inventory_snapshot_id: int,
+        *,
+        state: ReceiptStateCache,
     ) -> list[str]:
         seal_table = InventorySnapshotSeal.__table__
         sealed_at = connection.execute(
@@ -519,12 +533,7 @@ class StoredResultIntegrityValidator:
         ).scalar_one_or_none()
         if sealed_at is None:
             return [REASON_SNAPSHOT_NOT_SEALED]
-        snapshot_table = InventorySnapshot.__table__
-        asset_id = connection.execute(
-            select(snapshot_table.c.asset_id).where(
-                snapshot_table.c.id == inventory_snapshot_id
-            )
-        ).scalar_one_or_none()
+        asset_id = state.snapshot_asset_id(inventory_snapshot_id)
         if asset_id is None:
             raise StoredResultIntegrityError(
                 "InventorySnapshot {} does not exist; the scope cannot be "
@@ -533,7 +542,11 @@ class StoredResultIntegrityValidator:
         return []
 
     def _check_snapshot_currency(
-        self, connection: Connection, inventory_snapshot_id: int
+        self,
+        connection: Connection,
+        inventory_snapshot_id: int,
+        *,
+        state: ReceiptStateCache,
     ) -> list[str]:
         """The receipt's snapshot must be the latest sealed one for its asset.
 
@@ -542,11 +555,7 @@ class StoredResultIntegrityValidator:
         receipt otherwise matches.
         """
         snapshot_table = InventorySnapshot.__table__
-        asset_id = connection.execute(
-            select(snapshot_table.c.asset_id).where(
-                snapshot_table.c.id == inventory_snapshot_id
-            )
-        ).scalar_one_or_none()
+        asset_id = state.snapshot_asset_id(inventory_snapshot_id)
         if asset_id is None:
             raise StoredResultIntegrityError(
                 "InventorySnapshot {} does not exist; currency cannot be "
@@ -611,6 +620,7 @@ class StoredResultIntegrityValidator:
         assessment_id: int,
         vulnerability_id: int,
         inventory_snapshot_id: int,
+        state: ReceiptStateCache,
     ) -> list[str]:
         reasons: list[str] = []
         if (
@@ -624,17 +634,14 @@ class StoredResultIntegrityValidator:
         if not _is_sha256_hex(receipt["semantics_digest"]):
             reasons.append(REASON_RECEIPT_SEMANTICS_DIGEST_INVALID)
 
-        recorded_digest = str(receipt["manifest_digest"])
+        parsed = parse_receipt_manifest(receipt)
+        recorded_digest = parsed.manifest_digest
         digest_wellformed = _is_sha256_hex(recorded_digest)
         if not digest_wellformed:
             reasons.append(REASON_RECEIPT_MANIFEST_INVALID)
 
-        recorded_payload = None
-        try:
-            recorded_payload = json.loads(str(receipt["manifest_json"]))
-        except ValueError:
-            pass
-        if not isinstance(recorded_payload, dict):
+        recorded_payload = parsed.payload
+        if recorded_payload is None:
             reasons.append(REASON_RECEIPT_MANIFEST_INVALID)
         else:
             if recorded_payload.get("scheme") != ASSESSMENT_STATE_MANIFEST_SCHEME:
@@ -664,14 +671,18 @@ class StoredResultIntegrityValidator:
                     ):
                         reasons.append(REASON_RECEIPT_OWNER_VERSIONS_INVALID)
                         break
-            if digest_wellformed and (
-                CanonicalJSON.digest(recorded_payload) != recorded_digest
-            ):
+            if digest_wellformed and not parsed.digest_matches():
                 reasons.append(REASON_RECEIPT_MANIFEST_DIGEST_MISMATCH)
 
         # The state comparison (rebuilt manifest, owner versions, semantics)
         # is delegated to the receipt service so the rules live in one place.
-        validation = self._receipt_service.validate_receipt(connection, receipt)
+        validation = validate_receipt_with_state(
+            self._receipt_service,
+            connection,
+            receipt,
+            parsed_manifest=parsed,
+            state=state,
+        )
         for reason in validation.reasons:
             if reason == REASON_MANIFEST_DIGEST_MISMATCH:
                 if REASON_RECEIPT_MANIFEST_DIGEST_MISMATCH not in reasons:

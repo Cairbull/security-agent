@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from security_agent.assessment.dto import AssessmentDraft
+from security_agent.assessment.fingerprint import PreparedInputFingerprint
 from security_agent.assessment.persistence import (
     AssessmentPersistenceService,
     PersistedAssessment,
@@ -73,8 +74,13 @@ class AssessmentNotificationIntegration:
         cve_id: str | None = None,
         source: str | None = None,
         inventory_snapshot_at: str | None = None,
+        prepared_fingerprint: PreparedInputFingerprint | None = None,
     ) -> AssessmentNotificationResult:
-        persisted = self._assessment_persistence.persist(connection, draft)
+        persisted = self._assessment_persistence.persist(
+            connection,
+            draft,
+            prepared_fingerprint=prepared_fingerprint,
+        )
         event = generate_notification_event(
             draft.assessment,
             input_fingerprint=persisted.input_fingerprint,
