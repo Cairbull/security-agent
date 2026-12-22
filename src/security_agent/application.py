@@ -690,7 +690,7 @@ def _shadow_validate_for_candidate(
         )
 
 
-def _ubuntu_assessment_outcome(result: UbuntuAssessmentResult) -> str | None:
+def _ubuntu_assessment_outcome(result: "UbuntuAssessmentResult") -> str | None:
     """Classify the full Assessment result for the shadow comparison.
 
     Returns ``None`` for an unknown skip reason: an unrecognized outcome is
