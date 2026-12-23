@@ -22,13 +22,17 @@ from security_agent.assessment.production_policy import (
     NGINX_SECURITY_SOURCE_CODE,
     NGINX_UPSTREAM_VERSION_SCHEME,
     NVD_EXTRACTOR_CODE,
+    NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS,
     NVD_SOURCE_CODE,
     NVD_SUPPORTED_PRODUCT_NAMES,
     OS_DISTRIBUTION_VERSION_SCHEME,
+    PRODUCT_ALIAS_RULESET_VERSION,
     PRODUCTION_ASSESSMENT_POLICY,
     PRODUCTION_INVENTORY_VERSION_SCHEMES,
     PRODUCTION_POLICY_VERSION,
+    PRODUCTION_SELECTION_ALIAS_RULES,
     PRODUCTION_VERSION_INTERPRETATION_POLICY,
+    SELECTION_ALIAS_RULESET_VERSION,
     UBUNTU_ASSESSMENT_ECOSYSTEM,
     UBUNTU_OVAL_EXTRACTOR_CODE,
     UBUNTU_OVAL_SOURCE_CODE,
@@ -48,7 +52,7 @@ def _rule(source_code, extractor_code, extractor_version="1"):
 
 
 def test_assessment_policy_matches_approved_matrix():
-    """C1: the approved v2 role matrix."""
+    """C1: the approved v3 role matrix."""
     nvd = _rule(NVD_SOURCE_CODE, NVD_EXTRACTOR_CODE)
     assert nvd.applicability is ExtractorApplicability.APPLICABLE
     assert nvd.semantic_role is ClaimSemanticRole.CONTEXTUAL_EVIDENCE
@@ -131,7 +135,7 @@ def test_interpretation_policy_has_only_the_ubuntu_range_dpkg_rule():
 
 
 def test_both_production_policies_share_one_version():
-    assert PRODUCTION_POLICY_VERSION == "assessment-production-v2"
+    assert PRODUCTION_POLICY_VERSION == "assessment-production-v3"
     assert PRODUCTION_ASSESSMENT_POLICY.policy_version == PRODUCTION_POLICY_VERSION
     assert (
         PRODUCTION_VERSION_INTERPRETATION_POLICY.policy_version == PRODUCTION_POLICY_VERSION
@@ -229,3 +233,26 @@ def test_matcher_ruleset_version_is_reported():
 def test_production_policy_is_an_immutable_configured_policy():
     assert isinstance(PRODUCTION_ASSESSMENT_POLICY, AssessmentPolicy)
     assert len(PRODUCTION_ASSESSMENT_POLICY.rules) == 4
+
+
+def test_production_selection_alias_is_exactly_the_approved_nvd_rule():
+    """C7: one selection-only alias; every other F5 product stays excluded."""
+    assert NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS.rule_id == "nvd-f5-nginx-open-source"
+    assert NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS.source_code == NVD_SOURCE_CODE
+    assert NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS.vendor == "f5"
+    assert NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS.product == "nginx_open_source"
+    assert NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS.canonical_product == "nginx"
+    assert PRODUCTION_SELECTION_ALIAS_RULES == (NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS,)
+    # The alias canonical product must already be in the NVD selection scope.
+    assert (
+        NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS.canonical_product
+        in NVD_SUPPORTED_PRODUCT_NAMES
+    )
+
+
+def test_selection_alias_ruleset_version_is_stable_and_separate():
+    """C8: the alias ruleset has its own version, distinct from the policy
+    version and from the ProductMatcher ruleset version."""
+    assert SELECTION_ALIAS_RULESET_VERSION == "selection-aliases-nvd-v1"
+    assert SELECTION_ALIAS_RULESET_VERSION != PRODUCTION_POLICY_VERSION
+    assert SELECTION_ALIAS_RULESET_VERSION != PRODUCT_ALIAS_RULESET_VERSION

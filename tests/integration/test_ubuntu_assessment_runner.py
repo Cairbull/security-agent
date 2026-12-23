@@ -28,6 +28,7 @@ from security_agent.vulnerability.models import (
     AffectedProductClaim,
     AffectedProductExtraction,
     Assessment,
+    AssessmentInput,
     Vulnerability,
     VulnerabilityIdentifier,
     VulnerabilitySourceRecord,
@@ -308,6 +309,7 @@ def _assessments(engine):
                 Assessment.id,
                 Assessment.status,
                 Assessment.reason_code,
+                Assessment.policy_version,
                 Assessment.decision_trace,
                 Assessment.input_fingerprint,
                 Assessment.supersedes_assessment_id,
@@ -1011,7 +1013,7 @@ def test_vulnerability_without_ubuntu_records_is_unknown(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# N: NVD Claims as CONTEXTUAL_EVIDENCE (policy v2)
+# N: NVD Claims as CONTEXTUAL_EVIDENCE (policy v3)
 # ---------------------------------------------------------------------------
 
 
@@ -1339,6 +1341,225 @@ def test_adding_an_nvd_claim_supersedes_the_previous_assessment(tmp_path):
         assert len(assessments) == 2
         assert assessments[1]["supersedes_assessment_id"] == first_assessment["id"]
         assert assessments[1]["input_fingerprint"] != first_assessment["input_fingerprint"]
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Selection alias: NVD raw f5:nginx_open_source enters as contextual evidence
+# ---------------------------------------------------------------------------
+
+EXCLUDED_F5_PRODUCTS = (
+    "nginx_plus",
+    "nginx_ingress_controller",
+    "nginx_gateway_fabric",
+    "nginx_instance_manager",
+    "nginx_modsecurity_waf",
+)
+
+
+def _assessment_inputs(engine, assessment_id):
+    with engine.connect() as connection:
+        return connection.execute(
+            select(
+                AssessmentInput.id,
+                AssessmentInput.input_type,
+                AssessmentInput.affected_product_claim_id,
+            )
+            .where(AssessmentInput.assessment_id == assessment_id)
+            .order_by(AssessmentInput.id)
+        ).mappings().all()
+
+
+def test_nvd_selection_alias_admits_only_the_exact_f5_raw_pair(tmp_path):
+    """N7: the alias admits f5:nginx_open_source only; other F5 products stay out."""
+    database = tmp_path / "n7.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id, identifier_id = _seed_vulnerability(
+                connection, cve_id="CVE-2026-91007"
+            )
+            ubuntu_record, ubuntu_revision, *_ = _seed_record(
+                connection,
+                source_code="ubuntu_oval_cve_resolute",
+                vulnerability_id=vulnerability_id,
+                identifier_id=identifier_id,
+                external_id="oval:com.ubuntu.resolute:def:7",
+            )
+            ubuntu_extraction = _seed_extraction(
+                connection,
+                record_id=ubuntu_record,
+                revision_id=ubuntu_revision,
+                extractor_code=UBUNTU_EXTRACTOR,
+                claims_count=1,
+            )
+            _seed_ubuntu_claims(
+                connection,
+                vulnerability_id=vulnerability_id,
+                record_id=ubuntu_record,
+                revision_id=ubuntu_revision,
+                extraction_id=ubuntu_extraction,
+                products=["nginx"],
+            )
+            nvd_record, nvd_revision, *_ = _seed_record(
+                connection,
+                source_code="nvd",
+                vulnerability_id=vulnerability_id,
+                identifier_id=identifier_id,
+                external_id="CVE-2026-91007",
+            )
+            nvd_claims = [{"vendor": "f5", "product": "nginx_open_source"}] + [
+                {"vendor": "f5", "product": product}
+                for product in EXCLUDED_F5_PRODUCTS
+            ]
+            nvd_extraction = _seed_extraction(
+                connection,
+                record_id=nvd_record,
+                revision_id=nvd_revision,
+                extractor_code=NVD_EXTRACTOR,
+                claims_count=len(nvd_claims),
+            )
+            claim_ids = []
+            for index, overrides in enumerate(nvd_claims):
+                claim_ids.append(
+                    _seed_nvd_claim(
+                        connection,
+                        vulnerability_id=vulnerability_id,
+                        record_id=nvd_record,
+                        revision_id=nvd_revision,
+                        extraction_id=nvd_extraction,
+                        source_locator="/configurations/0/nodes/{}/cpeMatch/0".format(index),
+                        configuration_context={"configuration_index": index},
+                        **overrides,
+                    )
+                )
+        _set_inventory(engine, nginx_version="1.2.3")
+
+        result = _run(database, vulnerability_id=vulnerability_id)
+        # The Ubuntu assertion still decides the verdict; the aliased NVD
+        # Claim is contextual evidence and never changes it.
+        assert result.status == "affected"
+        assert result.reason_code == "component_affected"
+
+        assessments = _assessments(engine)
+        assert len(assessments) == 1
+        stored = assessments[0]
+        trace = stored["decision_trace"]
+        assert stored["policy_version"] == "assessment-production-v3"
+        assert trace["scope"]["selection_alias_ruleset_version"] == (
+            "selection-aliases-nvd-v1"
+        )
+        assert tuple(trace["scope"]["selection_alias_rule_ids"]) == (
+            "nvd-f5-nginx-open-source",
+        )
+        rows = {row["source_code"]: row for row in trace["scope"]["records"]}
+        assert rows["nvd"]["stored_claims"] == 6
+        assert rows["nvd"]["selected_claims"] == 1
+        assert rows["nvd"]["excluded_claims"] == 0
+
+        # Only the aliased Claim became contextual evidence.
+        (nvd_claim,) = _trace_claims_by_role(trace)["contextual_evidence"]
+        assert nvd_claim["claim_id"] == claim_ids[0]
+        assert nvd_claim["outcome"] == "unknown"
+
+        # The aliased Claim entered assessment_input; no excluded F5 variant did.
+        inputs = _assessment_inputs(engine, stored["id"])
+        claim_inputs = {
+            row["affected_product_claim_id"]
+            for row in inputs
+            if row["input_type"] == "affected_product_claim"
+        }
+        assert claim_ids[0] in claim_inputs
+        for excluded_id in claim_ids[1:]:
+            assert excluded_id not in claim_inputs
+
+        # Raw Claim fields are preserved end to end: the stored row is unchanged.
+        with engine.connect() as connection:
+            raw = connection.execute(
+                select(
+                    AffectedProductClaim.vendor,
+                    AffectedProductClaim.product,
+                    AffectedProductClaim.cpe_2_3,
+                ).where(AffectedProductClaim.id == claim_ids[0])
+            ).one()
+        assert raw.vendor == "f5"
+        assert raw.product == "nginx_open_source"
+    finally:
+        engine.dispose()
+
+
+def test_nvd_alias_claim_enters_assessment_as_contextual_evidence(tmp_path):
+    """N8: an NVD-only vulnerability admits the aliased Claim, verdict stays unknown."""
+    database = tmp_path / "n8.sqlite3"
+    _upgrade(database)
+    from security_agent.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(database)
+    try:
+        with engine.begin() as connection:
+            vulnerability_id, identifier_id = _seed_vulnerability(
+                connection, cve_id="CVE-2026-91008"
+            )
+            record_id, revision_id, *_ = _seed_record(
+                connection,
+                source_code="nvd",
+                vulnerability_id=vulnerability_id,
+                identifier_id=identifier_id,
+                external_id="CVE-2026-91008",
+            )
+            nvd_claims = [{"vendor": "f5", "product": "nginx_open_source"}] + [
+                {"vendor": "f5", "product": product}
+                for product in EXCLUDED_F5_PRODUCTS
+            ]
+            extraction_id = _seed_extraction(
+                connection,
+                record_id=record_id,
+                revision_id=revision_id,
+                extractor_code=NVD_EXTRACTOR,
+                claims_count=len(nvd_claims),
+            )
+            claim_ids = []
+            for index, overrides in enumerate(nvd_claims):
+                claim_ids.append(
+                    _seed_nvd_claim(
+                        connection,
+                        vulnerability_id=vulnerability_id,
+                        record_id=record_id,
+                        revision_id=revision_id,
+                        extraction_id=extraction_id,
+                        source_locator="/configurations/0/nodes/{}/cpeMatch/0".format(index),
+                        configuration_context={"configuration_index": index},
+                        **overrides,
+                    )
+                )
+        _set_inventory(engine, nginx_version="1.2.3")
+
+        result = _run(database, vulnerability_id=vulnerability_id)
+        # Contextual evidence alone is insufficient applicability evidence.
+        assert result.status == "unknown"
+        assert result.reason_code == "component_unknown"
+
+        stored = _assessments(engine)[0]
+        trace = stored["decision_trace"]
+        rows = {row["source_code"]: row for row in trace["scope"]["records"]}
+        assert rows["nvd"]["stored_claims"] == 6
+        assert rows["nvd"]["selected_claims"] == 1
+        (nvd_claim,) = _trace_claims_by_role(trace)["contextual_evidence"]
+        assert nvd_claim["claim_id"] == claim_ids[0]
+        assert nvd_claim["outcome"] == "unknown"
+
+        inputs = _assessment_inputs(engine, stored["id"])
+        claim_inputs = {
+            row["affected_product_claim_id"]
+            for row in inputs
+            if row["input_type"] == "affected_product_claim"
+        }
+        assert claim_inputs == {claim_ids[0]}
+        assert _outbox(engine) == []
     finally:
         engine.dispose()
 

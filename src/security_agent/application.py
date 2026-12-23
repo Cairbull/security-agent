@@ -69,7 +69,9 @@ from security_agent.assessment.production_policy import (
     PRODUCTION_ASSESSMENT_POLICY,
     PRODUCTION_INVENTORY_VERSION_SCHEMES,
     PRODUCTION_POLICY_VERSION,
+    PRODUCTION_SELECTION_ALIAS_RULES,
     PRODUCTION_VERSION_INTERPRETATION_POLICY,
+    SELECTION_ALIAS_RULESET_VERSION,
     UBUNTU_ASSESSMENT_ECOSYSTEM,
     UBUNTU_OVAL_EXTRACTOR_CODE,
     UBUNTU_OVAL_SOURCE_CODE,
@@ -976,6 +978,7 @@ def _assess_ubuntu_vulnerability(
             extractor_version=extractor_version,
             ecosystem=_selection_ecosystem(extractor_code, extractor_version),
             product_names=_selection_product_names(extractor_code, extractor_version),
+            alias_rules=_selection_alias_rules(extractor_code, extractor_version),
         )
         for extractor_code, extractor_version in sorted(
             {
@@ -1156,6 +1159,10 @@ def _assess_ubuntu_vulnerability(
             ecosystem=UBUNTU_ASSESSMENT_ECOSYSTEM,
             product_names=UBUNTU_SUPPORTED_PRODUCT_NAMES,
             ubuntu_source_code=UBUNTU_OVAL_SOURCE_CODE,
+            selection_alias_rule_ids=tuple(
+                rule.rule_id for rule in PRODUCTION_SELECTION_ALIAS_RULES
+            ),
+            selection_alias_ruleset_version=SELECTION_ALIAS_RULESET_VERSION,
         ),
         policy_version=PRODUCTION_POLICY_VERSION,
         engine_version=__version__,
@@ -1248,6 +1255,15 @@ def _selection_product_names(
     return None
 
 
+def _selection_alias_rules(extractor_code: str, extractor_version: str):
+    # Alias matching additionally checks the record's actual source code, so
+    # a non-NVD source record reusing the extractor pair cannot inherit the
+    # NVD alias.
+    if _is_nvd_pair(NVD_SOURCE_CODE, extractor_code, extractor_version):
+        return PRODUCTION_SELECTION_ALIAS_RULES
+    return ()
+
+
 def _version_sources(
     coverage: SelectionCoverage, component_ref: InventoryComponentRef
 ) -> dict[tuple[int, InventoryComponentRef], InventoryVersionSource | None]:
@@ -1276,10 +1292,11 @@ def _deferred_source_tree_context(
     """Mint the fail-closed placeholder used while NVD tree wiring is deferred.
 
     NVD Claims are CONTEXTUAL_EVIDENCE: their own applicability already has to
-    be TRUE before the condition tree matters, and today it cannot be (no
-    alias rule). The leaf-less shape keeps the strict ``SOURCE_TREE``
-    invariants and yields ``claim_condition_leaf_missing`` if a future
-    applicability change ever reaches the condition gate.
+    be TRUE before the condition tree matters, and today it cannot be (the
+    selection alias does not add an NVD ProductMatcher alias rule). The
+    leaf-less shape keeps the strict ``SOURCE_TREE`` invariants and yields
+    ``claim_condition_leaf_missing`` if a future applicability change ever
+    reaches the condition gate.
     """
     return ClaimConditionContextResult(
         claim_id=provenance.claim_id,

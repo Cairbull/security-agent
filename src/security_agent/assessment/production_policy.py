@@ -10,11 +10,14 @@ Scope decisions encoded here (approved 2026-12):
 - Ubuntu OVAL Claims are ecosystem-scoped to ``ubuntu:26.04``. NGINX Security
   and CISA KEV Claims carry no ecosystem and stay excluded at Claim Selection
   with explicit reasons.
-- NVD Claims are selected without an ecosystem filter but product-scoped to
-  ``nginx``. They are CONTEXTUAL_EVIDENCE (policy v2): they never cast a
-  verdict vote, so CPE-only evidence cannot downgrade or override the Ubuntu
-  OVAL assertion. This is deliberate while no ``cpe-2.3`` comparator and no
-  NVD version interpretation rule exist.
+- NVD Claims are selected without an ecosystem filter and product-scoped to
+  ``nginx``. One explicit selection alias maps NVD raw CPE
+  ``f5:nginx_open_source`` to canonical ``nginx`` so those Claims enter
+  Assessment as contextual evidence; raw Claim fields are preserved and every
+  other F5 NGINX product stays excluded. They are CONTEXTUAL_EVIDENCE
+  (policy v3): they never cast a verdict vote, so CPE-only evidence cannot
+  downgrade or override the Ubuntu OVAL assertion. This is deliberate while no
+  ``cpe-2.3`` comparator and no NVD version interpretation rule exist.
 - Only the Inventory-supported ``nginx`` package is evaluated. Other Ubuntu
   package Claims (including nginx-source siblings such as nginx-common and
   nginx-core, and separate-source packages such as njs) are excluded at Claim
@@ -22,8 +25,9 @@ Scope decisions encoded here (approved 2026-12):
   from being reported when any Ubuntu Claim was excluded.
 - The Inventory alias rule matches the recorded package name exactly; variant
   packages (nginx-full, nginx-light, nginx-extras) stay UNKNOWN until an
-  explicit extension decision. No NVD alias rule is configured yet, so NVD
-  Claim identity stays ambiguous instead of being inferred.
+  explicit extension decision. The NVD selection alias is selection-only: no
+  NVD ProductMatcher rule is configured, so selected NVD Claim identity stays
+  ambiguous instead of being inferred.
 - ``dpkg`` is the only version scheme with a registered comparator. The
   upstream/OS-release schemes are placeholders without comparators: any
   accidental comparison fails closed as UNSUPPORTED_SCHEME.
@@ -36,6 +40,7 @@ from security_agent.assessment.assessment_policy import (
     AssessmentPolicy,
     SourceExtractorRule,
 )
+from security_agent.assessment.claim_selection import ClaimSelectionAliasRule
 from security_agent.assessment.claim_version_scope import (
     ScopeKind,
     VersionDomain,
@@ -61,7 +66,7 @@ from security_agent.vulnerability.ubuntu_oval_affected_products import (
     UBUNTU_OVAL_ECOSYSTEM,
 )
 
-PRODUCTION_POLICY_VERSION: Final = "assessment-production-v2"
+PRODUCTION_POLICY_VERSION: Final = "assessment-production-v3"
 
 NVD_SOURCE_CODE: Final = "nvd"
 NVD_EXTRACTOR_CODE: Final = "nvd-cpe"
@@ -89,6 +94,20 @@ UBUNTU_SUPPORTED_PRODUCT_NAMES: Final = frozenset({"nginx"})
 # NVD Claims are selected without an ecosystem filter, so the product scope is
 # what keeps NVD evidence bounded to the evaluated product.
 NVD_SUPPORTED_PRODUCT_NAMES: Final = frozenset({"nginx"})
+
+# Selection-only alias for the recorded NVD CPE product of F5's open-source
+# NGINX. It never rewrites raw Claim fields and never widens evaluation.
+NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS: Final = ClaimSelectionAliasRule(
+    rule_id="nvd-f5-nginx-open-source",
+    source_code=NVD_SOURCE_CODE,
+    vendor="f5",
+    product="nginx_open_source",
+    canonical_product="nginx",
+)
+PRODUCTION_SELECTION_ALIAS_RULES: Final = (
+    NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS,
+)
+SELECTION_ALIAS_RULESET_VERSION: Final = "selection-aliases-nvd-v1"
 
 # The Inventory snapshot must identify this distribution for the assessment to
 # run (no multi-distribution support).
@@ -221,6 +240,7 @@ __all__ = [
     "NGINX_UPSTREAM_VERSION_SCHEME",
     "NVD_EXTRACTOR_CODE",
     "NVD_EXTRACTOR_VERSION",
+    "NVD_NGINX_OPEN_SOURCE_SELECTION_ALIAS",
     "NVD_SOURCE_CODE",
     "NVD_SUPPORTED_PRODUCT_NAMES",
     "OS_DISTRIBUTION_VERSION_SCHEME",
@@ -228,7 +248,9 @@ __all__ = [
     "PRODUCTION_ASSESSMENT_POLICY",
     "PRODUCTION_INVENTORY_VERSION_SCHEMES",
     "PRODUCTION_POLICY_VERSION",
+    "PRODUCTION_SELECTION_ALIAS_RULES",
     "PRODUCTION_VERSION_INTERPRETATION_POLICY",
+    "SELECTION_ALIAS_RULESET_VERSION",
     "UBUNTU_ASSESSMENT_ECOSYSTEM",
     "UBUNTU_NGINX_CLAIM_ALIAS_RULE",
     "UBUNTU_OVAL_EXTRACTOR_CODE",

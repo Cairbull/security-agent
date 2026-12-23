@@ -550,3 +550,95 @@ def test_builder_rejects_invalid_inputs():
             stored_claims=None,
             selected_claim_ids=(),
         )
+
+
+# ---------------------------------------------------------------------------
+# Scope alias metadata (selection alias trace keys)
+# ---------------------------------------------------------------------------
+
+
+def test_default_scope_reports_empty_alias_metadata():
+    """D7: a scope without alias rules records the empty defaults in the trace."""
+    aggregation, ref = _chain(ClaimOutcome.AFFECTED)
+    result = _build(aggregation, (_facts(stored=1, selected_ids=(101,)),), component_ref=ref)
+    scope_trace = result.draft.assessment.decision_trace["scope"]
+    assert scope_trace["selection_alias_ruleset_version"] is None
+    assert tuple(scope_trace["selection_alias_rule_ids"]) == ()
+
+
+def test_scope_alias_metadata_is_recorded_in_trace():
+    """D8: configured alias rule IDs and ruleset version survive into the trace."""
+    aggregation, ref = _chain(ClaimOutcome.AFFECTED)
+    scope = UbuntuAssessmentScope(
+        ecosystem="ubuntu:26.04",
+        product_names=frozenset({"nginx"}),
+        ubuntu_source_code=UBUNTU_SOURCE,
+        selection_alias_rule_ids=("nvd-f5-nginx-open-source",),
+        selection_alias_ruleset_version="selection-aliases-nvd-v1",
+    )
+    result = build_ubuntu_assessment_draft(
+        aggregation=aggregation,
+        component_ref=InventoryComponentRef(44, "nginx", False, SNAPSHOT_ID),
+        component_presence=InventoryPresence.PRESENT,
+        record_facts=(_facts(stored=1, selected_ids=(101,)),),
+        scope=scope,
+        policy_version=POLICY_VERSION,
+        engine_version="test-engine",
+        evaluated_at=EVALUATED_AT,
+        supersedes_assessment_id=None,
+    )
+    scope_trace = result.draft.assessment.decision_trace["scope"]
+    assert scope_trace["selection_alias_ruleset_version"] == "selection-aliases-nvd-v1"
+    assert tuple(scope_trace["selection_alias_rule_ids"]) == (
+        "nvd-f5-nginx-open-source",
+    )
+
+
+def test_scope_rejects_invalid_alias_metadata():
+    """D9: alias rule IDs and ruleset version are paired, typed, unique text."""
+    with pytest.raises(ValueError, match="must be provided together"):
+        UbuntuAssessmentScope(
+            ecosystem="ubuntu:26.04",
+            product_names=frozenset({"nginx"}),
+            ubuntu_source_code=UBUNTU_SOURCE,
+            selection_alias_rule_ids=("nvd-f5-nginx-open-source",),
+        )
+    with pytest.raises(ValueError, match="must be provided together"):
+        UbuntuAssessmentScope(
+            ecosystem="ubuntu:26.04",
+            product_names=frozenset({"nginx"}),
+            ubuntu_source_code=UBUNTU_SOURCE,
+            selection_alias_ruleset_version="selection-aliases-nvd-v1",
+        )
+    with pytest.raises(ValueError, match="must be a tuple"):
+        UbuntuAssessmentScope(
+            ecosystem="ubuntu:26.04",
+            product_names=frozenset({"nginx"}),
+            ubuntu_source_code=UBUNTU_SOURCE,
+            selection_alias_rule_ids=["nvd-f5-nginx-open-source"],
+            selection_alias_ruleset_version="selection-aliases-nvd-v1",
+        )
+    with pytest.raises(ValueError, match="must be unique"):
+        UbuntuAssessmentScope(
+            ecosystem="ubuntu:26.04",
+            product_names=frozenset({"nginx"}),
+            ubuntu_source_code=UBUNTU_SOURCE,
+            selection_alias_rule_ids=("dup", "dup"),
+            selection_alias_ruleset_version="selection-aliases-nvd-v1",
+        )
+    with pytest.raises(ValueError, match="non-empty text"):
+        UbuntuAssessmentScope(
+            ecosystem="ubuntu:26.04",
+            product_names=frozenset({"nginx"}),
+            ubuntu_source_code=UBUNTU_SOURCE,
+            selection_alias_rule_ids=(" ",),
+            selection_alias_ruleset_version="selection-aliases-nvd-v1",
+        )
+    with pytest.raises(ValueError, match="non-empty text"):
+        UbuntuAssessmentScope(
+            ecosystem="ubuntu:26.04",
+            product_names=frozenset({"nginx"}),
+            ubuntu_source_code=UBUNTU_SOURCE,
+            selection_alias_rule_ids=("nvd-f5-nginx-open-source",),
+            selection_alias_ruleset_version=" ",
+        )

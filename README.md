@@ -12,13 +12,18 @@ third-party systems.
 
 ## Current implementation status
 
-Version `1.1.3` is the target release prepared in this repository; its image
-**has not been built and it has not been deployed**. The owner reports that
-production currently runs `1.1.2`; that report is not independently verified,
-and the production database revision is not verified — do not assume
-`0019_assessment_state_receipts` has been applied. The production Compose file
-pins `security-agent:1.1.3`, while the local `compose.yaml` remains
-`security-agent:local`. Keep the previous `1.1.2` image for rollback if
+Version `1.1.4` is the current release: it contains Assessment Policy v3 with
+the NVD selection alias `f5:nginx_open_source → nginx` (see
+[CHANGELOG.md](CHANGELOG.md)). Its image `security-agent:1.1.4` was built
+locally for `linux/amd64` and verified, but it **has not been deployed**: the
+production Compose file on the VPS is not updated by this repository change.
+The owner reports that production currently runs `1.1.2`; that report is not
+independently verified (a local production DB copy shows Assessment rows
+written by `1.1.3` code on 2026-12-22…23), and the production database
+revision is not verified — do not assume `0019_assessment_state_receipts` has
+been applied. The repository `compose.production.yaml` pins
+`security-agent:1.1.4`, while the local `compose.yaml` remains
+`security-agent:local`. Keep the previous verified image for rollback if
 needed, noting the Outbox v1/v2 duplicate-notification rollback risk described
 in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
@@ -34,8 +39,12 @@ Implemented in the current source tree:
   receipt-aware reuse/renewal gate and Outbox notification identity v2. The
   prefilter is enabled by default since Stage 5; explicit
   `SECURITY_AGENT_ASSESSMENT_PREFILTER_ENABLED=false` restores Stage 2 shadow
-  validation and the full Assessment path. The first successful `1.1.3` run
-  is expected to refresh stale receipts once with successor Assessments.
+  validation and the full Assessment path. The first successful run of a new
+  build is expected to refresh stale receipts once with successor
+  Assessments.
+- Assessment Policy v3: the NVD selection alias `f5:nginx_open_source →
+  nginx` (selection-only, raw Claim fields preserved, NVD stays
+  non-voting contextual evidence); see [CHANGELOG.md](CHANGELOG.md).
 - Consistent SQLite backup and verification
   (`security-agent backup run` / `backup verify`).
 - The Ubuntu OVAL sync CLI (`security-agent sync ubuntu_oval`).
@@ -44,7 +53,9 @@ Not enabled or not deployed:
 
 - The `ubuntu_oval_cve_resolute` source is registered but **disabled by
   default**; enabling sources is an explicit operator action.
-- The `1.1.3` container image has not been built or deployed.
+- The `1.1.4` container image has been built locally (`linux/amd64`) and
+  verified but **has not been deployed**; the production VPS Compose pin is
+  not updated by this repository change.
 - Backup scheduling/cadence, offsite copies, RPO/RTO decisions and systemd
   timers beyond the in-repo Telegram delivery units remain open.
 

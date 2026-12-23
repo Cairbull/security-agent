@@ -34,7 +34,7 @@ Stores source metadata and sync state; no network, parsing, vulnerability creati
 - HTTP 500/502/503/504 → `CollectorNetworkError` (Engine retry); 404 and others → `CollectorResponseError`.
 - Offset pagination may skip/repeat when results change (see SYNC_ENGINE.md).
 - Optional `NVD_API_KEY`, sent as `apiKey` header; never in Git.
-- Role: raw CVE data and enrichment, not sole proof of applicability. In the assessment pipeline (policy v2) NVD Claims are selected without an ecosystem filter but product-scoped to `nginx`, and contribute only as `CONTEXTUAL_EVIDENCE`: they never cast a verdict vote. Without an NVD alias rule their product identity remains ambiguous and their condition tree is not evaluated (leaf-less, fail-closed context). NVD alias rules, the CPE interpretation rule and comparator are deferred decisions.
+- Role: raw CVE data and enrichment, not sole proof of applicability. In the assessment pipeline (policy v3) NVD Claims are selected without an ecosystem filter but product-scoped to `nginx`, and contribute only as `CONTEXTUAL_EVIDENCE`: they never cast a verdict vote. One selection-only alias maps NVD raw `f5:nginx_open_source` to canonical `nginx` so those Claims enter Assessment as contextual evidence with raw fields preserved; no NVD ProductMatcher rule exists, so a selected NVD Claim's product identity remains ambiguous and its condition tree is not evaluated (leaf-less, fail-closed context). NVD ProductMatcher alias rules, the CPE interpretation rule and comparator are deferred decisions.
 
 ## CISA KEV — `CisaKevCollector`
 

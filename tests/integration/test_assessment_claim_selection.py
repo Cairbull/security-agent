@@ -4,6 +4,7 @@ import pytest
 from sqlalchemy import insert, select
 
 from security_agent.assessment.claim_selection import (
+    ClaimSelectionAliasRule,
     ClaimSelectionIntegrityError,
     ClaimSelectionPolicy,
 )
@@ -133,6 +134,12 @@ def _create_claim(
     locator,
     ecosystem=None,
     product="product",
+    vendor="vendor",
+    cpe_2_3=None,
+    version_scheme=None,
+    version_expression=None,
+    lower_version=None,
+    upper_version=None,
 ):
     return connection.execute(
         insert(AffectedProductClaim.__table__)
@@ -141,10 +148,15 @@ def _create_claim(
             source_record_id=source_record_id,
             source_record_revision_id=revision_id,
             extraction_id=extraction_id,
-            vendor="vendor",
+            vendor=vendor,
             product=product,
             vulnerable=True,
+            cpe_2_3=cpe_2_3,
             ecosystem=ecosystem,
+            version_scheme=version_scheme,
+            version_expression=version_expression,
+            lower_version=lower_version,
+            upper_version=upper_version,
             parser_status="parsed",
             source_locator=locator,
             configuration_context={"path": ["configuration", 0]},
@@ -156,11 +168,15 @@ def _create_claim(
 
 
 def _seed_vulnerability(engine):
+    return _seed_vulnerability_with_source(engine, "nvd", "10001")
+
+
+def _seed_vulnerability_with_source(engine, source_code, token):
     with engine.begin() as connection:
         source_id = connection.execute(
-            select(Source.id).where(Source.code == "nvd")
+            select(Source.id).where(Source.code == source_code)
         ).scalar_one()
-        vulnerability_id, identifier_id = _create_vulnerability(connection, token="10001")
+        vulnerability_id, identifier_id = _create_vulnerability(connection, token=token)
         return source_id, vulnerability_id, identifier_id
 
 
@@ -172,6 +188,7 @@ def _select(
     extractor_version=VERSION,
     ecosystem=None,
     product_names=None,
+    alias_rules=(),
 ):
     with engine.connect() as connection:
         with connection.begin():
@@ -182,6 +199,7 @@ def _select(
                 extractor_version=extractor_version,
                 ecosystem=ecosystem,
                 product_names=product_names,
+                alias_rules=alias_rules,
             )
 
 
@@ -1012,3 +1030,329 @@ def test_nonexistent_vulnerability_is_an_integrity_error(inventory_engine):
                     extractor_code=EXTRACTOR,
                     extractor_version=VERSION,
                 )
+
+
+# ---------------------------------------------------------------------------
+# Selection alias rules (Claim Selection only; raw Claim fields preserved)
+# ---------------------------------------------------------------------------
+
+ALIAS = ClaimSelectionAliasRule(
+    rule_id="alias-f5-nginx-open-source",
+    source_code="nvd",
+    vendor="f5",
+    product="nginx_open_source",
+    canonical_product="nginx",
+)
+
+EXCLUDED_F5_PRODUCTS = (
+    "nginx_plus",
+    "nginx_ingress_controller",
+    "nginx_gateway_fabric",
+    "nginx_instance_manager",
+    "nginx_modsecurity_waf",
+)
+
+
+def _seed_alias_case(engine, source_code, token, claims):
+    """Seed one record with raw (locator, vendor, product) Claims.
+
+    ``claims`` maps a source locator to a ``(vendor, product)`` pair.
+    """
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability_with_source(
+        engine, source_code, token
+    )
+    with engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="selection-alias-{}".format(token),
+            revisions=(1,),
+        )
+        extraction_id = _create_extraction(
+            connection,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            claims_count=len(claims),
+        )
+        claim_ids = {}
+        for locator, (vendor, product) in claims.items():
+            claim_ids[product] = _create_claim(
+                connection,
+                vulnerability_id=vulnerability_id,
+                source_record_id=record_id,
+                revision_id=revisions[1],
+                extraction_id=extraction_id,
+                locator=locator,
+                ecosystem=None,
+                vendor=vendor,
+                product=product,
+            )
+    return vulnerability_id, claim_ids
+
+
+def test_alias_selects_exact_raw_pair_and_preserves_raw_claim_fields(inventory_engine):
+    """B1: the exact aliased raw pair enters selection with raw fields intact."""
+    vulnerability_id, claim_ids = _seed_alias_case(
+        inventory_engine,
+        "nvd",
+        "20001",
+        {
+            "/configurations/0/cpeMatch/0": ("f5", "nginx_open_source"),
+            "/configurations/0/cpeMatch/1": ("f5", "nginx_plus"),
+        },
+    )
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        product_names=frozenset({"nginx"}),
+        alias_rules=(ALIAS,),
+    )
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert [claim.claim_id for claim in record.selected_claims] == [
+        claim_ids["nginx_open_source"]
+    ]
+    # Raw Claim fields are never rewritten by the alias.
+    selected = record.selected_claims[0].claim
+    assert selected.vendor == "f5"
+    assert selected.product == "nginx_open_source"
+    assert selected.ecosystem is None
+    assert result.selection_complete is True
+    assert result.has_current_claims is True
+
+
+def test_alias_preserves_raw_cpe_and_version_fields(inventory_engine):
+    """B2: alias selection carries raw cpe/version provenance unchanged."""
+    source_id, vulnerability_id, identifier_id = _seed_vulnerability_with_source(
+        inventory_engine, "nvd", "20002"
+    )
+    cpe = "cpe:2.3:a:f5:nginx_open_source:*:*:*:*:*:*:*:*"
+    with inventory_engine.begin() as connection:
+        record_id, revisions = _create_record(
+            connection,
+            source_id=source_id,
+            vulnerability_id=vulnerability_id,
+            identifier_id=identifier_id,
+            external_id="selection-alias-raw-fields",
+            revisions=(1,),
+        )
+        extraction_id = _create_extraction(
+            connection, source_record_id=record_id, revision_id=revisions[1], claims_count=1
+        )
+        claim_id = _create_claim(
+            connection,
+            vulnerability_id=vulnerability_id,
+            source_record_id=record_id,
+            revision_id=revisions[1],
+            extraction_id=extraction_id,
+            locator="/configurations/0/cpeMatch/0",
+            vendor="f5",
+            product="nginx_open_source",
+            cpe_2_3=cpe,
+            version_scheme="cpe-2.3",
+            version_expression="1.2.3",
+            lower_version="1.0",
+            upper_version="1.2.4",
+        )
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        product_names=frozenset({"nginx"}),
+        alias_rules=(ALIAS,),
+    )
+    (selected,) = result.source_records[0].selected_claims
+    assert selected.claim_id == claim_id
+    assert selected.claim.cpe_2_3 == cpe
+    assert selected.claim.version_scheme == "cpe-2.3"
+    assert selected.claim.version_expression == "1.2.3"
+    assert selected.claim.lower_version == "1.0"
+    assert selected.claim.upper_version == "1.2.4"
+
+
+def test_alias_requires_exact_source_code(inventory_engine):
+    """B3: a non-NVD source record with the same raw pair is not aliased."""
+    vulnerability_id, claim_ids = _seed_alias_case(
+        inventory_engine,
+        "nginx_security",
+        "20003",
+        {"/advisory/0": ("f5", "nginx_open_source")},
+    )
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        product_names=frozenset({"nginx"}),
+        alias_rules=(ALIAS,),
+    )
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert (
+        record.selection_reason.value
+        == "extraction_completed_with_no_matching_product_claims"
+    )
+    assert record.selected_claims == ()
+    assert result.selection_complete is True
+    assert result.has_current_claims is False
+
+
+def test_alias_matches_case_and_whitespace_normalized(inventory_engine):
+    """B4: vendor, raw product and canonical product are strip+casefold matched."""
+    vulnerability_id, claim_ids = _seed_alias_case(
+        inventory_engine,
+        "nvd",
+        "20004",
+        {"/configurations/0/cpeMatch/0": (" F5 ", " Nginx_Open_Source ")},
+    )
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        product_names=frozenset({" NGINX "}),
+        alias_rules=(
+            ClaimSelectionAliasRule(
+                rule_id="alias-normalized",
+                source_code="nvd",
+                vendor="F5",
+                product="NGINX_OPEN_SOURCE",
+                canonical_product=" Nginx ",
+            ),
+        ),
+    )
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert [claim.claim_id for claim in record.selected_claims] == [
+        claim_ids[" Nginx_Open_Source "]
+    ]
+
+
+@pytest.mark.parametrize("product", EXCLUDED_F5_PRODUCTS)
+def test_alias_excludes_every_other_f5_product(inventory_engine, product):
+    """B5: only nginx_open_source is aliased; other F5 products stay excluded."""
+    vulnerability_id, _ = _seed_alias_case(
+        inventory_engine,
+        "nvd",
+        "20005",
+        {"/configurations/0/cpeMatch/0": ("f5", product)},
+    )
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        product_names=frozenset({"nginx"}),
+        alias_rules=(ALIAS,),
+    )
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert record.selection_reason.value == "extraction_completed_with_no_matching_product_claims"
+    assert record.selected_claims == ()
+
+
+@pytest.mark.parametrize(
+    "vendor, product",
+    [
+        ("f5", "nginx_open_source_v2"),       # prefix of the aliased product
+        ("f5", "nginx_open_source_legacy"),   # suffix/partial match
+        ("f5x", "nginx_open_source"),         # wrong vendor
+        ("nginx", "nginx_open_source"),       # swapped vendor/product
+        ("f5", "nginx_open_source_"),         # near-miss trailing separator
+    ],
+)
+def test_alias_requires_exact_pair_no_prefix_or_partial_match(inventory_engine, vendor, product):
+    """B6: matching is exact on the raw pair; no prefix/partial/wrong-vendor."""
+    vulnerability_id, _ = _seed_alias_case(
+        inventory_engine,
+        "nvd",
+        "20006",
+        {"/configurations/0/cpeMatch/0": (vendor, product)},
+    )
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        product_names=frozenset({"nginx"}),
+        alias_rules=(ALIAS,),
+    )
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert record.selected_claims == ()
+
+
+def test_alias_requires_canonical_product_in_active_scope(inventory_engine):
+    """B7: an alias whose canonical product is not in scope never applies."""
+    vulnerability_id, _ = _seed_alias_case(
+        inventory_engine,
+        "nvd",
+        "20007",
+        {"/configurations/0/cpeMatch/0": ("f5", "nginx_open_source")},
+    )
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        product_names=frozenset({"http_server"}),
+        alias_rules=(ALIAS,),
+    )
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.COMPLETED_EMPTY
+    assert record.selected_claims == ()
+
+
+def test_alias_is_inert_without_product_scope(inventory_engine):
+    """B8: product_names=None preserves the legacy unfiltered selection."""
+    vulnerability_id, claim_ids = _seed_alias_case(
+        inventory_engine,
+        "nvd",
+        "20008",
+        {
+            "/configurations/0/cpeMatch/0": ("f5", "nginx_open_source"),
+            "/configurations/0/cpeMatch/1": ("f5", "nginx_plus"),
+        },
+    )
+    result = _select(
+        inventory_engine,
+        vulnerability_id,
+        alias_rules=(ALIAS,),
+    )
+    record = result.source_records[0]
+    assert record.selection_status is SelectionStatus.SELECTED
+    assert sorted(claim.claim_id for claim in record.selected_claims) == sorted(
+        claim_ids.values()
+    )
+
+
+def test_alias_rejects_invalid_rule_values(inventory_engine):
+    """B9: alias rules are validated as configuration before selection."""
+    _, vulnerability_id, _ = _seed_vulnerability(inventory_engine)
+    with inventory_engine.connect() as connection:
+        with pytest.raises(ValueError, match="must be non-empty text"):
+            ClaimSelectionAliasRule(
+                rule_id="alias-blank",
+                source_code="nvd",
+                vendor="f5",
+                product=" ",
+                canonical_product="nginx",
+            )
+        with pytest.raises(ValueError, match="tuple"):
+            ClaimSelectionPolicy().select(
+                connection,
+                vulnerability_id=vulnerability_id,
+                extractor_code=EXTRACTOR,
+                extractor_version=VERSION,
+                product_names=frozenset({"nginx"}),
+                alias_rules=[ALIAS],
+            )
+        with pytest.raises(ValueError, match="ClaimSelectionAliasRule values"):
+            ClaimSelectionPolicy().select(
+                connection,
+                vulnerability_id=vulnerability_id,
+                extractor_code=EXTRACTOR,
+                extractor_version=VERSION,
+                product_names=frozenset({"nginx"}),
+                alias_rules=("not-a-rule",),
+            )
+        with pytest.raises(ValueError, match="rule_id must be unique"):
+            ClaimSelectionPolicy().select(
+                connection,
+                vulnerability_id=vulnerability_id,
+                extractor_code=EXTRACTOR,
+                extractor_version=VERSION,
+                product_names=frozenset({"nginx"}),
+                alias_rules=(ALIAS, ALIAS),
+            )

@@ -1,5 +1,7 @@
 """Database-backed Claim Selection Policy v1."""
 
+from dataclasses import dataclass
+
 from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
@@ -20,11 +22,34 @@ from security_agent.vulnerability.models import (
     Vulnerability,
     VulnerabilitySourceRecord,
 )
-from security_agent.sources.models import SourceRecordRevision
+from security_agent.sources.models import Source, SourceRecord, SourceRecordRevision
 
 
 class ClaimSelectionIntegrityError(RuntimeError):
     """Stored extraction metadata does not match its Claims."""
+
+
+@dataclass(frozen=True)
+class ClaimSelectionAliasRule:
+    """Explicit per-source alias applied only at Claim Selection.
+
+    Raw Claim fields are never rewritten. The rule maps a source-specific raw
+    ``(vendor, product)`` pair to a canonical product name that must already be
+    in the active product scope. Matching is exact on ``source_code`` and
+    normalized (strip + casefold) on vendor, product and canonical product.
+    """
+
+    rule_id: str
+    source_code: str
+    vendor: str
+    product: str
+    canonical_product: str
+
+    def __post_init__(self) -> None:
+        for name in ("rule_id", "source_code", "vendor", "product", "canonical_product"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("{} must be non-empty text.".format(name))
 
 
 class ClaimSelectionPolicy:
@@ -37,7 +62,9 @@ class ClaimSelectionPolicy:
     the extraction is selected (legacy behavior). An optional ``product_names``
     scope additionally restricts selection to Claims whose stored product
     matches one of the case-insensitive product names; it is applied after the
-    ecosystem filter and never widens it.
+    ecosystem filter and never widens it. Optional ``alias_rules`` expand that
+    product match only for the exact source code of each record and only when
+    the alias canonical product is already in ``product_names``.
     """
 
     def select(
@@ -49,6 +76,7 @@ class ClaimSelectionPolicy:
         extractor_version: str,
         ecosystem: str | None = None,
         product_names: frozenset[str] | None = None,
+        alias_rules: tuple[ClaimSelectionAliasRule, ...] = (),
     ) -> ClaimSelectionResult:
         _validate_inputs(
             connection,
@@ -57,6 +85,7 @@ class ClaimSelectionPolicy:
             extractor_version,
             ecosystem=ecosystem,
             product_names=product_names,
+            alias_rules=alias_rules,
         )
         normalized_products: frozenset[str] | None = None
         if product_names is not None:
@@ -71,6 +100,8 @@ class ClaimSelectionPolicy:
 
         correlation = VulnerabilitySourceRecord.__table__
         revision = SourceRecordRevision.__table__
+        source_record = SourceRecord.__table__
+        source = Source.__table__
         latest_numbers = (
             select(
                 correlation.c.source_record_id,
@@ -91,6 +122,7 @@ class ClaimSelectionPolicy:
                 latest_numbers.c.source_record_id,
                 revision.c.id.label("revision_id"),
                 revision.c.revision_number,
+                source.c.code.label("source_code"),
             )
             .select_from(
                 latest_numbers.join(
@@ -98,6 +130,11 @@ class ClaimSelectionPolicy:
                     (revision.c.source_record_id == latest_numbers.c.source_record_id)
                     & (revision.c.revision_number == latest_numbers.c.latest_revision_number),
                 )
+                .join(
+                    source_record,
+                    source_record.c.id == latest_numbers.c.source_record_id,
+                )
+                .join(source, source.c.id == source_record.c.source_id)
             )
             .order_by(latest_numbers.c.source_record_id)
         ).mappings().all()
@@ -109,12 +146,14 @@ class ClaimSelectionPolicy:
                     connection,
                     vulnerability_id=vulnerability_id,
                     source_record_id=latest["source_record_id"],
+                    source_code=latest["source_code"],
                     revision_id=latest["revision_id"],
                     revision_number=latest["revision_number"],
                     extractor_code=extractor_code,
                     extractor_version=extractor_version,
                     ecosystem=ecosystem,
                     product_names=normalized_products,
+                    alias_rules=alias_rules,
                 )
             )
 
@@ -133,12 +172,14 @@ class ClaimSelectionPolicy:
         *,
         vulnerability_id: int,
         source_record_id: int,
+        source_code: str,
         revision_id: int,
         revision_number: int,
         extractor_code: str,
         extractor_version: str,
         ecosystem: str | None,
         product_names: frozenset[str] | None,
+        alias_rules: tuple[ClaimSelectionAliasRule, ...],
     ) -> SourceRecordSelectionResult:
         extraction = AffectedProductExtraction.__table__
         extraction_row = connection.execute(
@@ -195,10 +236,22 @@ class ClaimSelectionPolicy:
         if product_names is not None:
             # Product scope is applied after the ecosystem filter and matched
             # case-insensitively; a Claim without a product name never matches.
+            # Aliases only widen the match for their exact source code and a
+            # canonical product that is already in the active scope.
+            applicable_aliases = tuple(
+                rule
+                for rule in alias_rules
+                if rule.source_code == source_code
+                and rule.canonical_product.strip().casefold() in product_names
+            )
             selected_rows = tuple(
                 row
                 for row in claim_rows
-                if _normalize_product_name(row["product"]) in product_names
+                if _matches_product_scope(
+                    row,
+                    product_names=product_names,
+                    alias_rules=applicable_aliases,
+                )
             )
         selected_claims = tuple(
             _to_selected_claim(row) for row in selected_rows
@@ -244,6 +297,7 @@ def _validate_inputs(
     *,
     ecosystem: object = None,
     product_names: object = None,
+    alias_rules: object = (),
 ) -> None:
     if not isinstance(connection, Connection):
         raise TypeError("connection must be a SQLAlchemy Connection.")
@@ -265,6 +319,15 @@ def _validate_inputs(
         for value in product_names:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("product_names members must be non-empty text.")
+    if not isinstance(alias_rules, tuple):
+        raise ValueError("alias_rules must be a tuple of ClaimSelectionAliasRule.")
+    seen_rule_ids: set[str] = set()
+    for rule in alias_rules:
+        if not isinstance(rule, ClaimSelectionAliasRule):
+            raise ValueError("alias_rules must contain ClaimSelectionAliasRule values.")
+        if rule.rule_id in seen_rule_ids:
+            raise ValueError("alias_rules rule_id must be unique.")
+        seen_rule_ids.add(rule.rule_id)
 
 
 def _normalize_product_name(value: object) -> str | None:
@@ -272,6 +335,29 @@ def _normalize_product_name(value: object) -> str | None:
         return None
     normalized = value.strip().casefold()
     return normalized or None
+
+
+def _matches_product_scope(
+    row,
+    *,
+    product_names: frozenset[str],
+    alias_rules: tuple[ClaimSelectionAliasRule, ...],
+) -> bool:
+    product = _normalize_product_name(row["product"])
+    if product is None:
+        return False
+    if product in product_names:
+        return True
+    if not alias_rules:
+        return False
+    vendor = _normalize_product_name(row["vendor"])
+    if vendor is None:
+        return False
+    return any(
+        vendor == rule.vendor.strip().casefold()
+        and product == rule.product.strip().casefold()
+        for rule in alias_rules
+    )
 
 
 def _to_selected_claim(row) -> SelectedClaim:

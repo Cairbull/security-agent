@@ -5,6 +5,58 @@ deployment status: whether anything has been deployed, and which operations
 decisions are still open, stays in [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)
 and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
+## [1.1.4] — Assessment Policy v3 with the NVD selection alias
+
+Prepared 2026-12-24. Version metadata reports `1.1.4`
+(`src/security_agent/__init__.py`, the single source of truth; packaging
+metadata and `security-agent --version` derive from it). The
+`compose.production.yaml` image pin is updated to `security-agent:1.1.4` in
+this repository; the file on the production VPS is not updated by this change
+and no deployment has occurred. The image `security-agent:1.1.4` was built
+locally for `linux/amd64` and verified (version, policy constants, alias
+rules); it has not been transferred to or run on any VPS. No migration or
+dependency change: the schema head remains `0019_assessment_state_receipts`.
+
+### Added
+
+- **Assessment Policy v3** (`assessment/production_policy.py`):
+  `PRODUCTION_POLICY_VERSION = "assessment-production-v3"`. The policy bump
+  changes NVD Claim applicability semantics, so `StoredResultIntegrityValidator`
+  rejects prior-v2 chain heads as `policy_version_incompatible` and the first
+  run for an affected vulnerability persists a conservative successor
+  Assessment instead of reusing the old result; historical Assessments and
+  receipts are never modified (insert-only behind their triggers).
+- **NVD selection alias** (`assessment/claim_selection.py`,
+  `assessment/production_policy.py`): `ClaimSelectionAliasRule` widens the
+  Claim Selection product scope for one explicit rule
+  `nvd-f5-nginx-open-source` — source `nvd`, raw vendor `f5`, raw product
+  `nginx_open_source`, canonical product `nginx` — and only when the
+  canonical product is already in the active scope and the record's exact
+  source code matches. Raw Claim fields (vendor, product, `cpe_2_3`,
+  ecosystem, version fields) are never rewritten. Every other F5 NGINX
+  product (`nginx_plus`, `nginx_ingress_controller`, `nginx_gateway_fabric`,
+  `nginx_instance_manager`, `nginx_modsecurity_waf`) and prefix/partial
+  matches stay excluded. NVD remains `CONTEXTUAL_EVIDENCE`: selected NVD
+  Claims enter Assessment as non-voting contextual evidence; no NVD
+  ProductMatcher alias exists, so Claim identity stays ambiguous.
+- **Selection alias trace/versioning**: `SELECTION_ALIAS_RULESET_VERSION =
+  "selection-aliases-nvd-v1"`; the draft decision trace records
+  `scope.selection_alias_ruleset_version` and `scope.selection_alias_rule_ids`
+  (`assessment/assessment_draft_builder.py`, backward-compatible optional
+  fields on `UbuntuAssessmentScope`).
+
+### Notes
+
+- The version bump and the changed assessment sources change the runtime
+  semantics identity digest, so the first successful run after deployment is
+  expected to perform a conservative one-time successor refresh of stale
+  receipts (same mechanism as the documented `1.1.3` refresh).
+- Mass reassessment is not required for correctness: v2 heads remain valid
+  history and v3 successors are created lazily when a vulnerability is
+  re-assessed (post-sync phase or manual `assess`).
+- Outbox behaviour is unchanged: `unknown`/`not_affected` produce no events;
+  successors with notification-equivalent content are suppressed.
+
 ## [1.1.3] — release preparation, not yet deployed
 
 Prepared 2026-12-22. This entry describes Stage 1–5 Assessment state

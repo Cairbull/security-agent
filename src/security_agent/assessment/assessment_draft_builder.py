@@ -115,6 +115,8 @@ class UbuntuAssessmentScope:
     ecosystem: str
     product_names: frozenset[str]
     ubuntu_source_code: str
+    selection_alias_rule_ids: tuple[str, ...] = ()
+    selection_alias_ruleset_version: str | None = None
 
     def __post_init__(self) -> None:
         _require_text(self.ecosystem, "ecosystem")
@@ -123,6 +125,26 @@ class UbuntuAssessmentScope:
             raise ValueError("product_names must be a non-empty frozenset.")
         for name in self.product_names:
             _require_text(name, "product_names member")
+        if not isinstance(self.selection_alias_rule_ids, tuple):
+            raise ValueError("selection_alias_rule_ids must be a tuple.")
+        for rule_id in self.selection_alias_rule_ids:
+            _require_text(rule_id, "selection_alias_rule_ids member")
+        if len(set(self.selection_alias_rule_ids)) != len(
+            self.selection_alias_rule_ids
+        ):
+            raise ValueError("selection_alias_rule_ids must be unique.")
+        if self.selection_alias_ruleset_version is not None:
+            _require_text(
+                self.selection_alias_ruleset_version,
+                "selection_alias_ruleset_version",
+            )
+        if bool(self.selection_alias_rule_ids) != (
+            self.selection_alias_ruleset_version is not None
+        ):
+            raise ValueError(
+                "selection_alias_rule_ids and selection_alias_ruleset_version "
+                "must be provided together."
+            )
 
 
 @dataclass(frozen=True)
@@ -288,6 +310,8 @@ def build_ubuntu_assessment_draft(
         "scope": {
             "ecosystem": scope.ecosystem,
             "product_names": sorted(scope.product_names),
+            "selection_alias_ruleset_version": scope.selection_alias_ruleset_version,
+            "selection_alias_rule_ids": list(scope.selection_alias_rule_ids),
             "records": [
                 {
                     "source_record_id": item.source_record_id,
