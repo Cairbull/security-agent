@@ -1,6 +1,7 @@
 """Notification formatting, payload encoding and Telegram delivery."""
 
 from security_agent.notifications.dispatcher import (
+    DispatchMessageResult,
     DispatchPolicy,
     DispatchSummary,
     NotificationDispatcher,
@@ -34,6 +35,7 @@ from security_agent.notifications.telegram import (
 )
 
 __all__ = [
+    "DispatchMessageResult",
     "DispatchPolicy",
     "DispatchSummary",
     "DeliveryOutcome",

@@ -5,6 +5,45 @@ deployment status: whether anything has been deployed, and which operations
 decisions are still open, stays in [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)
 and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
+## [1.1.5] — operator inspection and notification diagnostics
+
+Prepared 2026-12-26. Version metadata reports `1.1.5`
+(`src/security_agent/__init__.py`, the single source of truth; packaging
+metadata and `security-agent --version` derive from it). The
+`compose.production.yaml` image pin is updated to `security-agent:1.1.5` in
+this repository; the file on the production VPS is not updated by this change
+and no deployment has occurred. The image `security-agent:1.1.5` was built
+locally for `linux/amd64` and verified; it has not been transferred to or run
+on any VPS. No migration or dependency change: the schema head remains
+`0019_assessment_state_receipts`. This release includes all `1.1.4` contents
+(Assessment Policy v3 with the NVD selection alias) plus the following.
+
+### Added
+
+- Read-only `assessments list` (`assessment/listing.py`): lists chain-head
+  Assessments for one sealed Inventory snapshot (default latest sealed),
+  default `--status affected`, optional `--snapshot`, `--cve-id`,
+  `--reason-code` and `--limit` (default 100), with snapshot header and
+  filtered/displayed counts. No writes, no network, no schema change.
+- `notify health`: read-only Outbox status counts and attention rows
+  (`failed_permanent`/`uncertain`, stale `sending`, overdue `pending`;
+  `--overdue-seconds` default 900, `--limit` default 20). Exits `0` healthy,
+  `1` attention, `2` configuration/database error.
+
+### Changed
+
+- `notify run` prints one per-message result line (id, result, status,
+  attempts, error code, next attempt, external id) and preserves the aggregate
+  summary; it exits `1` when any message in the run ends `failed_permanent`
+  or `uncertain` (`0` for no terminal failure including retried-only, `2` for
+  configuration/database/Telegram errors). Dry-run is unchanged.
+- `NotificationDispatcher` exposes per-message `DispatchMessageResult` values
+  and logs one safe warning per unsuccessful attempt/outcome (outbox id,
+  attempt, result, status, error code, next attempt) without payload,
+  message text, chat id, URLs, tokens or exception text. `httpx`/`httpcore`
+  loggers are pinned to `WARNING` in the notify path so request URLs cannot
+  leak the Telegram bot token.
+
 ## [1.1.4] — Assessment Policy v3 with the NVD selection alias
 
 Prepared 2026-12-24. Version metadata reports `1.1.4`

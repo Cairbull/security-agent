@@ -1,6 +1,7 @@
 """Minimal command-line entry point."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import logging
 import sys
 import time
@@ -35,8 +36,13 @@ from security_agent.backup import (
     default_backup_dir,
     verify_backup,
 )
+from security_agent.assessment.listing import (
+    AssessmentListingError,
+    list_assessments,
+)
+from security_agent.assessment.status import AssessmentStatus
 from security_agent.config import ConfigurationError, Settings
-from security_agent.logging_config import configure_logging
+from security_agent.logging_config import configure_logging, configure_notify_logging
 from security_agent.sources.store import SourceNotFoundError
 from security_agent.sync.errors import (
     RecordValidationDiagnostic,
@@ -57,6 +63,16 @@ def _positive_integer(value: str) -> int:
         raise argparse.ArgumentTypeError("must be a positive integer") from error
     if parsed < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def _non_negative_integer(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a non-negative integer") from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
     return parsed
 
 
@@ -274,6 +290,44 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Use this sealed Inventory Snapshot (default: the latest sealed one).",
     )
 
+    assessments_parser = commands.add_parser(
+        "assessments", help="Inspect stored Assessments without changing state."
+    )
+    assessments_commands = assessments_parser.add_subparsers(
+        dest="assessments_command", required=True
+    )
+    assessments_list = assessments_commands.add_parser(
+        "list", help="List stored Assessments for one sealed Inventory Snapshot."
+    )
+    assessments_list.add_argument(
+        "--status",
+        choices=tuple(item.value for item in AssessmentStatus),
+        default=AssessmentStatus.AFFECTED.value,
+        help="Assessment status to list (default: affected).",
+    )
+    assessments_list.add_argument(
+        "--snapshot",
+        type=_positive_integer,
+        default=None,
+        help="Sealed Inventory Snapshot id (default: the latest sealed one).",
+    )
+    assessments_list.add_argument(
+        "--cve-id",
+        default=None,
+        help="Only show Assessments whose Vulnerability has this CVE id.",
+    )
+    assessments_list.add_argument(
+        "--reason-code",
+        default=None,
+        help="Only show Assessments with this reason code.",
+    )
+    assessments_list.add_argument(
+        "--limit",
+        type=_positive_integer,
+        default=100,
+        help="Maximum Assessments to display (default: 100).",
+    )
+
     db_parser = commands.add_parser("db", help="Manage the local Inventory database.")
     db_commands = db_parser.add_subparsers(dest="db_command", required=True)
     upgrade_parser = db_commands.add_parser(
@@ -348,6 +402,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Manually requeue an uncertain or permanently failed message.",
     )
     notify_retry.add_argument("message_id", type=_positive_integer)
+    notify_health = notify_commands.add_parser(
+        "health",
+        help="Inspect Outbox delivery health without network access or writes.",
+    )
+    notify_health.add_argument(
+        "--overdue-seconds",
+        type=_non_negative_integer,
+        default=900,
+        help="Age threshold for stale sending and overdue pending rows (default: 900).",
+    )
+    notify_health.add_argument(
+        "--limit",
+        type=_positive_integer,
+        default=20,
+        help="Maximum attention rows to display (default: 20).",
+    )
     return parser
 
 
@@ -1803,6 +1873,21 @@ def _render_outbox_message(message) -> tuple[str | None, str | None]:
         return None, "invalid_payload"
 
 
+def _health_cutoff(overdue_seconds: int) -> str:
+    """Return the canonical UTC cutoff for the given overdue threshold."""
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=overdue_seconds)
+    return cutoff.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _attention_reason(message, cutoff: str) -> str:
+    """Classify a returned attention row for operator display."""
+    if message.status in {"failed_permanent", "uncertain"}:
+        return "terminal"
+    if message.status == "sending":
+        return "stale_sending"
+    return "overdue_pending"
+
+
 def _run_notify_command(args: argparse.Namespace) -> int:
     try:
         settings = Settings.from_env()
@@ -1813,6 +1898,8 @@ def _run_notify_command(args: argparse.Namespace) -> int:
         )
         return 2
 
+    configure_notify_logging(settings.log_level)
+
     if not settings.database_path.is_file():
         print(
             "Notification database is not initialized. Run the explicit db upgrade command first.",
@@ -1820,13 +1907,54 @@ def _run_notify_command(args: argparse.Namespace) -> int:
         )
         return 2
 
-    from security_agent.db import create_sqlite_engine
-    from security_agent.outbox.exceptions import OutboxTransitionError
-    from security_agent.outbox.store import OutboxStore
-
-    engine = create_sqlite_engine(settings.database_path)
-    store = OutboxStore()
+    engine = None
     try:
+        from security_agent.db import create_sqlite_engine
+        from security_agent.outbox.exceptions import OutboxTransitionError
+        from security_agent.outbox.store import OutboxStore
+
+        engine = create_sqlite_engine(settings.database_path)
+        store = OutboxStore()
+        if args.notify_command == "health":
+            cutoff = _health_cutoff(args.overdue_seconds)
+            with engine.connect() as connection:
+                counts = store.count_by_status(connection)
+                attention_count = store.count_attention(connection, cutoff=cutoff)
+                attention_rows = store.list_attention(
+                    connection, cutoff=cutoff, limit=args.limit
+                )
+            healthy = attention_count == 0
+            print("Outbox health: {}".format("healthy" if healthy else "attention"))
+            print(
+                "Threshold: overdue_seconds={} cutoff={}".format(
+                    args.overdue_seconds, cutoff
+                )
+            )
+            print(
+                "Counts: pending={} sending={} delivered={} "
+                "failed_permanent={} uncertain={}".format(
+                    counts.get("pending", 0),
+                    counts.get("sending", 0),
+                    counts.get("delivered", 0),
+                    counts.get("failed_permanent", 0),
+                    counts.get("uncertain", 0),
+                )
+            )
+            print("Attention: {}".format(attention_count))
+            for message in attention_rows:
+                print(
+                    "#{} status={} attempts={} error={} next={} claimed={} reason={}".format(
+                        message.id,
+                        message.status,
+                        message.attempts,
+                        message.last_error_code or "-",
+                        message.next_attempt_at,
+                        message.claimed_at or "-",
+                        _attention_reason(message, cutoff),
+                    )
+                )
+            return 0 if healthy else 1
+
         if args.notify_command == "list":
             with engine.connect() as connection:
                 messages = store.list_messages(
@@ -1963,6 +2091,19 @@ def _run_notify_command(args: argparse.Namespace) -> int:
                 )
                 return 2
 
+            for item in summary.results:
+                print(
+                    "#{} result={} status={} attempts={} error_code={} "
+                    "next_attempt_at={} external_id={}".format(
+                        item.message_id,
+                        item.result,
+                        item.status,
+                        item.attempts,
+                        item.error_code or "-",
+                        item.next_attempt_at or "-",
+                        item.external_id or "-",
+                    )
+                )
             print(
                 "Recovered: {}; delivered: {}; retried: {}; permanent: {}; "
                 "uncertain: {}; skipped: {}.".format(
@@ -1974,6 +2115,11 @@ def _run_notify_command(args: argparse.Namespace) -> int:
                     len(summary.skipped),
                 )
             )
+            if any(
+                item.status in {"failed_permanent", "uncertain"}
+                for item in summary.results
+            ):
+                return 1
             return 0
 
         return 0
@@ -1989,8 +2135,118 @@ def _run_notify_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "Notification database operation failed. Check the database and applied migrations.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
+
+
+def _run_assessments_command(args: argparse.Namespace) -> int:
+    try:
+        settings = Settings.from_env()
+    except ConfigurationError:
+        print("Invalid application configuration.", file=sys.stderr)
+        return 2
+
+    if not settings.database_path.is_file():
+        print(
+            "Assessment database is not initialized. Run the explicit db upgrade command first.",
+            file=sys.stderr,
+        )
+        return 2
+
+    engine = None
+    try:
+        from security_agent.db import create_sqlite_engine
+
+        engine = create_sqlite_engine(settings.database_path)
+        with engine.connect() as connection:
+            listing = list_assessments(
+                connection,
+                status=args.status,
+                inventory_snapshot_id=args.snapshot,
+                cve_id=args.cve_id,
+                reason_code=args.reason_code,
+                limit=args.limit,
+            )
+    except AssessmentListingError as error:
+        print("Assessment listing failed: {}".format(error), file=sys.stderr)
+        return 1
+    except ValueError as error:
+        print(
+            "Invalid assessment listing request: {}".format(error), file=sys.stderr
+        )
+        return 2
+    except ImportError:
+        print(
+            "Assessment listing dependencies are unavailable. Install the project dependencies first.",
+            file=sys.stderr,
+        )
+        return 2
+    except OSError:
+        print(
+            "Unable to access the configured local Assessment database.",
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as error:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+        except ImportError:
+            raise
+        if isinstance(error, SQLAlchemyError):
+            print(
+                "Assessment database operation failed. Check the database and applied migrations.",
+                file=sys.stderr,
+            )
+            return 2
+        raise
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+    if listing.snapshot is None:
+        print("No sealed Inventory snapshot found.")
+        return 0
+
+    snapshot = listing.snapshot
+    print(
+        "Inventory snapshot: #{} revision={} sealed_at={}".format(
+            snapshot.id, snapshot.revision, snapshot.sealed_at
+        )
+    )
+    print("Status: {}".format(args.status))
+    print(
+        "Assessments: total={} displayed={}".format(
+            listing.total, len(listing.rows)
+        )
+    )
+    for row in listing.rows:
+        summary = " ".join(row.summary.split())
+        print(
+            "#{} {} vulnerability_id={} status={} reason={} "
+            "evaluated_at={} summary={}".format(
+                row.assessment_id,
+                row.vulnerability_label,
+                row.vulnerability_id,
+                row.status,
+                row.reason_code,
+                row.evaluated_at,
+                summary,
+            )
+        )
+    return 0
 
 
 def _run_assess_command(args: argparse.Namespace) -> int:
@@ -2182,6 +2438,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "assess":
         return _run_assess_command(args)
+
+    if args.command == "assessments":
+        return _run_assessments_command(args)
 
     if args.command == "db" and args.db_command == "upgrade":
         return _run_database_upgrade(args.database, args.yes)

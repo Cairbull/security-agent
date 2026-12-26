@@ -461,3 +461,242 @@ def test_recovered_message_can_only_be_retried_manually(inventory_engine):
 def test_dispatch_policy_rejects_invalid_bounds(kwargs):
     with pytest.raises(ValueError):
         DispatchPolicy(**kwargs)
+
+
+def _warning_messages(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and record.getMessage().startswith("Outbox message ")
+    ]
+
+
+def test_delivered_result_is_exposed_without_a_warning(
+    inventory_engine, caplog
+):
+    message = _append(inventory_engine, payload=_payload(summary="SECRET-TEXT"))
+    clock = FakeClock(NOW)
+    notifier = _RecordingNotifier(
+        [DeliveryResult(DeliveryOutcome.DELIVERED, external_id="99")]
+    )
+
+    with caplog.at_level("DEBUG"):
+        summary = _dispatcher(inventory_engine, notifier, clock).run_once()
+
+    assert len(summary.results) == 1
+    result = summary.results[0]
+    assert result.message_id == message.id
+    assert result.result == "delivered"
+    assert result.status == "delivered"
+    assert result.attempts == 1
+    assert result.error_code is None
+    assert result.next_attempt_at is None
+    assert result.external_id == "99"
+    assert _warning_messages(caplog) == []
+
+
+def test_retried_result_logs_one_safe_warning(inventory_engine, caplog):
+    message = _append(inventory_engine, payload=_payload(summary="SECRET-TEXT"))
+    clock = FakeClock(NOW)
+    notifier = _RecordingNotifier(
+        [DeliveryResult(DeliveryOutcome.RETRYABLE, error_code="server")]
+    )
+
+    with caplog.at_level("WARNING"):
+        summary = _dispatcher(inventory_engine, notifier, clock).run_once()
+
+    result = summary.results[0]
+    assert result.result == "retried"
+    assert result.status == "pending"
+    assert result.attempts == 1
+    assert result.error_code == "server"
+    assert result.next_attempt_at == _ts(NOW + timedelta(seconds=30))
+    warnings = _warning_messages(caplog)
+    assert len(warnings) == 1
+    assert warnings[0] == (
+        "Outbox message {} attempt 1 result=retried status=pending "
+        "error_code=server next_attempt_at={}.".format(
+            message.id, _ts(NOW + timedelta(seconds=30))
+        )
+    )
+    assert "SECRET-TEXT" not in warnings[0]
+
+
+def test_terminal_outcomes_log_one_warning_each(inventory_engine, caplog):
+    permanent = _append(
+        inventory_engine,
+        event_key="event:permanent",
+        payload=_payload(summary="SECRET-PERMANENT"),
+    )
+    invalid = _append(
+        inventory_engine,
+        event_key="event:invalid",
+        payload={"unexpected": "SECRET-PAYLOAD"},
+    )
+    oversized = _append(
+        inventory_engine,
+        event_key="event:oversized",
+        payload=_payload(summary="x" * 5000),
+    )
+    uncertain = _append(inventory_engine, event_key="event:uncertain")
+    clock = FakeClock(NOW)
+    notifier = _RecordingNotifier(
+        [
+            DeliveryResult(
+                DeliveryOutcome.PERMANENT, error_code="telegram_bad_request"
+            ),
+            DeliveryResult(
+                DeliveryOutcome.UNCERTAIN, error_code="telegram_timeout_after_send"
+            ),
+        ]
+    )
+
+    with caplog.at_level("WARNING"):
+        summary = _dispatcher(
+            inventory_engine,
+            notifier,
+            clock,
+            policy=DispatchPolicy(batch_size=10),
+        ).run_once()
+
+    results = {item.message_id: item for item in summary.results}
+    assert results[permanent.id].result == "failed_permanent"
+    assert results[permanent.id].status == "failed_permanent"
+    assert results[permanent.id].error_code == "telegram_bad_request"
+    assert results[permanent.id].next_attempt_at is None
+    assert results[invalid.id].result == "failed_permanent"
+    assert results[invalid.id].error_code == "invalid_payload"
+    assert results[oversized.id].result == "failed_permanent"
+    assert results[oversized.id].error_code == "message_too_long"
+    assert results[uncertain.id].result == "uncertain"
+    assert results[uncertain.id].status == "uncertain"
+    assert results[uncertain.id].error_code == "telegram_timeout_after_send"
+
+    warnings = _warning_messages(caplog)
+    assert len(warnings) == 4
+    assert len({warning.split(" ", 3)[2] for warning in warnings}) == 4
+    joined = "\n".join(warnings)
+    assert "error_code=invalid_payload" in joined
+    assert "error_code=message_too_long" in joined
+    assert "SECRET-PERMANENT" not in joined
+    assert "SECRET-PAYLOAD" not in joined
+    assert "x" * 20 not in joined
+
+
+def test_unexpected_exception_warning_hides_exception_text(
+    inventory_engine, caplog
+):
+    message = _append(inventory_engine)
+    clock = FakeClock(NOW)
+    notifier = _RecordingNotifier(
+        [RuntimeError("secret transport failure http://token")]
+    )
+
+    with caplog.at_level("WARNING"):
+        summary = _dispatcher(inventory_engine, notifier, clock).run_once()
+
+    result = summary.results[0]
+    assert result.result == "uncertain"
+    assert result.status == "uncertain"
+    assert result.error_code == "dispatch_unexpected_error"
+    warnings = _warning_messages(caplog)
+    assert len(warnings) == 1
+    assert "error_code=dispatch_unexpected_error" in warnings[0]
+    assert "secret transport failure" not in warnings[0]
+    assert "http://token" not in warnings[0]
+
+
+def test_retry_exhaustion_logs_uncertain_with_retry_exhausted(
+    inventory_engine, caplog
+):
+    message = _append(inventory_engine)
+    clock = FakeClock(NOW)
+    notifier = _RecordingNotifier(
+        [
+            DeliveryResult(DeliveryOutcome.RETRYABLE, error_code="server"),
+            DeliveryResult(DeliveryOutcome.RETRYABLE, error_code="server"),
+        ]
+    )
+    dispatcher = _dispatcher(
+        inventory_engine,
+        notifier,
+        clock,
+        policy=DispatchPolicy(max_attempts=2),
+    )
+    with caplog.at_level("WARNING"):
+        dispatcher.run_once()
+    caplog.clear()
+    clock.advance_wall(30)
+
+    with caplog.at_level("WARNING"):
+        summary = dispatcher.run_once()
+
+    result = summary.results[0]
+    assert result.message_id == message.id
+    assert result.result == "uncertain"
+    assert result.status == "uncertain"
+    assert result.attempts == 2
+    assert result.error_code == "retry_exhausted"
+    assert result.next_attempt_at is None
+    warnings = _warning_messages(caplog)
+    assert len(warnings) == 1
+    assert (
+        "Outbox message {} attempt 2 result=uncertain status=uncertain "
+        "error_code=retry_exhausted next_attempt_at=-.".format(message.id)
+    ) == warnings[0]
+
+
+def test_skipped_state_change_logs_one_safe_warning(inventory_engine, caplog):
+    message = _append(inventory_engine)
+
+    class RacingNotifier:
+        def deliver(self, text):
+            with _write(inventory_engine) as connection:
+                OutboxStore().mark_uncertain(
+                    connection, message.id, error_code="concurrent_recovery"
+                )
+            return DeliveryResult(DeliveryOutcome.DELIVERED, external_id="1")
+
+    with caplog.at_level("WARNING"):
+        summary = _dispatcher(
+            inventory_engine, RacingNotifier(), FakeClock(NOW)
+        ).run_once()
+
+    result = summary.results[0]
+    assert result.message_id == message.id
+    assert result.result == "skipped"
+    assert result.status == "uncertain"
+    assert result.error_code == "state_changed"
+    assert result.next_attempt_at is None
+    warnings = _warning_messages(caplog)
+    assert len(warnings) == 1
+    assert (
+        "Outbox message {} attempt 1 result=skipped status=uncertain "
+        "error_code=state_changed next_attempt_at=-.".format(message.id)
+    ) == warnings[0]
+
+
+def test_recovered_claim_logs_one_safe_warning(inventory_engine, caplog):
+    message = _append(inventory_engine)
+    with _write(inventory_engine) as connection:
+        OutboxStore().claim_due(connection, now=_ts(NOW), limit=10)
+    clock = FakeClock(NOW + timedelta(seconds=901))
+
+    with caplog.at_level("WARNING"):
+        summary = _dispatcher(
+            inventory_engine, _NeverCalledNotifier(), clock
+        ).run_once()
+
+    result = summary.results[0]
+    assert result.message_id == message.id
+    assert result.result == "recovered"
+    assert result.status == "uncertain"
+    assert result.error_code == "claim_expired"
+    assert result.next_attempt_at is None
+    warnings = _warning_messages(caplog)
+    assert len(warnings) == 1
+    assert (
+        "Outbox message {} attempt 1 result=recovered status=uncertain "
+        "error_code=claim_expired next_attempt_at=-.".format(message.id)
+    ) == warnings[0]

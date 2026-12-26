@@ -38,6 +38,7 @@ _INVALID_PAYLOAD_CODE = "invalid_payload"
 _MESSAGE_TOO_LONG_CODE = "message_too_long"
 _UNEXPECTED_ERROR_CODE = "dispatch_unexpected_error"
 _RETRY_EXHAUSTED_CODE = "retry_exhausted"
+_STATE_CHANGED_CODE = "state_changed"
 
 # Additive jitter: a fraction of the scheduled delay, so spacing never drops
 # below the exponential base and never exceeds the configured maximum.
@@ -72,6 +73,19 @@ class DispatchPolicy:
 
 
 @dataclass(frozen=True)
+class DispatchMessageResult:
+    """Safe per-message outcome of one dispatch attempt."""
+
+    message_id: int
+    result: str
+    status: str
+    attempts: int
+    error_code: str | None
+    next_attempt_at: str | None
+    external_id: str | None
+
+
+@dataclass(frozen=True)
 class DispatchSummary:
     """Message identifiers touched by one run, grouped by result."""
 
@@ -81,6 +95,7 @@ class DispatchSummary:
     permanent: tuple[int, ...] = ()
     uncertain: tuple[int, ...] = ()
     skipped: tuple[int, ...] = ()
+    results: tuple[DispatchMessageResult, ...] = ()
 
 
 def _format_utc(value: datetime) -> str:
@@ -128,39 +143,49 @@ class NotificationDispatcher:
     def run_once(self) -> DispatchSummary:
         """Recover stale claims, claim one due batch and process it."""
         now = self._clock.now()
-        recovered = self._recover_expired(now)
+        recovered_results = self._recover_expired(now)
         claimed = self._claim(now)
 
+        results: list[DispatchMessageResult] = []
+        recovered: list[int] = []
         delivered: list[int] = []
         retried: list[int] = []
         permanent: list[int] = []
         uncertain: list[int] = []
         skipped: list[int] = []
 
+        for result in recovered_results:
+            recovered.append(result.message_id)
+            results.append(result)
+            self._log_result(result)
+
         for record in claimed:
-            result = self._deliver(record)
-            destination = self._record_result(record, result)
-            if destination == "delivered":
-                delivered.append(record.id)
-            elif destination == "retried":
-                retried.append(record.id)
-            elif destination == "permanent":
-                permanent.append(record.id)
-            elif destination == "uncertain":
-                uncertain.append(record.id)
+            delivery = self._deliver(record)
+            result = self._record_result(record, delivery)
+            results.append(result)
+            self._log_result(result)
+            if result.result == "delivered":
+                delivered.append(result.message_id)
+            elif result.result == "retried":
+                retried.append(result.message_id)
+            elif result.result == "failed_permanent":
+                permanent.append(result.message_id)
+            elif result.result == "uncertain":
+                uncertain.append(result.message_id)
             else:
-                skipped.append(record.id)
+                skipped.append(result.message_id)
 
         return DispatchSummary(
-            recovered=recovered,
+            recovered=tuple(recovered),
             delivered=tuple(delivered),
             retried=tuple(retried),
             permanent=tuple(permanent),
             uncertain=tuple(uncertain),
             skipped=tuple(skipped),
+            results=tuple(results),
         )
 
-    def _recover_expired(self, now: datetime) -> tuple[int, ...]:
+    def _recover_expired(self, now: datetime) -> tuple[DispatchMessageResult, ...]:
         cutoff = now - timedelta(seconds=self._policy.claim_timeout_seconds)
         with _write_transaction(self._engine) as connection:
             records = self._store.recover_expired_sending(
@@ -169,7 +194,9 @@ class NotificationDispatcher:
                 limit=self._policy.batch_size,
                 error_code=_CLAIM_EXPIRED_CODE,
             )
-        return tuple(record.id for record in records)
+        return tuple(
+            self._result_from_record("recovered", record) for record in records
+        )
 
     def _claim(self, now: datetime) -> tuple[OutboxMessageRecord, ...]:
         with _write_transaction(self._engine) as connection:
@@ -194,75 +221,121 @@ class NotificationDispatcher:
         try:
             return self._notifier.deliver(message)
         except Exception:
-            # Do not log the exception text: a transport error may embed the
-            # Telegram URL and therefore the bot token.
-            logger.warning(
-                "Notification delivery raised an unexpected error for outbox "
-                "message %s.",
-                record.id,
-            )
+            # Do not log or return the exception text: a transport error may
+            # embed the Telegram URL and therefore the bot token.
             return DeliveryResult(
                 DeliveryOutcome.UNCERTAIN, error_code=_UNEXPECTED_ERROR_CODE
             )
 
     def _record_result(
         self, record: OutboxMessageRecord, result: DeliveryResult
-    ) -> str:
+    ) -> DispatchMessageResult:
         now = self._clock.now()
         try:
             with _write_transaction(self._engine) as connection:
                 if result.outcome is DeliveryOutcome.DELIVERED:
-                    self._store.mark_delivered(
+                    updated = self._store.mark_delivered(
                         connection,
                         record.id,
                         external_id=result.external_id,
                         delivered_at=_format_utc(now),
                     )
-                    return "delivered"
+                    return self._result_from_record("delivered", updated)
                 if result.outcome is DeliveryOutcome.PERMANENT:
-                    self._store.mark_permanent(
+                    updated = self._store.mark_permanent(
                         connection,
                         record.id,
                         error_code=result.error_code or "permanent_failure",
                     )
-                    return "permanent"
+                    return self._result_from_record("failed_permanent", updated)
                 if result.outcome is DeliveryOutcome.UNCERTAIN:
-                    self._store.mark_uncertain(
+                    updated = self._store.mark_uncertain(
                         connection,
                         record.id,
                         error_code=result.error_code or "unknown_result",
                     )
-                    return "uncertain"
+                    return self._result_from_record("uncertain", updated)
 
                 if record.attempts >= self._policy.max_attempts:
-                    self._store.mark_uncertain(
+                    updated = self._store.mark_uncertain(
                         connection,
                         record.id,
                         error_code=_RETRY_EXHAUSTED_CODE,
                     )
-                    logger.warning(
-                        "Outbox message %s exhausted %s delivery attempts.",
-                        record.id,
-                        record.attempts,
-                    )
-                    return "uncertain"
+                    return self._result_from_record("uncertain", updated)
 
                 delay = self._retry_delay(record.attempts, result)
-                self._store.schedule_retry(
+                updated = self._store.schedule_retry(
                     connection,
                     record.id,
                     next_attempt_at=_format_utc(now + timedelta(seconds=delay)),
                     error_code=result.error_code or "retryable_failure",
                 )
-                return "retried"
+                return self._result_from_record("retried", updated)
         except OutboxTransitionError:
             # A concurrent recovery or manual requeue changed the row after it
             # was claimed. Leave that decision intact.
-            logger.warning(
-                "Outbox message %s changed before its result was recorded.",
-                record.id,
+            return self._skipped_result(record)
+
+    def _result_from_record(
+        self, result: str, record: OutboxMessageRecord
+    ) -> DispatchMessageResult:
+        return DispatchMessageResult(
+            message_id=record.id,
+            result=result,
+            status=record.status,
+            attempts=record.attempts,
+            error_code=(
+                None if result == "delivered" else record.last_error_code
+            ),
+            next_attempt_at=(
+                record.next_attempt_at if record.status == "pending" else None
+            ),
+            external_id=record.external_id,
+        )
+
+    def _skipped_result(self, record: OutboxMessageRecord) -> DispatchMessageResult:
+        current: OutboxMessageRecord | None = None
+        try:
+            with self._engine.connect() as connection:
+                current = self._store.get_by_id(connection, record.id)
+        except Exception:
+            current = None
+        if current is None:
+            return DispatchMessageResult(
+                message_id=record.id,
+                result="skipped",
+                status="unknown",
+                attempts=record.attempts,
+                error_code=_STATE_CHANGED_CODE,
+                next_attempt_at=None,
+                external_id=None,
             )
-            return "skipped"
+        return DispatchMessageResult(
+            message_id=current.id,
+            result="skipped",
+            status=current.status,
+            attempts=current.attempts,
+            error_code=_STATE_CHANGED_CODE,
+            next_attempt_at=(
+                current.next_attempt_at if current.status == "pending" else None
+            ),
+            external_id=current.external_id,
+        )
+
+    def _log_result(self, result: DispatchMessageResult) -> None:
+        if result.result == "delivered":
+            return
+        logger.warning(
+            "Outbox message %s attempt %s result=%s status=%s error_code=%s "
+            "next_attempt_at=%s.",
+            result.message_id,
+            result.attempts,
+            result.result,
+            result.status,
+            result.error_code or "-",
+            result.next_attempt_at or "-",
+        )
 
     def _retry_delay(self, attempts: int, result: DeliveryResult) -> float:
         if result.retry_after_seconds is not None:
@@ -280,6 +353,7 @@ class NotificationDispatcher:
 
 
 __all__ = [
+    "DispatchMessageResult",
     "DispatchPolicy",
     "DispatchSummary",
     "NotificationDispatcher",

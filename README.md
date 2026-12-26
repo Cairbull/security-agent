@@ -12,9 +12,11 @@ third-party systems.
 
 ## Current implementation status
 
-Version `1.1.4` is the current release: it contains Assessment Policy v3 with
-the NVD selection alias `f5:nginx_open_source → nginx` (see
-[CHANGELOG.md](CHANGELOG.md)). Its image `security-agent:1.1.4` was built
+Version `1.1.5` is the current release: it adds operator inspection
+(`assessments list`, read-only `notify health`) and safe notification
+diagnostics to the `1.1.4` contents (Assessment Policy v3 with the NVD
+selection alias `f5:nginx_open_source → nginx`; see
+[CHANGELOG.md](CHANGELOG.md)). Its image `security-agent:1.1.5` was built
 locally for `linux/amd64` and verified, but it **has not been deployed**: the
 production Compose file on the VPS is not updated by this repository change.
 The owner reports that production currently runs `1.1.2`; that report is not
@@ -22,8 +24,8 @@ independently verified (a local production DB copy shows Assessment rows
 written by `1.1.3` code on 2026-12-22…23), and the production database
 revision is not verified — do not assume `0019_assessment_state_receipts` has
 been applied. The repository `compose.production.yaml` pins
-`security-agent:1.1.4`, while the local `compose.yaml` remains
-`security-agent:local`. Keep the previous verified image for rollback if
+`security-agent:1.1.5`, while the local `compose.yaml` remains
+`security-agent:local`. Keep the previous verified images for rollback if
 needed, noting the Outbox v1/v2 duplicate-notification rollback risk described
 in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
@@ -48,12 +50,15 @@ Implemented in the current source tree:
 - Consistent SQLite backup and verification
   (`security-agent backup run` / `backup verify`).
 - The Ubuntu OVAL sync CLI (`security-agent sync ubuntu_oval`).
+- Read-only `assessments list` inspection and read-only Outbox
+  `notify health`; `notify run` per-message results with safe failure
+  warnings and terminal-failure exit codes.
 
 Not enabled or not deployed:
 
 - The `ubuntu_oval_cve_resolute` source is registered but **disabled by
   default**; enabling sources is an explicit operator action.
-- The `1.1.4` container image has been built locally (`linux/amd64`) and
+- The `1.1.5` container image has been built locally (`linux/amd64`) and
   verified but **has not been deployed**; the production VPS Compose pin is
   not updated by this repository change.
 - Backup scheduling/cadence, offsite copies, RPO/RTO decisions and systemd

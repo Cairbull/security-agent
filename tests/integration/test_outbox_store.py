@@ -779,3 +779,101 @@ def test_database_constraints_are_enforced_for_model_inserts(inventory_engine):
                     created_at=PAST,
                 )
             )
+
+
+def test_count_by_status_and_attention_queries(inventory_engine):
+    store = OutboxStore()
+    with inventory_engine.connect() as connection:
+        empty = store.count_by_status(connection)
+    assert empty == {
+        "pending": 0,
+        "sending": 0,
+        "delivered": 0,
+        "failed_permanent": 0,
+        "uncertain": 0,
+    }
+
+    stale_sending = _append(store, inventory_engine, event_key="event:stale")
+    with _write(inventory_engine) as connection:
+        store.claim_due(connection, now=PAST, limit=1)
+
+    exact_sending = _append(store, inventory_engine, event_key="event:exact-sending")
+    with _write(inventory_engine) as connection:
+        store.claim_due(connection, now=NOW, limit=1)
+
+    delivered = _append(store, inventory_engine, event_key="event:delivered")
+    with _write(inventory_engine) as connection:
+        store.claim_due(connection, now=NOW, limit=1)
+        store.mark_delivered(connection, delivered.id, external_id="1")
+
+    permanent = _append(store, inventory_engine, event_key="event:permanent")
+    with _write(inventory_engine) as connection:
+        store.claim_due(connection, now=NOW, limit=1)
+        store.mark_permanent(connection, permanent.id, error_code="invalid_payload")
+
+    uncertain = _append(store, inventory_engine, event_key="event:uncertain")
+    with _write(inventory_engine) as connection:
+        store.claim_due(connection, now=NOW, limit=1)
+        store.mark_uncertain(connection, uncertain.id, error_code="claim_expired")
+
+    overdue_pending = _append(
+        store,
+        inventory_engine,
+        event_key="event:overdue",
+        next_attempt_at=PAST,
+    )
+    _append(
+        store,
+        inventory_engine,
+        event_key="event:exact-pending",
+        next_attempt_at=NOW,
+    )
+    _append(
+        store,
+        inventory_engine,
+        event_key="event:future",
+        next_attempt_at=FUTURE,
+    )
+
+    with inventory_engine.connect() as connection:
+        counts = store.count_by_status(connection)
+        attention_count = store.count_attention(connection, cutoff=NOW)
+        limited = store.list_attention(connection, cutoff=NOW, limit=2)
+        all_attention = store.list_attention(connection, cutoff=NOW, limit=20)
+
+    assert counts == {
+        "pending": 3,
+        "sending": 2,
+        "delivered": 1,
+        "failed_permanent": 1,
+        "uncertain": 1,
+    }
+    assert attention_count == 4
+    assert [row.id for row in limited] == [stale_sending.id, permanent.id]
+    assert [row.id for row in all_attention] == [
+        stale_sending.id,
+        permanent.id,
+        uncertain.id,
+        overdue_pending.id,
+    ]
+    assert exact_sending.id not in {row.id for row in all_attention}
+
+
+@pytest.mark.parametrize(
+    "method,kwargs",
+    [
+        ("count_attention", {"cutoff": "2026-01-02T03:04:05Z"}),
+        ("count_attention", {"cutoff": "not-a-timestamp"}),
+        ("list_attention", {"cutoff": "2026-01-02T03:04:05Z"}),
+        ("list_attention", {"cutoff": NOW, "limit": 0}),
+        ("list_attention", {"cutoff": NOW, "limit": True}),
+    ],
+)
+def test_attention_queries_reject_invalid_arguments(
+    inventory_engine, method, kwargs
+):
+    store = OutboxStore()
+
+    with inventory_engine.connect() as connection:
+        with pytest.raises(OutboxInputValidationError):
+            getattr(store, method)(connection, **kwargs)

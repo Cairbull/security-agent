@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Sequence
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
@@ -131,6 +131,25 @@ def _positive_integer(name: str, value: Any) -> int:
     if _integer(name, value) < 1:
         raise OutboxInputValidationError("{} must be positive.".format(name))
     return value
+
+
+_TERMINAL_STATUSES = ("failed_permanent", "uncertain")
+
+
+def _attention_condition(timestamp: str):
+    """Match terminal messages, stale claims and overdue pending rows."""
+    return or_(
+        _TABLE.c.status.in_(_TERMINAL_STATUSES),
+        and_(
+            _TABLE.c.status == "sending",
+            _TABLE.c.claimed_at.is_not(None),
+            _TABLE.c.claimed_at < timestamp,
+        ),
+        and_(
+            _TABLE.c.status == "pending",
+            _TABLE.c.next_attempt_at < timestamp,
+        ),
+    )
 
 
 def _timestamp(name: str, value: Any) -> str:
@@ -267,6 +286,43 @@ class OutboxStore:
                 _TABLE.c.next_attempt_at <= timestamp,
             )
             .order_by(_TABLE.c.next_attempt_at, _TABLE.c.id)
+            .limit(batch_size)
+        )
+        return tuple(_record(row) for row in rows)
+
+    def count_by_status(self, connection: Connection) -> dict[str, int]:
+        """Return stored message counts for every Outbox status."""
+        counts = {status: 0 for status in OUTBOX_STATUSES}
+        rows = connection.execute(
+            select(_TABLE.c.status, func.count()).group_by(_TABLE.c.status)
+        )
+        for status, count in rows:
+            counts[status] = int(count)
+        return counts
+
+    def count_attention(
+        self, connection: Connection, *, cutoff: str
+    ) -> int:
+        """Count messages needing operator attention at ``cutoff``."""
+        timestamp = _timestamp("cutoff", cutoff)
+        return int(
+            connection.execute(
+                select(func.count())
+                .select_from(_TABLE)
+                .where(_attention_condition(timestamp))
+            ).scalar_one()
+        )
+
+    def list_attention(
+        self, connection: Connection, *, cutoff: str, limit: int = 20
+    ) -> tuple[OutboxMessageRecord, ...]:
+        """Return messages needing attention, oldest id first."""
+        timestamp = _timestamp("cutoff", cutoff)
+        batch_size = _positive_integer("limit", limit)
+        rows = connection.execute(
+            select(_TABLE)
+            .where(_attention_condition(timestamp))
+            .order_by(_TABLE.c.id.asc())
             .limit(batch_size)
         )
         return tuple(_record(row) for row in rows)
